@@ -1,9 +1,7 @@
 import os
 import asyncio
 import logging
-import tempfile
 import sqlite3
-import yt_dlp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
@@ -13,7 +11,7 @@ from google import genai
 TOKEN = os.getenv("TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-SECRET_PASSWORD = "3208"  # Ваш актуальний пароль згідно зі скріншотом
+SECRET_PASSWORD = "3208"
 
 logging.basicConfig(level=logging.INFO)
 
@@ -65,30 +63,6 @@ def db_get_favorites(user_id: int):
     conn.close()
     return [{"title": row[0], "url": row[1]} for row in rows]
 
-
-def fetch_social_media_data(url: str, temp_dir: str):
-    ydl_opts = {
-        'format': 'worst[ext=mp4]/worst',
-        'outtmpl': os.path.join(temp_dir, 'video.%(ext)s'),
-        'quiet': True,
-        'no_warnings': True,
-        'socket_timeout': 8,
-        'max_filesize': 25 * 1024 * 1024,
-    }
-    description = ""
-    title = ""
-    video_path = None
-
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            title = info.get('title', '')
-            description = info.get('description', '')
-    except Exception as e:
-        logging.warning(f"Не вдалося отримати метадані через yt-dlp: {e}")
-
-    return title, description, video_path
-
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
@@ -105,9 +79,9 @@ async def cmd_start(message: types.Message):
         "Привіт! Я 🥙 **ЇжLab** 🔎\n\n"
         "Твій персональний AI-шеф та нутриціолог у Telegram!\n\n"
         "🔗 **Що я вмію:**\n"
-        "• Витягувати рецепти з посилань з фото-обкладинкою страви 📸\n"
+        "• Миттєво створювати рецепти за посиланнями та назвами 📸\n"
         "• Зберігати рецепти назавжди у базу даних SQLite 🗄️\n"
-        "• Раховувати КБЖВ за назвою чи інгредієнтом\n\n"
+        "• Раховувати КБЖВ\n\n"
         "Просто надішли посилання або назву страви!",
         reply_markup=builder.as_markup(),
         parse_mode="Markdown"
@@ -121,10 +95,8 @@ async def cmd_help(message: types.Message):
         
     await message.answer(
         "📖 **Довідка по роботі з ЇжLab:**\n\n"
-        "1️⃣ **Як отримати рецепт з відео?**\n"
-        "Скинь посилання на Reels, TikTok або YouTube-шортс.\n\n"
-        "2️⃣ **Команди:**\n"
-        "/favorites - Переглянути збережені рецепти",
+        "1️⃣ Скинь посилання на відео або назву страви.\n"
+        "2️⃣ Використовуй /favorites для перегляду збереженого.",
         parse_mode="Markdown"
     )
 
@@ -137,10 +109,10 @@ async def cmd_favorites(message: types.Message):
 
     favs = db_get_favorites(user_id)
     if not favs:
-        await message.answer("⭐ У вас поки немає збережених улюблених рецептів.\nНатискайте «⭐ Зберегти в улюблені» під рецептами!")
+        await message.answer("⭐ У вас поки немає збережених улюблених рецептів.")
         return
 
-    text = "⭐ **Ваші улюблені рецепти (зберігаються назавжди):**\n\n"
+    text = "⭐ **Ваші улюблені рецепти (назавжди):**\n\n"
     builder = InlineKeyboardBuilder()
     
     for idx, item in enumerate(favs, 1):
@@ -204,27 +176,15 @@ async def handle_message(message: types.Message):
         await message.answer("⚠️ Штучний інтелект ще не налаштовано на серверах. Додайте ключ Gemini API!")
         return
 
-    is_url = user_text.startswith("http://") or user_text.startswith("https://") or "instagram.com" in user_text or "tiktok.com" in user_text or "youtu" in user_text
+    is_url = user_text.startswith("http://") or user_text.startswith("https://")
     source_url = user_text if is_url else ""
 
-    status_msg = await message.answer("📥 Аналізую посилання та готую рецепт...")
+    status_msg = await message.answer("🍳 Готую рецепт та КБЖВ...")
 
     try:
-        description = ""
-        title = ""
-        if is_url:
-            with tempfile.TemporaryDirectory() as temp_dir:
-                loop = asyncio.get_running_loop()
-                title, description, _ = await loop.run_in_executor(
-                    None, fetch_social_media_data, user_text, temp_dir
-                )
-            if not description:
-                description = f"Посилання на рецепт: {user_text}"
-
         prompt = (
             f"Користувач надіслав запит: '{user_text}'. "
-            f"Заголовок/опис з мережі: {title} {description}\n\n"
-            "Сформуй супер-гарний, структурований рецепт українською мовою з емодзі:\n"
+            "Сформуй супер-гарний, структурований рецепт українською мовою з емодзі за цим посиланням або назвою:\n"
             "🍽️ **НАЗВА СТРАВИ**\n\n"
             "📝 **Порада від шефа**\n\n"
             "🛒 **Інгредієнти:**\n"
@@ -263,7 +223,7 @@ async def handle_message(message: types.Message):
 
     except Exception as e:
         logging.error(f"Помилка при генерації рецепта: {e}")
-        await status_msg.edit_text("⚠️ Виникла помилка під час обробки запиту. Спробуйте ще раз або надішліть назву страви текстовим повідомленням!")
+        await status_msg.edit_text("⚠️ Виникла помилка під час обробки запиту. Спробуйте ще раз!")
 
 @dp.callback_query(lambda c: c.data == "save_fav")
 async def process_save_favorite(callback: types.CallbackQuery):
@@ -287,7 +247,7 @@ async def process_save_favorite(callback: types.CallbackQuery):
         if callback.message.reply_markup:
             for row in callback.message.reply_markup.inline_keyboard:
                 for btn in row:
-                    if btn.url and ("instagram.com" in btn.url or "tiktok.com" in btn.url or "youtu" in btn.url):
+                    if btn.url and ("http://" in btn.url or "https://" in btn.url):
                         found_url = btn.url
                         break
                         

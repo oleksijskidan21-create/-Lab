@@ -1,6 +1,7 @@
 import os
 import asyncio
 import logging
+from aiohttp import web
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
 from google import genai
@@ -55,7 +56,20 @@ async def handle_message(message: types.Message):
         logging.error(f"Помилка при запиті до AI: {e}")
         await message.answer("⚠️ Виникла помилка під час обробки рецепта. Спробуйте ще раз трохи пізніше!")
 
+async def health_check(request):
+    return web.Response(text="🥙ЇжLab🔎 is running!")
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 10000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
 async def main():
+    await start_web_server()
     print("🥙ЇжLab🔎 запущено та готовий шукати рецепти!")
     await dp.start_polling(bot)
 

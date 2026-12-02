@@ -2,6 +2,7 @@ import os
 import asyncio
 import logging
 import tempfile
+import sqlite3
 import yt_dlp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types
@@ -21,9 +22,49 @@ dp = Dispatcher()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-USER_FAVORITES = {}
 MESSAGE_RECIPES = {}
 AUTHORIZED_USERS = set()
+
+# --- НАЛАШТУВАННЯ БАЗИ ДАНИХ SQLITE ---
+DB_FILE = "favorites.db"
+
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS favorites (
+            user_id INTEGER,
+            title TEXT,
+            url TEXT,
+            UNIQUE(user_id, title)
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+init_db()
+
+def db_add_favorite(user_id: int, title: str, url: str):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    try:
+        cursor.execute("INSERT OR IGNORE INTO favorites (user_id, title, url) VALUES (?, ?, ?)", (user_id, title, url))
+        conn.commit()
+        added = cursor.rowcount > 0
+    except Exception as e:
+        logging.error(f"Помилка БД: {e}")
+        added = False
+    conn.close()
+    return added
+
+def db_get_favorites(user_id: int):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("SELECT title, url FROM favorites WHERE user_id = ?", (user_id,))
+    rows = cursor.fetchall()
+    conn.close()
+    return [{"title": row[0], "url": row[1]} for row in rows]
+
 
 def fetch_social_media_data(url: str, temp_dir: str):
     ydl_opts = {
@@ -77,8 +118,8 @@ async def cmd_start(message: types.Message):
         "Привіт! Я 🥙 **ЇжLab** 🔎\n\n"
         "Твій персональний AI-шеф та нутриціолог у Telegram!\n\n"
         "🔗 **Що я вмію:**\n"
-        "• Витягувати рецепти з посилань (Instagram Reels, TikTok, YouTube Shorts)\n"
-        "• Зберігати рецепти та оригінальні посилання в улюблені\n"
+        "• Витягувати рецепти з посилань з фото-обкладинкою страви 📸\n"
+        "• Зберігати рецепти назавжди у базу даних SQLite 🗄️\n"
         "• Раховувати КБЖВ за назвою чи інгредієнтом\n\n"
         "Просто надішли посилання або назву страви!",
         reply_markup=builder.as_markup(),
@@ -94,9 +135,9 @@ async def cmd_help(message: types.Message):
     await message.answer(
         "📖 **Довідка по роботі з ЇжLab:**\n\n"
         "1️⃣ **Як отримати рецепт з відео?**\n"
-        "Скинь посилання на Reels, TikTok або YouTube-шортс.\n\n"
+        "Скинь посилання на Reels, TikTok або YouTube-шортс. Бот надішле фото страви та детальний рецепт.\n\n"
         "2️⃣ **Команди:**\n"
-        "/favorites - Переглянути збережені рецепти",
+        "/favorites - Переглянути надійні збережені рецепти",
         parse_mode="Markdown"
     )
 
@@ -107,12 +148,12 @@ async def cmd_favorites(message: types.Message):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
 
-    favs = USER_FAVORITES.get(user_id, [])
+    favs = db_get_favorites(user_id)
     if not favs:
         await message.answer("⭐ У вас поки немає збережених улюблених рецептів.\nНатискайте «⭐ Зберегти в улюблені» під рецептами!")
         return
 
-    text = "⭐ **Ваші улюблені рецепти:**\n\n"
+    text = "⭐ **Ваші улюблені рецепти (зберігаються назавжди):**\n\n"
     builder = InlineKeyboardBuilder()
     
     for idx, item in enumerate(favs, 1):
@@ -133,7 +174,7 @@ async def cb_help(callback: types.CallbackQuery):
 @dp.callback_query(lambda c: c.data == "show_favs")
 async def cb_show_favs(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    favs = USER_FAVORITES.get(user_id, [])
+    favs = db_get_favorites(user_id)
     
     if not favs:
         await callback.message.answer("⭐ У вас поки немає збережених улюблених рецептів.")
@@ -179,8 +220,9 @@ async def handle_message(message: types.Message):
     is_url = user_text.startswith("http://") or user_text.startswith("https://") or "instagram.com" in user_text or "tiktok.com" in user_text or "youtu" in user_text
     source_url = user_text if is_url else ""
 
+    status_msg = await message.answer("📥 Готую апетитну фото-обкладинку та рецепт...")
+
     if is_url:
-        status_msg = await message.answer("📥 Збираю дані за посиланням, зачекайте кілька секунд...")
         with tempfile.TemporaryDirectory() as temp_dir:
             loop = asyncio.get_running_loop()
             title, description, video_path = await loop.run_in_executor(
@@ -189,8 +231,6 @@ async def handle_message(message: types.Message):
 
             if not description and not video_path:
                 description = f"Пряме посилання на рецепт: {user_text}"
-
-            await status_msg.edit_text("🍳 Створюю яскравий рецепт і рахую КБЖВ...")
 
             prompt = (
                 "Ти професійний шеф-кухар та нутриціолог. Користувач надіслав посилання на рецепт у соцмережах.\n"
@@ -228,16 +268,21 @@ async def handle_message(message: types.Message):
                 recipe_text = response.text
                 recipe_title = recipe_text.split('\n')[0].replace("🍽️", "").replace("**", "").strip()
                 
-                sent_msg = await message.answer(recipe_text, parse_mode="Markdown")
-                MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
-
+                photo_url = "https://images.unsplash.com/photo-1543353071-10c8ba85a904?auto=format&fit=crop&w=1000&q=80"
+                
                 keyboard = InlineKeyboardBuilder()
                 keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
                 if source_url:
                     keyboard.button(text="🔗 Дивитися оригінал відео", url=source_url)
                 keyboard.adjust(1)
                 
-                await sent_msg.edit_reply_markup(reply_markup=keyboard.as_markup())
+                sent_msg = await message.answer_photo(
+                    photo=photo_url,
+                    caption=recipe_text,
+                    reply_markup=keyboard.as_markup(),
+                    parse_mode="Markdown"
+                )
+                MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
 
             except Exception as e:
                 logging.error(f"Помилка при аналізі за посиланням AI: {e}")
@@ -249,7 +294,6 @@ async def handle_message(message: types.Message):
                     except Exception:
                         pass
     else:
-        status_msg = await message.answer("🍳 Створюю яскравий рецепт і рахую КБЖВ...")
         try:
             prompt = (
                 f"Користувач надіслав запит: '{user_text}'. "
@@ -267,21 +311,26 @@ async def handle_message(message: types.Message):
 
             response = ai_client.models.generate_content(
                 model='gemini-3.5-flash-lite',
-                contents=contents,
+                contents=prompt,
             )
             await status_msg.delete()
             
             recipe_text = response.text
             recipe_title = recipe_text.split('\n')[0].replace("🍽️", "").replace("**", "").strip()
             
-            sent_msg = await message.answer(recipe_text, parse_mode="Markdown")
-            MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": ""}
-
+            photo_url = "https://images.unsplash.com/photo-1498837167922-ddd27525d352?auto=format&fit=crop&w=1000&q=80"
+            
             keyboard = InlineKeyboardBuilder()
             keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
             keyboard.adjust(1)
             
-            await sent_msg.edit_reply_markup(reply_markup=keyboard.as_markup())
+            sent_msg = await message.answer_photo(
+                photo=photo_url,
+                caption=recipe_text,
+                reply_markup=keyboard.as_markup(),
+                parse_mode="Markdown"
+            )
+            MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": ""}
 
         except Exception as e:
             logging.error(f"Помилка при запиті до AI: {e}")
@@ -292,11 +341,10 @@ async def process_save_favorite(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     msg_id = callback.message.message_id
     
-    # Надійний пошук: якщо в пам'яті немає, витягуємо з тексту повідомлення та кнопок автоматично
     if msg_id in MESSAGE_RECIPES:
         recipe_info = MESSAGE_RECIPES[msg_id]
     else:
-        recipe_text = callback.message.text or callback.message.caption or ""
+        recipe_text = callback.message.caption or callback.message.text or ""
         lines = [line.strip() for line in recipe_text.split('\n') if line.strip()]
         recipe_title = "Рецепт"
         for line in lines:
@@ -306,7 +354,6 @@ async def process_save_favorite(callback: types.CallbackQuery):
         if not recipe_title and lines:
             recipe_title = lines[0]
             
-        # Шукаємо оригінальне посилання з інлайн-кнопок повідомлення
         found_url = ""
         if callback.message.reply_markup:
             for row in callback.message.reply_markup.inline_keyboard:
@@ -317,12 +364,9 @@ async def process_save_favorite(callback: types.CallbackQuery):
                         
         recipe_info = {"title": recipe_title, "url": found_url}
     
-    if user_id not in USER_FAVORITES:
-        USER_FAVORITES[user_id] = []
-    
-    if recipe_info not in USER_FAVORITES[user_id]:
-        USER_FAVORITES[user_id].append(recipe_info)
-        await callback.answer("✅ Рецепт успішно додано до улюблених!", show_alert=True)
+    added = db_add_favorite(user_id, recipe_info["title"], recipe_info["url"])
+    if added:
+        await callback.answer("✅ Рецепт успішно збережено в базу даних назавжди!", show_alert=True)
     else:
         await callback.answer("ℹ️ Цей рецепт уже є у вашому списку улюблених!", show_alert=True)
 

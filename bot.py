@@ -19,8 +19,10 @@ dp = Dispatcher()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-# Сховище улюблених рецептів (тепер зберігає і назву, і посилання)
+# Головне сховище: тепер ключ — це ID користувача, а значення — список словників з рецептами
 USER_FAVORITES = {}
+# Словник для збереження деталей конкретного повідомлення (message_id -> {title, url})
+MESSAGE_RECIPES = {}
 
 def fetch_social_media_data(url: str, temp_dir: str):
     ydl_opts = {
@@ -70,7 +72,7 @@ async def cmd_start(message: types.Message):
         "Твій персональний AI-шеф та нутриціолог у Telegram!\n\n"
         "🔗 **Що я вмію:**\n"
         "• Витягувати рецепти з посилань (Instagram Reels, TikTok, YouTube Shorts)\n"
-        "• Зберігати оригінальні посилання на відео разом із рецептом\n"
+        "• Зберігати всі улюблені рецепти окремо з посиланнями на оригінали\n"
         "• Шукати рецепти та рахувати КБЖВ за назвою або інгредієнтом\n\n"
         "Просто надішли посилання або назву страви!",
         reply_markup=builder.as_markup(),
@@ -84,9 +86,9 @@ async def cmd_help(message: types.Message):
         "1️⃣ **Як отримати рецепт з відео?**\n"
         "Скинь посилання на Reels, TikTok або YouTube-шортс. Бот сформує рецепт і додасть кнопку на оригінал.\n\n"
         "2️⃣ **Як зберегти в улюблені?**\n"
-        "Під кожним рецептом натисни «⭐ Зберегти в улюблені». Посилання на відео збережеться разом із ним!\n\n"
+        "Під кожним рецептом натисни «⭐ Зберегти в улюблені». Кожен рецепт тепер зберігається окремо!\n\n"
         "3️⃣ **Команди:**\n"
-        "/favorites - Переглянути збережені рецепти з посиланнями",
+        "/favorites - Переглянути всі збережені рецепти з клікабельними посиланнями",
         parse_mode="Markdown"
     )
 
@@ -107,7 +109,7 @@ async def cmd_favorites(message: types.Message):
         url = item["url"]
         text += f"{idx}. **{title}**\n"
         if url:
-            builder.button(text=f"▶️ {idx}. {title[:25]}...", url=url)
+            builder.button(text=f"▶️ {idx}. {title[:22]}...", url=url)
             
     builder.adjust(1)
     await message.answer(text, reply_markup=builder.as_markup() if favs else None, parse_mode="Markdown")
@@ -135,18 +137,14 @@ async def cb_show_favs(callback: types.CallbackQuery):
             url = item["url"]
             text += f"{idx}. **{title}**\n"
             if url:
-                builder.button(text=f"▶️ {idx}. {title[:25]}...", url=url)
+                builder.button(text=f"▶️ {idx}. {title[:22]}...", url=url)
         builder.adjust(1)
         await callback.message.answer(text, reply_markup=builder.as_markup(), parse_mode="Markdown")
     await callback.answer()
 
-# Зберігаємо дані останнього запиту для кожного користувача, щоб кнопка знала посилання
-LAST_USER_RECIPES = {}
-
 @dp.message()
 async def handle_message(message: types.Message):
     user_text = (message.text or "").strip()
-    user_id = message.from_user.id
     if not user_text:
         return
 
@@ -206,8 +204,10 @@ async def handle_message(message: types.Message):
                 recipe_text = response.text
                 recipe_title = recipe_text.split('\n')[0].replace("🍽️", "").replace("**", "").strip()
                 
-                # Запам'ятовуємо для цього юзера останній рецепт та посилання
-                LAST_USER_RECIPES[user_id] = {"title": recipe_title, "url": source_url}
+                sent_msg = await message.answer(recipe_text, parse_mode="Markdown")
+                
+                # Прив'язуємо дані конкретного повідомлення за його ID
+                MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
 
                 keyboard = InlineKeyboardBuilder()
                 keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
@@ -215,7 +215,8 @@ async def handle_message(message: types.Message):
                     keyboard.button(text="🔗 Дивитися оригінал відео", url=source_url)
                 keyboard.adjust(1)
                 
-                await message.answer(recipe_text, reply_markup=keyboard.as_markup(), parse_mode="Markdown")
+                # Додаємо клавіатуру до вже надісланого повідомлення
+                await sent_msg.edit_reply_markup(reply_markup=keyboard.as_markup())
 
             except Exception as e:
                 logging.error(f"Помилка при аналізі за посиланням AI: {e}")
@@ -251,13 +252,15 @@ async def handle_message(message: types.Message):
             
             recipe_text = response.text
             recipe_title = recipe_text.split('\n')[0].replace("🍽️", "").replace("**", "").strip()
-            LAST_USER_RECIPES[user_id] = {"title": recipe_title, "url": ""}
+            
+            sent_msg = await message.answer(recipe_text, parse_mode="Markdown")
+            MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": ""}
 
             keyboard = InlineKeyboardBuilder()
             keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
             keyboard.adjust(1)
             
-            await message.answer(recipe_text, reply_markup=keyboard.as_markup(), parse_mode="Markdown")
+            await sent_msg.edit_reply_markup(reply_markup=keyboard.as_markup())
 
         except Exception as e:
             logging.error(f"Помилка при запиті до AI: {e}")
@@ -266,20 +269,21 @@ async def handle_message(message: types.Message):
 @dp.callback_query(lambda c: c.data == "save_fav")
 async def process_save_favorite(callback: types.CallbackQuery):
     user_id = callback.from_user.id
+    msg_id = callback.message.message_id
     
-    if user_id not in LAST_USER_RECIPES:
-        await callback.answer("⚠️ Не вдалося знайти рецепт для збереження.", show_alert=True)
+    if msg_id not in MESSAGE_RECIPES:
+        await callback.answer("⚠️ Не вдалося знайти цей рецепт для збереження.", show_alert=True)
         return
         
-    recipe_info = LAST_USER_RECIPES[user_id]
+    recipe_info = MESSAGE_RECIPES[msg_id]
     
     if user_id not in USER_FAVORITES:
         USER_FAVORITES[user_id] = []
     
-    # Перевіряємо чи вже є
+    # Перевіряємо чи такий рецепт уже є в улюблених у цього користувача
     if recipe_info not in USER_FAVORITES[user_id]:
         USER_FAVORITES[user_id].append(recipe_info)
-        await callback.answer("✅ Рецепт та посилання успішно збережено в улюблені!", show_alert=True)
+        await callback.answer("✅ Рецепт успішно додано до улюблених!", show_alert=True)
     else:
         await callback.answer("ℹ️ Цей рецепт уже є у вашому списку улюблених!", show_alert=True)
 

@@ -4,7 +4,7 @@ from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
 
 # Вставте сюди токен вашого бота від BotFather
-TOKEN = "ВАШ_ТОКЕН_БОТА"
+TOKEN = "9071984070:AAFspnvOhVf6Pc2DayzJyQvdweW-IBIIigM"
 
 # Налаштовуємо логування для відстеження роботи бота
 logging.basicConfig(level=logging.INFO)

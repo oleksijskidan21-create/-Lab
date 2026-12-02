@@ -70,6 +70,7 @@ async def start_web_server():
 
 async def main():
     await start_web_server()
+    await bot.delete_webhook(drop_pending_updates=True)
     print("🥙ЇжLab🔎 запущено та готовий шукати рецепти!")
     await dp.start_polling(bot)
 

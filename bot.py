@@ -21,9 +21,8 @@ dp = Dispatcher()
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 MESSAGE_RECIPES = {}
-AUTHORIZED_USERS = set()
 
-# --- БАЗА ДАНИХ SQLITE ---
+# --- БАЗА ДАНИХ SQLITE (Зберігає і улюблені, і паролі назавжди) ---
 DB_FILE = "favorites.db"
 
 def init_db():
@@ -37,10 +36,30 @@ def init_db():
             UNIQUE(user_id, title)
         )
     ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS authorized_users (
+            user_id INTEGER PRIMARY KEY
+        )
+    ''')
     conn.commit()
     conn.close()
 
 init_db()
+
+def is_user_authorized(user_id: int) -> bool:
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("SELECT user_id FROM authorized_users WHERE user_id = ?", (user_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row is not None
+
+def authorize_user_in_db(user_id: int):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("INSERT OR IGNORE INTO authorized_users (user_id) VALUES (?)", (user_id,))
+    conn.commit()
+    conn.close()
 
 def db_add_favorite(user_id: int, title: str, url: str):
     conn = sqlite3.connect(DB_FILE)
@@ -66,7 +85,7 @@ def db_get_favorites(user_id: int):
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
-    if user_id not in AUTHORIZED_USERS:
+    if not is_user_authorized(user_id):
         await message.answer("🔐 Привіт! Цей бот захищений паролем.\n\nБудь ласка, введіть секретний пароль доступу:")
         return
 
@@ -89,7 +108,7 @@ async def cmd_start(message: types.Message):
 
 @dp.message(Command("help"))
 async def cmd_help(message: types.Message):
-    if message.from_user.id not in AUTHORIZED_USERS:
+    if not is_user_authorized(message.from_user.id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
         
@@ -103,7 +122,7 @@ async def cmd_help(message: types.Message):
 @dp.message(Command("favorites"))
 async def cmd_favorites(message: types.Message):
     user_id = message.from_user.id
-    if user_id not in AUTHORIZED_USERS:
+    if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
 
@@ -157,15 +176,15 @@ async def handle_message(message: types.Message):
     if not user_text:
         return
 
-    if user_id not in AUTHORIZED_USERS:
+    if not is_user_authorized(user_id):
         if user_text == SECRET_PASSWORD:
-            AUTHORIZED_USERS.add(user_id)
+            authorize_user_in_db(user_id)
             builder = InlineKeyboardBuilder()
             builder.button(text="⭐ Мої улюблені рецепти", callback_data="show_favs")
             builder.button(text="📖 Допомога", callback_data="help_info")
             builder.adjust(1)
             await message.answer(
-                "✅ Пароль вірний! Доступ відкрито 🎉\n\nТепер ви можете надсилати посилання на рецепти або назви страв!",
+                "✅ Пароль вірний! Доступ відкрито назавжди 🎉\n\nТепер ви можете надсилати посилання на рецепти або назви страв!",
                 reply_markup=builder.as_markup()
             )
         else:

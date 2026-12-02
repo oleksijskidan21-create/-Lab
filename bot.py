@@ -12,7 +12,6 @@ from google import genai
 TOKEN = os.getenv("TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-# Секретний пароль для доступу до бота (можете змінити на свій)
 SECRET_PASSWORD = "3208"
 
 logging.basicConfig(level=logging.INFO)
@@ -22,10 +21,9 @@ dp = Dispatcher()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-# Сховища в пам'яті
 USER_FAVORITES = {}
 MESSAGE_RECIPES = {}
-AUTHORIZED_USERS = set()  # Список користувачів, які вже ввели правильний пароль
+AUTHORIZED_USERS = set()
 
 def fetch_social_media_data(url: str, temp_dir: str):
     ydl_opts = {
@@ -66,7 +64,6 @@ def fetch_social_media_data(url: str, temp_dir: str):
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
-    
     if user_id not in AUTHORIZED_USERS:
         await message.answer("🔐 Привіт! Цей бот захищений паролем.\n\nБудь ласка, введіть секретний пароль доступу:")
         return
@@ -112,7 +109,7 @@ async def cmd_favorites(message: types.Message):
 
     favs = USER_FAVORITES.get(user_id, [])
     if not favs:
-        await message.answer("⭐ У вас поки немає збережених улюблених рецептів.")
+        await message.answer("⭐ У вас поки немає збережених улюблених рецептів.\nНатискайте «⭐ Зберегти в улюблені» під рецептами!")
         return
 
     text = "⭐ **Ваші улюблені рецепти:**\n\n"
@@ -160,7 +157,6 @@ async def handle_message(message: types.Message):
     if not user_text:
         return
 
-    # Перевірка авторизації за паролем
     if user_id not in AUTHORIZED_USERS:
         if user_text == SECRET_PASSWORD:
             AUTHORIZED_USERS.add(user_id)
@@ -296,17 +292,37 @@ async def process_save_favorite(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     msg_id = callback.message.message_id
     
-    if msg_id not in MESSAGE_RECIPES:
-        await callback.answer("⚠️ Не вдалося знайти цей рецепт для збереження.", show_alert=True)
-        return
-        
-    recipe_info = MESSAGE_RECIPES[msg_id]
+    # Надійний пошук: якщо в пам'яті немає, витягуємо з тексту повідомлення та кнопок автоматично
+    if msg_id in MESSAGE_RECIPES:
+        recipe_info = MESSAGE_RECIPES[msg_id]
+    else:
+        recipe_text = callback.message.text or callback.message.caption or ""
+        lines = [line.strip() for line in recipe_text.split('\n') if line.strip()]
+        recipe_title = "Рецепт"
+        for line in lines:
+            if "НАЗВА" in line or "**" in line:
+                recipe_title = line.replace("🍽️", "").replace("**", "").strip()
+                break
+        if not recipe_title and lines:
+            recipe_title = lines[0]
+            
+        # Шукаємо оригінальне посилання з інлайн-кнопок повідомлення
+        found_url = ""
+        if callback.message.reply_markup:
+            for row in callback.message.reply_markup.inline_keyboard:
+                for btn in row:
+                    if btn.url and ("instagram.com" in btn.url or "tiktok.com" in btn.url or "youtu" in btn.url):
+                        found_url = btn.url
+                        break
+                        
+        recipe_info = {"title": recipe_title, "url": found_url}
+    
     if user_id not in USER_FAVORITES:
         USER_FAVORITES[user_id] = []
     
     if recipe_info not in USER_FAVORITES[user_id]:
         USER_FAVORITES[user_id].append(recipe_info)
-        await callback.answer("✅ Рецепт та посилання успішно збережено в улюблені!", show_alert=True)
+        await callback.answer("✅ Рецепт успішно додано до улюблених!", show_alert=True)
     else:
         await callback.answer("ℹ️ Цей рецепт уже є у вашому списку улюблених!", show_alert=True)
 

@@ -79,7 +79,7 @@ async def cmd_start(message: types.Message):
         "Привіт! Я 🥙 **ЇжLab** 🔎\n\n"
         "Твій персональний AI-шеф та нутриціолог у Telegram!\n\n"
         "🔗 **Що я вмію:**\n"
-        "• Миттєво створювати рецепти за посиланнями та назвами 📸\n"
+        "• Створювати рецепти за посиланнями та назвами 📸\n"
         "• Зберігати рецепти назавжди у базу даних SQLite 🗄️\n"
         "• Раховувати КБЖВ\n\n"
         "Просто надішли посилання або назву страви!",
@@ -196,8 +196,9 @@ async def handle_message(message: types.Message):
             "• На всю порцію: ...\n"
         )
 
+        # Використовуємо перевірену модель
         response = ai_client.models.generate_content(
-            model='gemini-2.5-flash',
+            model='gemini-2.0-flash',
             contents=prompt,
         )
         await status_msg.delete()
@@ -222,8 +223,8 @@ async def handle_message(message: types.Message):
         MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
 
     except Exception as e:
-        logging.error(f"Помилка при генерації рецепта: {e}")
-        await status_msg.edit_text("⚠️ Виникла помилка під час обробки запиту. Спробуйте ще раз!")
+        logging.error(f"Помилка при генерації рецепта через Gemini: {e}")
+        await status_msg.edit_text(f"⚠️ Помилка AI: {str(e)[:100]}")
 
 @dp.callback_query(lambda c: c.data == "save_fav")
 async def process_save_favorite(callback: types.CallbackQuery):

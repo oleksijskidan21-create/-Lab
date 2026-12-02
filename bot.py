@@ -17,7 +17,7 @@ dp = Dispatcher()
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     await message.answer(
-        "Привіт! Я **🥙ЇжLab🔎** 🍳\n"
+        "Привіт! Я 🥙ЇжLab🔎 🍳\n"
         "Я допоможу перетворити посилання на рецепт у зручний текст і порахую КБЖВ.\n"
         "Надішли мені деталі або інгредієнти, і я все розпишу!"
     )

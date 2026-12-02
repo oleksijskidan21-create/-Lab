@@ -13,7 +13,7 @@ from google import genai
 TOKEN = os.getenv("TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-SECRET_PASSWORD = "3208"
+SECRET_PASSWORD = "3208"  # Ваш актуальний пароль згідно зі скріншотом
 
 logging.basicConfig(level=logging.INFO)
 
@@ -25,7 +25,7 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 MESSAGE_RECIPES = {}
 AUTHORIZED_USERS = set()
 
-# --- НАЛАШТУВАННЯ БАЗИ ДАНИХ SQLITE ---
+# --- БАЗА ДАНИХ SQLITE ---
 DB_FILE = "favorites.db"
 
 def init_db():
@@ -72,7 +72,7 @@ def fetch_social_media_data(url: str, temp_dir: str):
         'outtmpl': os.path.join(temp_dir, 'video.%(ext)s'),
         'quiet': True,
         'no_warnings': True,
-        'socket_timeout': 10,
+        'socket_timeout': 8,
         'max_filesize': 25 * 1024 * 1024,
     }
     description = ""
@@ -81,24 +81,11 @@ def fetch_social_media_data(url: str, temp_dir: str):
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            info = ydl.extract_info(url, download=False)
             title = info.get('title', '')
             description = info.get('description', '')
-            filename = ydl.prepare_filename(info)
-            if os.path.exists(filename):
-                video_path = filename
     except Exception as e:
-        logging.warning(f"Не вдалося завантажити відеофайл напряму: {e}")
-
-    if not description:
-        try:
-            ydl_opts_meta = {'quiet': True, 'no_warnings': True, 'skip_download': True}
-            with yt_dlp.YoutubeDL(ydl_opts_meta) as ydl:
-                info = ydl.extract_info(url, download=False)
-                title = info.get('title', '') or title
-                description = info.get('description', '') or description
-        except Exception as inner_e:
-            logging.error(f"Не вдалося витягнути опис через yt-dlp: {inner_e}")
+        logging.warning(f"Не вдалося отримати метадані через yt-dlp: {e}")
 
     return title, description, video_path
 
@@ -135,9 +122,9 @@ async def cmd_help(message: types.Message):
     await message.answer(
         "📖 **Довідка по роботі з ЇжLab:**\n\n"
         "1️⃣ **Як отримати рецепт з відео?**\n"
-        "Скинь посилання на Reels, TikTok або YouTube-шортс. Бот надішле фото страви та детальний рецепт.\n\n"
+        "Скинь посилання на Reels, TikTok або YouTube-шортс.\n\n"
         "2️⃣ **Команди:**\n"
-        "/favorites - Переглянути надійні збережені рецепти",
+        "/favorites - Переглянути збережені рецепти",
         parse_mode="Markdown"
     )
 
@@ -220,121 +207,63 @@ async def handle_message(message: types.Message):
     is_url = user_text.startswith("http://") or user_text.startswith("https://") or "instagram.com" in user_text or "tiktok.com" in user_text or "youtu" in user_text
     source_url = user_text if is_url else ""
 
-    status_msg = await message.answer("📥 Готую апетитну фото-обкладинку та рецепт...")
+    status_msg = await message.answer("📥 Аналізую посилання та готую рецепт...")
 
-    if is_url:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            loop = asyncio.get_running_loop()
-            title, description, video_path = await loop.run_in_executor(
-                None, fetch_social_media_data, user_text, temp_dir
-            )
-
-            if not description and not video_path:
-                description = f"Пряме посилання на рецепт: {user_text}"
-
-            prompt = (
-                "Ти професійний шеф-кухар та нутриціолог. Користувач надіслав посилання на рецепт у соцмережах.\n"
-                f"Заголовок сторінки/відео: {title}\n"
-                f"Текстовий опис або посилання: {description}\n\n"
-                "Сформуй супер-гарний, структурований рецепт українською мовою з емодзі:\n"
-                "🍽️ **НАЗВА СТРАВИ**\n\n"
-                "📝 **Порада від шефа**\n\n"
-                "🛒 **Інгредієнти:**\n"
-                "(маркований список з емодзі та грамуванням)\n\n"
-                "👩‍🍳 **Покрокове приготування:**\n"
-                "(нумеровані кроки)\n\n"
-                "🔥 **Харчова цінність (КБЖВ):**\n"
-                "• На 100 г: 💧 Калорії — ... ккал | 🥩 Білки — ... г | 🥑 Жири — ... г | 🍞 Вуглеводи — ... г\n"
-                "• На всю порцію: ...\n"
-            )
-
-            uploaded_file = None
-            try:
-                contents = [prompt]
-                if video_path:
-                    uploaded_file = ai_client.files.upload(file=video_path)
-                    while uploaded_file.state.name == "PROCESSING":
-                        await asyncio.sleep(2)
-                        uploaded_file = ai_client.files.get(name=uploaded_file.name)
-                    if uploaded_file.state.name == "ACTIVE":
-                        contents.append(uploaded_file)
-
-                response = ai_client.models.generate_content(
-                    model='gemini-3.5-flash-lite',
-                    contents=contents,
+    try:
+        description = ""
+        title = ""
+        if is_url:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                loop = asyncio.get_running_loop()
+                title, description, _ = await loop.run_in_executor(
+                    None, fetch_social_media_data, user_text, temp_dir
                 )
-                await status_msg.delete()
-                
-                recipe_text = response.text
-                recipe_title = recipe_text.split('\n')[0].replace("🍽️", "").replace("**", "").strip()
-                
-                photo_url = "https://images.unsplash.com/photo-1543353071-10c8ba85a904?auto=format&fit=crop&w=1000&q=80"
-                
-                keyboard = InlineKeyboardBuilder()
-                keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
-                if source_url:
-                    keyboard.button(text="🔗 Дивитися оригінал відео", url=source_url)
-                keyboard.adjust(1)
-                
-                sent_msg = await message.answer_photo(
-                    photo=photo_url,
-                    caption=recipe_text,
-                    reply_markup=keyboard.as_markup(),
-                    parse_mode="Markdown"
-                )
-                MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
+            if not description:
+                description = f"Посилання на рецепт: {user_text}"
 
-            except Exception as e:
-                logging.error(f"Помилка при аналізі за посиланням AI: {e}")
-                await status_msg.edit_text("⚠️ Виникла помилка під час обробки рецепта. Спробуйте ще раз!")
-            finally:
-                if uploaded_file:
-                    try:
-                        ai_client.files.delete(name=uploaded_file.name)
-                    except Exception:
-                        pass
-    else:
-        try:
-            prompt = (
-                f"Користувач надіслав запит: '{user_text}'. "
-                "Запропонуй найкращий популярний рецепт із цим продуктом або розпиши вказану страву українською мовою:\n"
-                "🍽️ **НАЗВА СТРАВИ**\n\n"
-                "📝 **Порада від шефа**\n\n"
-                "🛒 **Інгредієнти:**\n"
-                "(з грамуванням, списком з емодзі)\n\n"
-                "👩‍🍳 **Покрокове приготування:**\n"
-                "(нумеровані кроки)\n\n"
-                "🔥 **Харчова цінність (КБЖВ):**\n"
-                "• На 100 г: 💧 Калорії — ... ккал | 🥩 Білки — ... г | 🥑 Жири — ... г | 🍞 Вуглеводи — ... г\n"
-                "• На всю порцію: ...\n"
-            )
+        prompt = (
+            f"Користувач надіслав запит: '{user_text}'. "
+            f"Заголовок/опис з мережі: {title} {description}\n\n"
+            "Сформуй супер-гарний, структурований рецепт українською мовою з емодзі:\n"
+            "🍽️ **НАЗВА СТРАВИ**\n\n"
+            "📝 **Порада від шефа**\n\n"
+            "🛒 **Інгредієнти:**\n"
+            "(маркований список з емодзі та грамуванням)\n\n"
+            "👩‍🍳 **Покрокове приготування:**\n"
+            "(нумеровані кроки)\n\n"
+            "🔥 **Харчова цінність (КБЖВ):**\n"
+            "• На 100 г: 💧 Калорії — ... ккал | 🥩 Білки — ... г | 🥑 Жири — ... г | 🍞 Вуглеводи — ... г\n"
+            "• На всю порцію: ...\n"
+        )
 
-            response = ai_client.models.generate_content(
-                model='gemini-3.5-flash-lite',
-                contents=prompt,
-            )
-            await status_msg.delete()
-            
-            recipe_text = response.text
-            recipe_title = recipe_text.split('\n')[0].replace("🍽️", "").replace("**", "").strip()
-            
-            photo_url = "https://images.unsplash.com/photo-1498837167922-ddd27525d352?auto=format&fit=crop&w=1000&q=80"
-            
-            keyboard = InlineKeyboardBuilder()
-            keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
-            keyboard.adjust(1)
-            
-            sent_msg = await message.answer_photo(
-                photo=photo_url,
-                caption=recipe_text,
-                reply_markup=keyboard.as_markup(),
-                parse_mode="Markdown"
-            )
-            MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": ""}
+        response = ai_client.models.generate_content(
+            model='gemini-2.5-flash',
+            contents=prompt,
+        )
+        await status_msg.delete()
+        
+        recipe_text = response.text
+        recipe_title = recipe_text.split('\n')[0].replace("🍽️", "").replace("**", "").strip()
+        
+        photo_url = "https://images.unsplash.com/photo-1543353071-10c8ba85a904?auto=format&fit=crop&w=1000&q=80"
+        
+        keyboard = InlineKeyboardBuilder()
+        keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
+        if source_url:
+            keyboard.button(text="🔗 Дивитися оригінал відео", url=source_url)
+        keyboard.adjust(1)
+        
+        sent_msg = await message.answer_photo(
+            photo=photo_url,
+            caption=recipe_text,
+            reply_markup=keyboard.as_markup(),
+            parse_mode="Markdown"
+        )
+        MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
 
-        except Exception as e:
-            logging.error(f"Помилка при запиті до AI: {e}")
-            await status_msg.edit_text("⚠️ Виникла помилка під час обробки рецепта. Спробуйте ще раз трохи пізніше!")
+    except Exception as e:
+        logging.error(f"Помилка при генерації рецепта: {e}")
+        await status_msg.edit_text("⚠️ Виникла помилка під час обробки запиту. Спробуйте ще раз або надішліть назву страви текстовим повідомленням!")
 
 @dp.callback_query(lambda c: c.data == "save_fav")
 async def process_save_favorite(callback: types.CallbackQuery):

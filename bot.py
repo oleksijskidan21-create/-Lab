@@ -6,6 +6,7 @@ import yt_dlp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 from google import genai
 
 TOKEN = os.getenv("TOKEN")
@@ -18,8 +19,10 @@ dp = Dispatcher()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
+# Тимчасове сховище улюблених рецептів для користувачів (у пам'яті бота)
+USER_FAVORITES = {}
+
 def fetch_social_media_data(url: str, temp_dir: str):
-    """Надійно витягує метадані, опис та пробує завантажити відео."""
     ydl_opts = {
         'format': 'worst[ext=mp4]/worst',
         'outtmpl': os.path.join(temp_dir, 'video.%(ext)s'),
@@ -32,7 +35,6 @@ def fetch_social_media_data(url: str, temp_dir: str):
     title = ""
     video_path = None
 
-    # Спроба 1: Отримати повну інформацію разом із завантаженням медіа
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -42,9 +44,8 @@ def fetch_social_media_data(url: str, temp_dir: str):
             if os.path.exists(filename):
                 video_path = filename
     except Exception as e:
-        logging.warning(f"Не вдалося завантажити відеофайл напряму (можливо, захист соцмережі): {e}")
+        logging.warning(f"Не вдалося завантажити відеофайл напряму: {e}")
 
-    # Спроба 2: Якщо опис не знайшовся, робимо спеціальний запит тільки на витягнення тексту/опису без скачування
     if not description:
         try:
             ydl_opts_meta = {'quiet': True, 'no_warnings': True, 'skip_download': True}
@@ -60,10 +61,26 @@ def fetch_social_media_data(url: str, temp_dir: str):
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     await message.answer(
-        "Привіт! Я 🥙ЇжLab🔎\n"
-        "Надішли мені посилання на рецепт з Instagram, TikTok або YouTube, "
-        "або просто назву страви — і я розпишу покроковий рецепт з КБЖВ!"
+        "Привіт! Я 🥙 **ЇжLab** 🔎\n\n"
+        "Надішли мені посилання на рецепт із Instagram, TikTok чи YouTube, або просто назву страви/інгредієнт — "
+        "і я зроблю неймовірно апетитний, структурований рецепт із КБЖВ та емодзі!\n\n"
+        "⭐ Кожен рецепт можна зберегти в Улюблені, а команда /favorites покаже збережене.",
+        parse_mode="Markdown"
     )
+
+@dp.message(Command("favorites"))
+async def cmd_favorites(message: types.Message):
+    user_id = message.from_user.id
+    favs = USER_FAVORITES.get(user_id, [])
+    
+    if not favs:
+        await message.answer("⭐ У вас поки немає збережених улюблених рецептів. Натискайте кнопку «⭐ Зберегти в улюблені» під рецептами!")
+        return
+
+    text = "⭐ **Ваші улюблені рецепти:**\n\n"
+    for idx, recipe in enumerate(favs, 1):
+        text += f"{idx}. {recipe}\n"
+    await message.answer(text, parse_mode="Markdown")
 
 @dp.message()
 async def handle_message(message: types.Message):
@@ -85,22 +102,27 @@ async def handle_message(message: types.Message):
                 None, fetch_social_media_data, user_text, temp_dir
             )
 
-            # Якщо навіть через блокування немає опису, передаємо саме посилання для прямого аналізу AI
             if not description and not video_path:
                 description = f"Пряме посилання на рецепт: {user_text}"
 
-            await status_msg.edit_text("🍳 Аналізую рецепт і рахую КБЖВ...")
+            await status_msg.edit_text("🍳 Створюю яскравий рецепт і рахую КБЖВ...")
 
             prompt = (
-                "Ти професійний шеф-кухар та нутриціолог. Користувач надідав посилання на рецепт у соцмережах.\n"
+                "Ти професійний шеф-кухар та нутриціолог. Користувач надіслав посилання на рецепт у соцмережах.\n"
                 f"Заголовок сторінки/відео: {title}\n"
                 f"Текстовий опис або посилання: {description}\n\n"
-                "Сформуй чіткий структурований рецепт українською мовою на основі цих даних:\n"
-                "1. Назва страви.\n"
-                "2. Інгредієнти з грамуванням (якщо в описі є точні пропорції — використай їх, якщо ні — оціни класичну кількість для цієї страви).\n"
-                "3. Покрокова інструкція приготування.\n"
-                "4. Розрахунок КБЖВ (на 100 г та на всю порцію: калорії, білки, жири, вуглеводи).\n"
-                "Якщо за цим посиланням немає жодної інформації про їжу чи кулінарію, ввічливо повідом про це."
+                "Сформуй супер-гарний, структурований рецепт українською мовою, використовуючи багато емодзі, "
+                "чіткі списки та візуальні розділювачі (наприклад, лінійки з емодзі або жирний текст):\n"
+                "🍽️ **НАЗВА СТРАВИ** (зроби гарну назву жирним шрифтом)\n\n"
+                "📝 **Короткий опис / Порада від шефа** (1-2 речення)\n\n"
+                "🛒 **Інгредієнти:**\n"
+                "(список інгредієнтів з точним грамуванням у вигляді маркованого списку з емодзі)\n\n"
+                "👩‍🍳 **Покрокове приготування:**\n"
+                "(нумерований список кроків з емодзі для кожного кроку)\n\n"
+                "🔥 **Харчова цінність (КБЖВ):**\n"
+                "• На 100 г: 💧 Калорії — ... ккал | 🥩 Білки — ... г | 🥑 Жири — ... г | 🍞 Вуглеводи — ... г\n"
+                "• На всю порцію: ...\n"
+                "Зроби текст максимально живим, стильним і приємним для читання!"
             )
 
             uploaded_file = None
@@ -119,7 +141,12 @@ async def handle_message(message: types.Message):
                     contents=contents,
                 )
                 await status_msg.delete()
-                await message.answer(response.text)
+                
+                # Створюємо інлайн-кнопку для збереження в улюблені
+                keyboard = InlineKeyboardBuilder()
+                keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
+                
+                await message.answer(response.text, reply_markup=keyboard.as_markup(), parse_mode="Markdown")
 
             except Exception as e:
                 logging.error(f"Помилка при аналізі за посиланням AI: {e}")
@@ -131,17 +158,21 @@ async def handle_message(message: types.Message):
                     except Exception:
                         pass
     else:
-        status_msg = await message.answer("🍳 Готую рецепт і рахую калорії, зачекайте хвилиночку...")
+        status_msg = await message.answer("🍳 Створюю яскравий рецепт і рахую КБЖВ...")
         try:
             prompt = (
                 f"Користувач надіслав запит: '{user_text}'. "
-                "Якщо це назва страви, рецепт або набір продуктів (навіть один продукт, як-от 'Авокадо' чи 'Курка'), "
-                "запропонуй найкращий популярний рецепт із цим продуктом або розпиши вказану страву українською мовою:\n"
-                "1. Назва страви.\n"
-                "2. Інгредієнти з грамуванням.\n"
-                "3. Покрокова інструкція приготування.\n"
-                "4. Приблизний розрахунок КБЖВ (на 100 г та на всю порцію: калорії, білки, жири, вуглеводи).\n"
-                "Якщо текст зовсім не стосується кулінарії чи продуктів, ввічливо поясни, що ти допомагаєш тільки з рецептами та КБЖВ."
+                "Запропонуй найкращий популярний рецепт із цим продуктом або розпиши вказану страву українською мовою, "
+                "використовуючи багато емодзі, стильні списки та гарне форматування:\n"
+                "🍽️ **НАЗВА СТРАВИ**\n\n"
+                "📝 **Порада від шефа**\n\n"
+                "🛒 **Інгредієнти:**\n"
+                "(з грамуванням, списком з емодзі)\n\n"
+                "👩‍🍳 **Покрокове приготування:**\n"
+                "(нумеровані кроки)\n\n"
+                "🔥 **Харчова цінність (КБЖВ):**\n"
+                "• На 100 г: 💧 Калорії — ... ккал | 🥩 Білки — ... г | 🥑 Жири — ... г | 🍞 Вуглеводи — ... г\n"
+                "• На всю порцію: ...\n"
             )
 
             response = ai_client.models.generate_content(
@@ -149,11 +180,32 @@ async def handle_message(message: types.Message):
                 contents=prompt,
             )
             await status_msg.delete()
-            await message.answer(response.text)
+            
+            keyboard = InlineKeyboardBuilder()
+            keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
+            
+            await message.answer(response.text, reply_markup=keyboard.as_markup(), parse_mode="Markdown")
 
         except Exception as e:
             logging.error(f"Помилка при запиті до AI: {e}")
             await status_msg.edit_text("⚠️ Виникла помилка під час обробки рецепта. Спробуйте ще раз трохи пізніше!")
+
+@dp.callback_query(lambda c: c.data == "save_fav")
+async def process_save_favorite(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    # Витягуємо текст рецепта з повідомлення
+    recipe_text = callback.message.text or callback.message.caption or "Рецепт"
+    # Візьмемо перші 50 символів або першу стрічку як назву
+    recipe_title = recipe_text.split('\n')[0].replace("🍽️", "").strip()
+    
+    if user_id not in USER_FAVORITES:
+        USER_FAVORITES[user_id] = []
+    
+    if recipe_title not in USER_FAVORITES[user_id]:
+        USER_FAVORITES[user_id].append(recipe_title)
+        await callback.answer("✅ Рецепт успішно збережено в улюблені!", show_alert=True)
+    else:
+        await callback.answer("ℹ️ Цей рецепт уже є у вашому списку улюблених!", show_alert=True)
 
 async def health_check(request):
     return web.Response(text="🥙ЇжLab🔎 is running!")

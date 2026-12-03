@@ -1,11 +1,13 @@
 import os
 import re
+import io
 import asyncio
 import logging
 import sqlite3
+from datetime import datetime
 from urllib.parse import quote, urlparse, unquote
 from aiohttp import web
-from aiogram import Bot, Dispatcher, types
+from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from google import genai
@@ -25,7 +27,8 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 MESSAGE_RECIPES = {}
 
-DB_FILE = "favorites.db"
+DB_DIR = "/data" if os.path.isdir("/data") else "."
+DB_FILE = os.path.join(DB_DIR, "favorites.db")
 
 def init_db():
     conn = sqlite3.connect(DB_FILE)
@@ -41,6 +44,18 @@ def init_db():
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS authorized_users (
             user_id INTEGER PRIMARY KEY
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS daily_food_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            log_date TEXT,
+            meal_text TEXT,
+            calories REAL,
+            protein REAL,
+            fat REAL,
+            carbs REAL
         )
     """)
     conn.commit()
@@ -84,6 +99,29 @@ def db_get_favorites(user_id: int):
     conn.close()
     return [{"title": row[0], "url": row[1]} for row in rows]
 
+def db_add_food_log(user_id: int, meal_text: str, kcal: float, prot: float, fat: float, carbs: float):
+    today = datetime.now().strftime("%Y-%m-%d")
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT INTO daily_food_log (user_id, log_date, meal_text, calories, protein, fat, carbs) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (user_id, today, meal_text[:120], kcal, prot, fat, carbs)
+    )
+    conn.commit()
+    conn.close()
+
+def db_get_today_summary(user_id: int):
+    today = datetime.now().strftime("%Y-%m-%d")
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT meal_text, calories, protein, fat, carbs FROM daily_food_log WHERE user_id = ? AND log_date = ?",
+        (user_id, today)
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
 def extract_slug_hint(url: str) -> str:
     try:
         parsed = urlparse(url)
@@ -97,7 +135,7 @@ def extract_slug_hint(url: str) -> str:
         pass
     return ""
 
-def generate_with_fallback(prompt: str, use_search: bool = False) -> str:
+def generate_with_fallback(contents, use_search: bool = False) -> str:
     preferred_models = [
         "gemini-3-flash-preview",
         "gemini-3.1-flash-lite-preview",
@@ -120,7 +158,7 @@ def generate_with_fallback(prompt: str, use_search: bool = False) -> str:
     for model_name in preferred_models:
         tried.add(model_name)
         try:
-            kwargs = {"model": model_name, "contents": prompt}
+            kwargs = {"model": model_name, "contents": contents}
             if config:
                 kwargs["config"] = config
             response = ai_client.models.generate_content(**kwargs)
@@ -129,7 +167,7 @@ def generate_with_fallback(prompt: str, use_search: bool = False) -> str:
         except Exception as e:
             if config:
                 try:
-                    response = ai_client.models.generate_content(model=model_name, contents=prompt)
+                    response = ai_client.models.generate_content(model=model_name, contents=contents)
                     if response and response.text:
                         return response.text
                 except Exception as e2:
@@ -148,7 +186,7 @@ def generate_with_fallback(prompt: str, use_search: bool = False) -> str:
                 continue
             tried.add(clean_name)
             try:
-                response = ai_client.models.generate_content(model=clean_name, contents=prompt)
+                response = ai_client.models.generate_content(model=clean_name, contents=contents)
                 if response and response.text:
                     return response.text
             except Exception as e:
@@ -250,6 +288,28 @@ async def find_dish_photo_from_web(dish_query: str) -> str:
 
     return "https://images.unsplash.com/photo-1543353071-10c8ba85a904?auto=format&fit=crop&w=1000&q=80"
 
+def is_food_diary_query(text: str) -> bool:
+    lower = text.lower()
+    triggers = (
+        "я сьогодні їв", "сьогодні їв", "я їв", "я з'їв", "я зїв", "з'їв сьогодні",
+        "порахуй кбжу", "порахуй кбжв", "кбжу", "кбжв", "скільки калорій",
+        "на сніданок", "на обід", "на вечерю", "перекус", "мій раціон", "за день"
+    )
+    return any(t in lower for t in triggers)
+
+def parse_and_save_kcal(user_id: int, meal_desc: str, ai_response: str):
+    kcal_m = re.search(r"Разом[^\n]*?(\d+(?:[.,]\d+)?)\s*ккал", ai_response, re.I)
+    prot_m = re.search(r"Разом[^\n]*?Б:\s*(\d+(?:[.,]\d+)?)", ai_response, re.I)
+    fat_m = re.search(r"Разом[^\n]*?Ж:\s*(\d+(?:[.,]\d+)?)", ai_response, re.I)
+    carb_m = re.search(r"Разом[^\n]*?В:\s*(\d+(?:[.,]\d+)?)", ai_response, re.I)
+
+    if kcal_m:
+        kcal = float(kcal_m.group(1).replace(",", "."))
+        prot = float(prot_m.group(1).replace(",", ".")) if prot_m else 0.0
+        fat = float(fat_m.group(1).replace(",", ".")) if fat_m else 0.0
+        carbs = float(carb_m.group(1).replace(",", ".")) if carb_m else 0.0
+        db_add_food_log(user_id, meal_desc, kcal, prot, fat, carbs)
+
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
@@ -259,18 +319,18 @@ async def cmd_start(message: types.Message):
 
     builder = InlineKeyboardBuilder()
     builder.button(text="⭐ Мої улюблені рецепти", callback_data="show_favs")
+    builder.button(text="📊 Мій раціон за сьогодні", callback_data="show_today_kcal")
     builder.button(text="📖 Допомога", callback_data="help_info")
     builder.adjust(1)
 
     await message.answer(
         "Привіт! Я 🥙 **ЇжLab** 🔎\n\n"
         "Твій персональний AI-шеф та нутриціолог у Telegram!\n\n"
-        "🔗 **Що я вмію:**\n"
-        "• Створювати рецепти за посиланнями та назвами 📸\n"
-        "• Підбирати реальні фото страв з інтернету 🖼️\n"
-        "• Зберігати рецепти у базу даних SQLite 🗄️\n"
-        "• Раховувати КБЖВ\n\n"
-        "Просто надішли посилання або назву страви!",
+        "🔥 **Що я вмію:**\n"
+        "• 📸 **КБЖВ по фото страви** — просто надішли фото тарілки!\n"
+        "• 🥗 **Підрахунок раціону** — напиши: *«Я сьогодні їв: 2 яйця, каша 150 г, кава»*\n"
+        "• 📖 **Рецепти з КБЖВ** — за назвою або посиланням на відео\n"
+        "• ⭐ **Збереження улюблених** назавжди у базі даних",
         reply_markup=builder.as_markup(),
         parse_mode="Markdown"
     )
@@ -283,10 +343,39 @@ async def cmd_help(message: types.Message):
 
     await message.answer(
         "📖 **Довідка по роботі з ЇжLab:**\n\n"
-        "1️⃣ Скинь назву страви або посилання.\n"
-        "2️⃣ Використовуй /favorites для перегляду збереженого.",
+        "1️⃣ **Аналіз фото їжі:** Надішли фото страви (можна додати підпис, наприклад *«порція 300 г»*) — я розпізнаю продукти та порахую КБЖВ.\n"
+        "2️⃣ **Щоденник харчування:** Напиши *«Я сьогодні їв: борщ 300 г, хліб 2 шматочки»* — я порахую КБЖВ і додам у статистику за день (/today).\n"
+        "3️⃣ **Пошук рецепта:** Напиши назву страви або скинь посилання.",
         parse_mode="Markdown"
     )
+
+@dp.message(Command("today"))
+async def cmd_today(message: types.Message):
+    user_id = message.from_user.id
+    if not is_user_authorized(user_id):
+        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
+        return
+
+    rows = db_get_today_summary(user_id)
+    if not rows:
+        await message.answer("📊 За сьогодні ще немає записів.\n\nНадішліть фото їжі або напишіть, що ви сьогодні їли!")
+        return
+
+    total_kcal = sum(r[1] for r in rows)
+    total_p = sum(r[2] for r in rows)
+    total_f = sum(r[3] for r in rows)
+    total_c = sum(r[4] for r in rows)
+
+    lines = ["📊 **Ваш раціон за сьогодні:**\n"]
+    for i, (meal, kcal, p, f, c) in enumerate(rows, 1):
+        lines.append(f"{i}. {meal} — **{kcal:.0f} ккал** (Б: {p:.1f} | Ж: {f:.1f} | В: {c:.1f})")
+
+    lines.append(
+        f"\n🔥 **Разом за день:**\n"
+        f"💧 Калорії: **{total_kcal:.0f} ккал**\n"
+        f"🥩 Білки: **{total_p:.1f} г** | 🥑 Жири: **{total_f:.1f} г** | 🍞 Вуглеводи: **{total_c:.1f} г**"
+    )
+    await message.answer("\n".join(lines), parse_mode="Markdown")
 
 @dp.message(Command("favorites"))
 async def cmd_favorites(message: types.Message):
@@ -315,7 +404,31 @@ async def cmd_favorites(message: types.Message):
 
 @dp.callback_query(lambda c: c.data == "help_info")
 async def cb_help(callback: types.CallbackQuery):
-    await callback.message.answer("📖 Просто надішли назву страви або посилання!", parse_mode="Markdown")
+    await callback.message.answer(
+        "📖 Надішліть **фото страви**, напишіть **що ви сьогодні їли**, або введіть **назву страви / посилання**!",
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+@dp.callback_query(lambda c: c.data == "show_today_kcal")
+async def cb_show_today(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    rows = db_get_today_summary(user_id)
+    if not rows:
+        await callback.message.answer("📊 За сьогодні ще немає записів. Надішліть фото їжі або напишіть, що ви сьогодні їли!")
+    else:
+        total_kcal = sum(r[1] for r in rows)
+        total_p = sum(r[2] for r in rows)
+        total_f = sum(r[3] for r in rows)
+        total_c = sum(r[4] for r in rows)
+        lines = ["📊 **Ваш раціон за сьогодні:**\n"]
+        for i, (meal, kcal, p, f, c) in enumerate(rows, 1):
+            lines.append(f"{i}. {meal} — **{kcal:.0f} ккал**")
+        lines.append(
+            f"\n🔥 **Разом за день:** **{total_kcal:.0f} ккал**\n"
+            f"🥩 Б: {total_p:.1f} г | 🥑 Ж: {total_f:.1f} г | 🍞 В: {total_c:.1f} г"
+        )
+        await callback.message.answer("\n".join(lines), parse_mode="Markdown")
     await callback.answer()
 
 @dp.callback_query(lambda c: c.data == "show_favs")
@@ -338,6 +451,62 @@ async def cb_show_favs(callback: types.CallbackQuery):
         await callback.message.answer(text, reply_markup=builder.as_markup(), parse_mode="Markdown")
     await callback.answer()
 
+@dp.message(F.photo)
+async def handle_photo_kcal(message: types.Message):
+    user_id = message.from_user.id
+    if not is_user_authorized(user_id):
+        await message.answer("🔐 Спочатку введіть секретний пароль доступу:")
+        return
+
+    if not ai_client:
+        await message.answer("⚠️ Штучний інтелект ще не налаштовано. Додайте ключ Gemini API!")
+        return
+
+    caption = (message.caption or "").strip()
+    status_msg = await message.answer("📸 Аналізую фото страви та розраховую КБЖВ...")
+
+    try:
+        photo = message.photo[-1]
+        file_info = await bot.get_file(photo.file_id)
+        buf = io.BytesIO()
+        await bot.download_file(file_info.file_path, buf)
+        image_bytes = buf.getvalue()
+
+        prompt = (
+            "Ти професійний нутриціолог. Проаналізуй це фото їжі"
+            f"{f' (уточнення користувача: {caption})' if caption else ''}.\n"
+            "Визнач усі страви/інгредієнти на фото, оціни приблизну вагу порції в грамах і розрахуй КБЖВ.\n"
+            "Відповідай українською мовою чітко за шаблоном:\n"
+            "🍽️ **Розпізнана страва:** (назва)\n\n"
+            "⚖️ **Склад та орієнтовна вага:**\n"
+            "• (продукт — ~... г: ... ккал)\n\n"
+            "🔥 **Разом за порцію:** ... ккал | Б: ... г | Ж: ... г | В: ... г\n"
+            "💡 **Коментар нутриціолога:** (1 коротке речення)"
+        )
+
+        contents = [
+            genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+            prompt,
+        ]
+
+        result_text = await asyncio.to_thread(generate_with_fallback, contents, False)
+        result_text = result_text.strip()
+
+        meal_title_match = re.search(r"Розпізнана страва:\*\*\s*(.+)", result_text)
+        meal_name = meal_title_match.group(1).strip() if meal_title_match else (caption or "Страва з фото")
+        parse_and_save_kcal(user_id, meal_name, result_text)
+
+        builder = InlineKeyboardBuilder()
+        builder.button(text="📊 Мій раціон за сьогодні", callback_data="show_today_kcal")
+        builder.adjust(1)
+
+        await status_msg.delete()
+        await message.answer(result_text, reply_markup=builder.as_markup(), parse_mode="Markdown")
+
+    except Exception as e:
+        logging.error("Помилка при аналізі фото: %s", e)
+        await status_msg.edit_text(f"⚠️ Не вдалося розпізнати фото: {str(e)[:200]}")
+
 @dp.message()
 async def handle_message(message: types.Message):
     user_text = (message.text or message.caption or "").strip()
@@ -350,11 +519,13 @@ async def handle_message(message: types.Message):
             authorize_user_in_db(user_id)
             builder = InlineKeyboardBuilder()
             builder.button(text="⭐ Мої улюблені рецепти", callback_data="show_favs")
-            builder.button(text="📖 Допомога", callback_data="help_info")
+            builder.button(text="📊 Мій раціон за сьогодні", callback_data="show_today_kcal")
             builder.adjust(1)
             await message.answer(
-                "✅ Пароль вірний! Доступ відкрито 🎉\n\nТепер ви можете надсилати назви страв або посилання!",
-                reply_markup=builder.as_markup()
+                "✅ Пароль вірний! Доступ відкрито 🎉\n\n"
+                "Надсилайте **фото їжі**, пишіть **що ви сьогодні їли**, або вводьте **назву страви**!",
+                reply_markup=builder.as_markup(),
+                parse_mode="Markdown"
             )
         else:
             await message.answer("❌ Неправильний пароль. Спробуйте ще раз:")
@@ -364,15 +535,45 @@ async def handle_message(message: types.Message):
         await message.answer("⚠️ Штучний інтелект ще не налаштовано на серверах. Додайте ключ Gemini API!")
         return
 
+    if is_food_diary_query(user_text) and "http" not in user_text:
+        status_msg = await message.answer("🧮 Рахую калорії та БЖВ для вашого раціону...")
+        try:
+            prompt = (
+                f"Користувач написав що він їв: '{user_text}'.\n"
+                "Розрахуй калорійність та БЖВ для кожного продукту/страви (якщо вага не вказана — бери стандартну середню порцію і вкажи її в дужках).\n"
+                "Відповідай українською мовою чітко за шаблоном:\n"
+                "🥗 **Розрахунок КБЖВ:**\n\n"
+                "• (продукт / страва, вага) — ... ккал (Б: ... г | Ж: ... г | В: ... г)\n\n"
+                "🔥 **Разом:** ... ккал | Б: ... г | Ж: ... г | В: ... г\n"
+                "💡 **Порада:** (1 коротке речення про баланс раціону)"
+            )
+            result_text = await asyncio.to_thread(generate_with_fallback, prompt, False)
+            result_text = result_text.strip()
+
+            clean_desc = re.sub(r"^(я\s+)?(сьогодні\s+)?(з['’]?їв|їв)[:\s,-]*", "", user_text, flags=re.I).strip() or user_text
+            parse_and_save_kcal(user_id, clean_desc, result_text)
+
+            builder = InlineKeyboardBuilder()
+            builder.button(text="📊 Мій раціон за сьогодні", callback_data="show_today_kcal")
+            builder.adjust(1)
+
+            await status_msg.delete()
+            await message.answer(result_text, reply_markup=builder.as_markup(), parse_mode="Markdown")
+        except Exception as e:
+            logging.error("Помилка розрахунку КБЖВ: %s", e)
+            await status_msg.edit_text(f"⚠️ Помилка розрахунку: {str(e)[:200]}")
+        return
+
     url_match = re.search(r"(https?://\S+)", user_text)
     source_url = url_match.group(1) if url_match else ""
     extra_text = user_text.replace(source_url, "").strip() if source_url else user_text
 
-    status_msg = await message.answer("🔍 Шукаю рецепт та готую публікацію...")
+    status_msg = await message.answer("🔍 Перевіряю посилання та підбираю драйвовий рецепт...")
 
     try:
         context_block = ""
         page_image = ""
+        link_failed = False
 
         if source_url:
             meta = await fetch_page_metadata(source_url)
@@ -380,33 +581,34 @@ async def handle_message(message: types.Message):
             page_image = meta.get("image", "")
 
             extracted_info = []
-            if meta.get("title") and "instagram" not in meta["title"].lower():
+            if meta.get("title") and "instagram" not in meta["title"].lower() and "tiktok" not in meta["title"].lower():
                 extracted_info.append(f"Заголовок сторінки: {meta['title']}")
             if meta.get("description"):
-                extracted_info.append(f"Опис: {meta['description']}")
+                extracted_info.append(f"Опис відео/посту: {meta['description']}")
             if slug_hint:
-                extracted_info.append(f"Підказка з посилання: {slug_hint}")
+                extracted_info.append(f"Підказка з адреси посилання: {slug_hint}")
             if extra_text:
-                extracted_info.append(f"Уточнення від користувача: {extra_text}")
+                extracted_info.append(f"Назва/опис від користувача: {extra_text}")
 
             if extracted_info:
                 context_block = "\n".join(extracted_info)
             else:
+                link_failed = True
                 dish_hint = slug_hint or extra_text
                 if dish_hint:
-                    context_block = f"Страва або тема з посилання/опису: {dish_hint}"
+                    context_block = f"Страва або тема: {dish_hint}"
                 else:
-                    context_block = (
-                        f"Посилання: {source_url}. "
-                        "Знайди через пошук Google або вивчи інформацію за цим посиланням, щоб зрозуміти, яка саме страва там готується, та сформуй рецепт."
-                    )
+                    context_block = "Драйвова популярна домашня страва (наприклад: соковиті бургери або пікантні крильця)"
+
         else:
-            context_block = f"Запит користувача: {user_text}"
+            context_block = f"Назва страви або запит: {user_text}"
+
+        notice_text = "⚠️ *Рецепт, який ви скинули, неможливо напряму обробити через захист соцмережі, тому ми підготували для вас схожий драйвовий аналог, щоб було що приготувати!* 🔥\n\n" if link_failed else ""
 
         prompt = (
             f"Дані про запит:\n{context_block}\n\n"
-            "Сформуй чіткий, красивий та структурований рецепт українською мовою з емодзі.\n"
-            "ВАЖЛИВО: Весь текст рецепта має бути лаконічним і вміщуватися в межах 920 символів, щоб фото та рецепт об'єдналися в ОДНЕ повідомлення!\n"
+            "Сформуй супер-драйвовий, апетитний та структурований рецепт українською мовою з емодзі.\n"
+            "ВАЖЛИВО: Весь текст рецепта має бути лаконічним і вміщуватися в межах 900 символів, щоб фото та рецепт об'єдналися в ОДНЕ повідомлення!\n"
             "Обов'язковий формат:\n"
             "🍽️ **НАЗВА СТРАВИ**\n\n"
             "📝 **Порада від шефа:** (1 коротке речення)\n\n"
@@ -419,11 +621,13 @@ async def handle_message(message: types.Message):
             "• Порція: ... ккал | Б: ... г | Ж: ... г | В: ... г"
         )
 
-        recipe_text = await asyncio.to_thread(generate_with_fallback, prompt, bool(source_url))
+        recipe_text = await asyncio.to_thread(generate_with_fallback, prompt, False)
         recipe_text = recipe_text.strip()
 
-        first_line = recipe_text.split("\n")[0]
-        recipe_title = first_line.replace("🍽️", "").replace("**", "").strip() or "Смачний рецепт"
+        final_caption = notice_text + recipe_text
+
+        title_match = re.search(r"🍽️\s*\*\*([^\*]+)\*\*", recipe_text)
+        recipe_title = title_match.group(1).strip() if title_match else "Драйвовий рецепт"
 
         if page_image and "static.cdninstagram.com" not in page_image and "scontent" not in page_image:
             photo_url = page_image
@@ -438,11 +642,11 @@ async def handle_message(message: types.Message):
             keyboard.button(text="🔗 Дивитися оригінал відео", url=source_url)
         keyboard.adjust(1)
 
-        if len(recipe_text) <= 1020:
+        if len(final_caption) <= 1020:
             try:
                 sent_msg = await message.answer_photo(
                     photo=photo_url,
-                    caption=recipe_text,
+                    caption=final_caption,
                     reply_markup=keyboard.as_markup(),
                     parse_mode="Markdown"
                 )
@@ -450,23 +654,23 @@ async def handle_message(message: types.Message):
                 fallback_photo = "https://images.unsplash.com/photo-1543353071-10c8ba85a904?auto=format&fit=crop&w=1000&q=80"
                 sent_msg = await message.answer_photo(
                     photo=fallback_photo,
-                    caption=recipe_text,
+                    caption=final_caption,
                     reply_markup=keyboard.as_markup(),
                     parse_mode="Markdown"
                 )
         else:
             trimmed_lines = []
             current_len = 0
-            for line in recipe_text.split("\n"):
+            for line in final_caption.split("\n"):
                 if current_len + len(line) + 1 <= 1015:
                     trimmed_lines.append(line)
                     current_len += len(line) + 1
                 else:
                     break
-            final_caption = "\n".join(trimmed_lines)
+            truncated_caption = "\n".join(trimmed_lines)
             sent_msg = await message.answer_photo(
                 photo=photo_url,
-                caption=final_caption,
+                caption=truncated_caption,
                 reply_markup=keyboard.as_markup(),
                 parse_mode="Markdown"
             )
@@ -474,7 +678,7 @@ async def handle_message(message: types.Message):
         MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
 
     except Exception as e:
-        logging.error(f"Помилка при генерації рецепта: {e}")
+        logging.error("Помилка при генерації рецепта: %s", e)
         await status_msg.edit_text(f"⚠️ Помилка AI: {str(e)[:250]}")
 
 @dp.callback_query(lambda c: c.data == "save_fav")
@@ -526,7 +730,7 @@ async def start_web_server():
 async def main():
     await start_web_server()
     await bot.delete_webhook(drop_pending_updates=True)
-    print("🥙ЇжLab🔎 запущено та готовий шукати рецепти!")
+    print("🥙ЇжLab🔎 запущено та готовий працювати!")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":

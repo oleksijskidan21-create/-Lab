@@ -83,42 +83,65 @@ def db_get_favorites(user_id: int):
     return [{"title": row[0], "url": row[1]} for row in rows]
 
 def generate_recipe_sync(prompt: str) -> str:
-    # Автоматично підбираємо робочу модель, щоб уникнути помилки 404 NOT_FOUND
+    # Спочатку пробуємо найактуальніші моделі Gemini
     preferred_models = [
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
-        "gemini-1.5-flash",
+        "gemini-2.5-pro",
     ]
     last_error = None
+    tried = set()
+
     for model_name in preferred_models:
+        tried.add(model_name)
         try:
             response = ai_client.models.generate_content(
                 model=model_name,
                 contents=prompt,
             )
             if response and response.text:
+                logging.info(f"Успішно згенеровано через модель: {model_name}")
                 return response.text
         except Exception as e:
             last_error = e
             logging.warning(f"Модель {model_name} не спрацювала: {e}")
 
-    # Якщо жодна зі списку не підійшла, шукаємо першу доступну модель через API
+    # Динамічний пошук будь-якої доступної текстової моделі через API
+    available_names = []
     try:
         for m in ai_client.models.list():
-            name = getattr(m, "name", "")
-            if "gemini" in name and "flash" in name:
-                clean_name = name.replace("models/", "")
+            raw_name = getattr(m, "name", "")
+            clean_name = raw_name.replace("models/", "")
+            if not clean_name:
+                continue
+            available_names.append(clean_name)
+
+            skip_words = ("embedding", "imagen", "veo", "tts", "audio", "image", "aqa", "bison", "gecko")
+            if any(w in clean_name.lower() for w in skip_words):
+                continue
+            if clean_name in tried:
+                continue
+
+            tried.add(clean_name)
+            try:
                 response = ai_client.models.generate_content(
                     model=clean_name,
                     contents=prompt,
                 )
                 if response and response.text:
+                    logging.info(f"Успішно згенеровано через знайдену модель: {clean_name}")
                     return response.text
+            except Exception as e:
+                last_error = e
+                logging.warning(f"Знайдена модель {clean_name} не підійшла: {e}")
     except Exception as e:
         last_error = e
 
-    raise RuntimeError(f"Не вдалося знайти робочу модель Gemini: {last_error}")
+    raise RuntimeError(
+        f"Доступні моделі: {', '.join(available_names[:10]) or 'немає'}. Остання помилка: {last_error}"
+    )
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
@@ -266,7 +289,6 @@ async def handle_message(message: types.Message):
             keyboard.button(text="🔗 Дивитися оригінал відео", url=source_url)
         keyboard.adjust(1)
 
-        # Telegram обмежує підпис до фото 1024 символами
         if len(recipe_text) <= 1024:
             sent_msg = await message.answer_photo(
                 photo=photo_url,
@@ -290,7 +312,7 @@ async def handle_message(message: types.Message):
 
     except Exception as e:
         logging.error(f"Помилка при генерації рецепта через Gemini: {e}")
-        await status_msg.edit_text(f"⚠️ Помилка AI: {str(e)[:150]}")
+        await status_msg.edit_text(f"⚠️ Помилка AI: {str(e)[:250]}")
 
 @dp.callback_query(lambda c: c.data == "save_fav")
 async def process_save_favorite(callback: types.CallbackQuery):

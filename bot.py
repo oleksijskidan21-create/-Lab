@@ -22,24 +22,25 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 MESSAGE_RECIPES = {}
 
+# --- БАЗА ДАНИХ SQLITE ---
 DB_FILE = "favorites.db"
 
 def init_db():
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute('''
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS favorites (
             user_id INTEGER,
             title TEXT,
             url TEXT,
             UNIQUE(user_id, title)
         )
-    ''')
-    cursor.execute('''
+    """)
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS authorized_users (
             user_id INTEGER PRIMARY KEY
         )
-    ''')
+    """)
     conn.commit()
     conn.close()
 
@@ -81,6 +82,44 @@ def db_get_favorites(user_id: int):
     conn.close()
     return [{"title": row[0], "url": row[1]} for row in rows]
 
+def generate_recipe_sync(prompt: str) -> str:
+    # Автоматично підбираємо робочу модель, щоб уникнути помилки 404 NOT_FOUND
+    preferred_models = [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-1.5-flash",
+    ]
+    last_error = None
+    for model_name in preferred_models:
+        try:
+            response = ai_client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+            )
+            if response and response.text:
+                return response.text
+        except Exception as e:
+            last_error = e
+            logging.warning(f"Модель {model_name} не спрацювала: {e}")
+
+    # Якщо жодна зі списку не підійшла, шукаємо першу доступну модель через API
+    try:
+        for m in ai_client.models.list():
+            name = getattr(m, "name", "")
+            if "gemini" in name and "flash" in name:
+                clean_name = name.replace("models/", "")
+                response = ai_client.models.generate_content(
+                    model=clean_name,
+                    contents=prompt,
+                )
+                if response and response.text:
+                    return response.text
+    except Exception as e:
+        last_error = e
+
+    raise RuntimeError(f"Не вдалося знайти робочу модель Gemini: {last_error}")
+
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
@@ -110,7 +149,7 @@ async def cmd_help(message: types.Message):
     if not is_user_authorized(message.from_user.id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
-        
+
     await message.answer(
         "📖 **Довідка по роботі з ЇжLab:**\n\n"
         "1️⃣ Скинь посилання на відео або назву страви.\n"
@@ -132,14 +171,14 @@ async def cmd_favorites(message: types.Message):
 
     text = "⭐ **Ваші улюблені рецепти (назавжди):**\n\n"
     builder = InlineKeyboardBuilder()
-    
+
     for idx, item in enumerate(favs, 1):
         title = item["title"]
         url = item["url"]
         text += f"{idx}. **{title}**\n"
         if url:
             builder.button(text=f"▶️ {idx}. {title[:22]}...", url=url)
-            
+
     builder.adjust(1)
     await message.answer(text, reply_markup=builder.as_markup() if favs else None, parse_mode="Markdown")
 
@@ -152,7 +191,7 @@ async def cb_help(callback: types.CallbackQuery):
 async def cb_show_favs(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     favs = db_get_favorites(user_id)
-    
+
     if not favs:
         await callback.message.answer("⭐ У вас поки немає збережених улюблених рецептів.")
     else:
@@ -214,45 +253,55 @@ async def handle_message(message: types.Message):
             "• На всю порцію: ...\n"
         )
 
-        response = ai_client.models.generate_content(
-            model='gemini-2.5-flash',
-            contents=prompt,
-        )
+        recipe_text = await asyncio.to_thread(generate_recipe_sync, prompt)
         await status_msg.delete()
-        
-        recipe_text = response.text
-        recipe_title = recipe_text.split('\n')[0].replace("🍽️", "").replace("**", "").strip()
-        
+
+        recipe_title = recipe_text.split("\n")[0].replace("🍽️", "").replace("**", "").strip()
+
         photo_url = "https://images.unsplash.com/photo-1543353071-10c8ba85a904?auto=format&fit=crop&w=1000&q=80"
-        
+
         keyboard = InlineKeyboardBuilder()
         keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
         if source_url:
             keyboard.button(text="🔗 Дивитися оригінал відео", url=source_url)
         keyboard.adjust(1)
-        
-        sent_msg = await message.answer_photo(
-            photo=photo_url,
-            caption=recipe_text,
-            reply_markup=keyboard.as_markup(),
-            parse_mode="Markdown"
-        )
+
+        # Telegram обмежує підпис до фото 1024 символами
+        if len(recipe_text) <= 1024:
+            sent_msg = await message.answer_photo(
+                photo=photo_url,
+                caption=recipe_text,
+                reply_markup=keyboard.as_markup(),
+                parse_mode="Markdown"
+            )
+        else:
+            await message.answer_photo(
+                photo=photo_url,
+                caption=f"🍽️ **{recipe_title}**",
+                parse_mode="Markdown"
+            )
+            sent_msg = await message.answer(
+                text=recipe_text,
+                reply_markup=keyboard.as_markup(),
+                parse_mode="Markdown"
+            )
+
         MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
 
     except Exception as e:
         logging.error(f"Помилка при генерації рецепта через Gemini: {e}")
-        await status_msg.edit_text(f"⚠️ Помилка AI: {str(e)[:100]}")
+        await status_msg.edit_text(f"⚠️ Помилка AI: {str(e)[:150]}")
 
 @dp.callback_query(lambda c: c.data == "save_fav")
 async def process_save_favorite(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     msg_id = callback.message.message_id
-    
+
     if msg_id in MESSAGE_RECIPES:
         recipe_info = MESSAGE_RECIPES[msg_id]
     else:
         recipe_text = callback.message.caption or callback.message.text or ""
-        lines = [line.strip() for line in recipe_text.split('\n') if line.strip()]
+        lines = [line.strip() for line in recipe_text.split("\n") if line.strip()]
         recipe_title = "Рецепт"
         for line in lines:
             if "НАЗВА" in line or "**" in line:
@@ -260,7 +309,7 @@ async def process_save_favorite(callback: types.CallbackQuery):
                 break
         if not recipe_title and lines:
             recipe_title = lines[0]
-            
+
         found_url = ""
         if callback.message.reply_markup:
             for row in callback.message.reply_markup.inline_keyboard:
@@ -268,9 +317,9 @@ async def process_save_favorite(callback: types.CallbackQuery):
                     if btn.url and ("http://" in btn.url or "https://" in btn.url):
                         found_url = btn.url
                         break
-                        
+
         recipe_info = {"title": recipe_title, "url": found_url}
-    
+
     added = db_add_favorite(user_id, recipe_info["title"], recipe_info["url"])
     if added:
         await callback.answer("✅ Рецепт успішно збережено в базу даних назавжди!", show_alert=True)

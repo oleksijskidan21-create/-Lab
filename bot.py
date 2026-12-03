@@ -25,7 +25,6 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 MESSAGE_RECIPES = {}
 
-# --- БАЗА ДАНИХ SQLITE ---
 DB_FILE = "favorites.db"
 
 def init_db():
@@ -129,7 +128,6 @@ def generate_with_fallback(prompt: str, use_search: bool = False) -> str:
                 return response.text
         except Exception as e:
             if config:
-                # Повтор без google_search, якщо інструмент не підтримується
                 try:
                     response = ai_client.models.generate_content(model=model_name, contents=prompt)
                     if response and response.text:
@@ -161,7 +159,6 @@ def generate_with_fallback(prompt: str, use_search: bool = False) -> str:
     raise RuntimeError(f"Помилка моделі Gemini: {last_error}")
 
 async def fetch_page_metadata(url: str) -> dict:
-    """Спроба витягнути заголовок та опис відео/посту за посиланням."""
     import aiohttp
     headers = {
         "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
@@ -171,7 +168,6 @@ async def fetch_page_metadata(url: str) -> dict:
     try:
         timeout = aiohttp.ClientTimeout(total=10)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            # Для YouTube та TikTok пробуємо oEmbed
             if "youtube.com" in url or "youtu.be" in url:
                 oembed_url = f"https://www.youtube.com/oembed?url={quote(url, safe='')}&format=json"
                 async with session.get(oembed_url) as resp:
@@ -189,7 +185,6 @@ async def fetch_page_metadata(url: str) -> dict:
                         meta["image"] = data.get("thumbnail_url", "")
                         return meta
 
-            # Загальний парсинг OpenGraph тегів (og:title, og:description, og:image)
             async with session.get(url, allow_redirects=True) as resp:
                 if resp.status == 200:
                     html = await resp.text(errors="ignore")
@@ -214,11 +209,9 @@ async def fetch_page_metadata(url: str) -> dict:
     return meta
 
 async def find_dish_photo_from_web(dish_query: str) -> str:
-    """Шукає реальне фото готової страви в інтернеті (Wikimedia Commons / тематичний пошук)."""
     import aiohttp
     headers = {"User-Agent": "YizhLabBot/1.0 (Telegram Culinary Assistant)"}
     try:
-        # Перекладаємо назву страви англійською для точного пошуку фото в мережі
         en_query = await asyncio.to_thread(
             generate_with_fallback,
             f"Translate ONLY the dish name into 2-4 English words for food photo search (no quotes, no extra text): {dish_query}",
@@ -228,7 +221,6 @@ async def find_dish_photo_from_web(dish_query: str) -> str:
 
         timeout = aiohttp.ClientTimeout(total=8)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            # 1. Пошук реального фото страви через Wikimedia Commons API
             api_url = (
                 "https://commons.wikimedia.org/w/api.php"
                 f"?action=query&generator=search&gsrsearch=filetype:bitmap+{quote(en_query + ' food dish')}"
@@ -244,7 +236,6 @@ async def find_dish_photo_from_web(dish_query: str) -> str:
                         if thumb and thumb.lower().endswith((".jpg", ".jpeg", ".png")):
                             return thumb
 
-            # 2. Запасний варіант: актуальний тематичний фотопошук (Flickr public feed)
             flickr_url = f"https://www.flickr.com/services/feeds/photos_public.gne?tags={quote(en_query.replace(' ', ','))},food&format=json&nojsoncallback=1"
             async with session.get(flickr_url) as resp:
                 if resp.status == 200:
@@ -278,7 +269,7 @@ async def cmd_start(message: types.Message):
         "• Створювати рецепти за посиланнями та назвами 📸\n"
         "• Підбирати реальні фото страв з інтернету 🖼️\n"
         "• Зберігати рецепти у базу даних SQLite 🗄️\n"
-        "• Рахувати КБЖВ\n\n"
+        "• Раховувати КБЖВ\n\n"
         "Просто надішли посилання або назву страви!",
         reply_markup=builder.as_markup(),
         parse_mode="Markdown"
@@ -292,9 +283,8 @@ async def cmd_help(message: types.Message):
 
     await message.answer(
         "📖 **Довідка по роботі з ЇжLab:**\n\n"
-        "1️⃣ Скинь посилання на відео/рецепт або назву страви.\n"
-        "2️⃣ Якщо Instagram закрив доступ до відео — просто напиши підпис або назву страви поруч із посиланням.\n"
-        "3️⃣ Використовуй /favorites для перегляду збереженого.",
+        "1️⃣ Скинь назву страви або посилання.\n"
+        "2️⃣ Використовуй /favorites для перегляду збереженого.",
         parse_mode="Markdown"
     )
 
@@ -325,7 +315,7 @@ async def cmd_favorites(message: types.Message):
 
 @dp.callback_query(lambda c: c.data == "help_info")
 async def cb_help(callback: types.CallbackQuery):
-    await callback.message.answer("📖 Просто надішли посилання на відео з рецептом або назву страви!", parse_mode="Markdown")
+    await callback.message.answer("📖 Просто надішли назву страви або посилання!", parse_mode="Markdown")
     await callback.answer()
 
 @dp.callback_query(lambda c: c.data == "show_favs")
@@ -363,7 +353,7 @@ async def handle_message(message: types.Message):
             builder.button(text="📖 Допомога", callback_data="help_info")
             builder.adjust(1)
             await message.answer(
-                "✅ Пароль вірний! Доступ відкрито 🎉\n\nТепер ви можете надсилати посилання на рецепти або назви страв!",
+                "✅ Пароль вірний! Доступ відкрито 🎉\n\nТепер ви можете надсилати назви страв або посилання!",
                 reply_markup=builder.as_markup()
             )
         else:
@@ -378,7 +368,7 @@ async def handle_message(message: types.Message):
     source_url = url_match.group(1) if url_match else ""
     extra_text = user_text.replace(source_url, "").strip() if source_url else user_text
 
-    status_msg = await message.answer("🔍 Аналізую запит, підбираю фото та готую рецепт...")
+    status_msg = await message.answer("🔍 Шукаю рецепт та готую публікацію...")
 
     try:
         context_block = ""
@@ -393,28 +383,30 @@ async def handle_message(message: types.Message):
             if meta.get("title") and "instagram" not in meta["title"].lower():
                 extracted_info.append(f"Заголовок сторінки: {meta['title']}")
             if meta.get("description"):
-                extracted_info.append(f"Опис відео/посту: {meta['description']}")
+                extracted_info.append(f"Опис: {meta['description']}")
             if slug_hint:
-                extracted_info.append(f"Підказка з адреси посилання: {slug_hint}")
+                extracted_info.append(f"Підказка з посилання: {slug_hint}")
             if extra_text:
-                extracted_info.append(f"Коментар користувача: {extra_text}")
+                extracted_info.append(f"Уточнення від користувача: {extra_text}")
 
             if extracted_info:
                 context_block = "\n".join(extracted_info)
             else:
-                # Якщо Instagram не віддав метадані напряму, просимо Gemini знайти відео через Google Search за ID/посиланням
-                context_block = (
-                    f"Посилання: {source_url}. "
-                    "Використай пошук Google, щоб знайти інформацію про це відео або рецепт за цим посиланням/кодом Reel. "
-                    "Ніколи не відповідай, що в тебе немає доступу до інтернету — обов'язково склади повноцінний рецепт!"
-                )
+                dish_hint = slug_hint or extra_text
+                if dish_hint:
+                    context_block = f"Страва або тема з посилання/опису: {dish_hint}"
+                else:
+                    context_block = (
+                        f"Посилання: {source_url}. "
+                        "Знайди через пошук Google або вивчи інформацію за цим посиланням, щоб зрозуміти, яка саме страва там готується, та сформуй рецепт."
+                    )
         else:
             context_block = f"Запит користувача: {user_text}"
 
         prompt = (
             f"Дані про запит:\n{context_block}\n\n"
-            "Сформуй компактний, супер-гарний та структурований рецепт українською мовою з емодзі.\n"
-            "ВАЖЛИВО: Весь текст рецепта має бути лаконічним і вміщуватися в межах 920 символів, щоб фото та весь рецепт об'єдналися в ОДНЕ красиве повідомлення!\n"
+            "Сформуй чіткий, красивий та структурований рецепт українською мовою з емодзі.\n"
+            "ВАЖЛИВО: Весь текст рецепта має бути лаконічним і вміщуватися в межах 920 символів, щоб фото та рецепт об'єдналися в ОДНЕ повідомлення!\n"
             "Обов'язковий формат:\n"
             "🍽️ **НАЗВА СТРАВИ**\n\n"
             "📝 **Порада від шефа:** (1 коротке речення)\n\n"
@@ -433,7 +425,6 @@ async def handle_message(message: types.Message):
         first_line = recipe_text.split("\n")[0]
         recipe_title = first_line.replace("🍽️", "").replace("**", "").strip() or "Смачний рецепт"
 
-        # Шукаємо реальне фото страви в інтернеті (або беремо з метаданих, якщо це не логотип Instagram)
         if page_image and "static.cdninstagram.com" not in page_image and "scontent" not in page_image:
             photo_url = page_image
         else:
@@ -447,7 +438,6 @@ async def handle_message(message: types.Message):
             keyboard.button(text="🔗 Дивитися оригінал відео", url=source_url)
         keyboard.adjust(1)
 
-        # Об'єднуємо фото з інтернету та весь текст рецепта в ОДНЕ повідомлення (до 1024 символів)
         if len(recipe_text) <= 1020:
             try:
                 sent_msg = await message.answer_photo(
@@ -457,7 +447,6 @@ async def handle_message(message: types.Message):
                     parse_mode="Markdown"
                 )
             except Exception:
-                # Якщо Telegram не зміг завантажити зовнішнє фото за URL, беремо резервне фото
                 fallback_photo = "https://images.unsplash.com/photo-1543353071-10c8ba85a904?auto=format&fit=crop&w=1000&q=80"
                 sent_msg = await message.answer_photo(
                     photo=fallback_photo,
@@ -466,7 +455,6 @@ async def handle_message(message: types.Message):
                     parse_mode="Markdown"
                 )
         else:
-            # Якщо текст все ж трохи перевищив 1020 символів, обрізаємо акуратно по рядках, щоб усе було в одному блоці
             trimmed_lines = []
             current_len = 0
             for line in recipe_text.split("\n"):

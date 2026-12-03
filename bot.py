@@ -115,7 +115,7 @@ async def cmd_help(message: types.Message):
         "📖 **Довідка по роботі з ЇжLab:**\n\n"
         "1️⃣ Скинь посилання на відео або назву страви.\n"
         "2️⃣ Використовуй /favorites для перегляду збереженого.",
-        parse_Mode="Markdown"
+        parse_mode="Markdown"
     )
 
 @dp.message(Command("favorites"))

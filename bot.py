@@ -58,6 +58,18 @@ def init_db():
             carbs REAL
         )
     """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS custom_products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            name TEXT,
+            kcal_per_100g REAL,
+            protein_per_100g REAL,
+            fat_per_100g REAL,
+            carbs_per_100g REAL,
+            UNIQUE(user_id, name)
+        )
+    """)
     conn.commit()
     conn.close()
 
@@ -86,7 +98,7 @@ def db_add_favorite(user_id: int, title: str, url: str):
         conn.commit()
         added = cursor.rowcount > 0
     except Exception as e:
-        logging.error(f"Помилка БД: {e}")
+        logging.error("Помилка БД: %s", e)
         added = False
     conn.close()
     return added
@@ -105,7 +117,7 @@ def db_add_food_log(user_id: int, meal_text: str, kcal: float, prot: float, fat:
     cursor = conn.cursor()
     cursor.execute(
         "INSERT INTO daily_food_log (user_id, log_date, meal_text, calories, protein, fat, carbs) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (user_id, today, meal_text[:120], kcal, prot, fat, carbs)
+        (user_id, today, meal_text[:150], kcal, prot, fat, carbs)
     )
     conn.commit()
     conn.close()
@@ -115,8 +127,54 @@ def db_get_today_summary(user_id: int):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT meal_text, calories, protein, fat, carbs FROM daily_food_log WHERE user_id = ? AND log_date = ?",
+        "SELECT id, meal_text, calories, protein, fat, carbs FROM daily_food_log WHERE user_id = ? AND log_date = ?",
         (user_id, today)
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+def db_delete_last_food_log(user_id: int) -> bool:
+    today = datetime.now().strftime("%Y-%m-%d")
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id FROM daily_food_log WHERE user_id = ? AND log_date = ? ORDER BY id DESC LIMIT 1",
+        (user_id, today)
+    )
+    row = cursor.fetchone()
+    if row:
+        cursor.execute("DELETE FROM daily_food_log WHERE id = ?", (row[0],))
+        conn.commit()
+        conn.close()
+        return True
+    conn.close()
+    return False
+
+def db_add_custom_product(user_id: int, name: str, kcal: float, p: float, f: float, c: float):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT INTO custom_products (user_id, name, kcal_per_100g, protein_per_100g, fat_per_100g, carbs_per_100g)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, name) DO UPDATE SET
+            kcal_per_100g=excluded.kcal_per_100g,
+            protein_per_100g=excluded.protein_per_100g,
+            fat_per_100g=excluded.fat_per_100g,
+            carbs_per_100g=excluded.carbs_per_100g
+        """,
+        (user_id, name.lower().strip(), kcal, p, f, c)
+    )
+    conn.commit()
+    conn.close()
+
+def db_get_custom_products(user_id: int):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT name, kcal_per_100g, protein_per_100g, fat_per_100g, carbs_per_100g FROM custom_products WHERE user_id = ?",
+        (user_id,)
     )
     rows = cursor.fetchall()
     conn.close()
@@ -243,7 +301,7 @@ async def fetch_page_metadata(url: str) -> dict:
                     if og_img:
                         meta["image"] = og_img.group(1).strip()
     except Exception as e:
-        logging.warning(f"Не вдалося отримати метадані з {url}: {e}")
+        logging.warning("Не вдалося отримати метадані з %s: %s", url, e)
     return meta
 
 async def find_dish_photo_from_web(dish_query: str) -> str:
@@ -284,7 +342,7 @@ async def find_dish_photo_from_web(dish_query: str) -> str:
                         if media_url:
                             return media_url.replace("_m.jpg", "_b.jpg")
     except Exception as e:
-        logging.warning(f"Помилка пошуку фото в інтернеті: {e}")
+        logging.warning("Помилка пошуку фото в інтернеті: %s", e)
 
     return "https://images.unsplash.com/photo-1543353071-10c8ba85a904?auto=format&fit=crop&w=1000&q=80"
 
@@ -292,10 +350,16 @@ def is_food_diary_query(text: str) -> bool:
     lower = text.lower()
     triggers = (
         "я сьогодні їв", "сьогодні їв", "я їв", "я з'їв", "я зїв", "з'їв сьогодні",
+        "ще з'їв", "ще зїв", "додай до раціону", "додати до раціону", "додай ",
         "порахуй кбжу", "порахуй кбжв", "кбжу", "кбжв", "скільки калорій",
         "на сніданок", "на обід", "на вечерю", "перекус", "мій раціон", "за день"
     )
-    return any(t in lower for t in triggers)
+    if any(t in lower for t in triggers):
+        return True
+    # Якщо користувач просто перерахував продукти з грамами/мл (наприклад: "Чай з цукром 300 мл. Піца 250 г")
+    if re.search(r"\d+\s*(г|гр|грам|мл|шт|шмат|порц)", lower):
+        return True
+    return False
 
 def parse_and_save_kcal(user_id: int, meal_desc: str, ai_response: str):
     kcal_m = re.search(r"Разом[^\n]*?(\d+(?:[.,]\d+)?)\s*ккал", ai_response, re.I)
@@ -318,8 +382,9 @@ async def cmd_start(message: types.Message):
         return
 
     builder = InlineKeyboardBuilder()
-    builder.button(text="⭐ Мої улюблені рецепти", callback_data="show_favs")
     builder.button(text="📊 Мій раціон за сьогодні", callback_data="show_today_kcal")
+    builder.button(text="📦 Моя база продуктів", callback_data="show_products")
+    builder.button(text="⭐ Мої улюблені рецепти", callback_data="show_favs")
     builder.button(text="📖 Допомога", callback_data="help_info")
     builder.adjust(1)
 
@@ -328,9 +393,9 @@ async def cmd_start(message: types.Message):
         "Твій персональний AI-шеф та нутриціолог у Telegram!\n\n"
         "🔥 **Що я вмію:**\n"
         "• 📸 **КБЖВ по фото страви** — просто надішли фото тарілки!\n"
-        "• 🥗 **Підрахунок раціону** — напиши: *«Я сьогодні їв: 2 яйця, каша 150 г, кава»*\n"
-        "• 📖 **Рецепти з КБЖВ** — за назвою або посиланням на відео\n"
-        "• ⭐ **Збереження улюблених** назавжди у базі даних",
+        "• 🥗 **Гнучкий щоденник харчування** — пиши порції протягом дня: *«Чай з лимоном 300 мл, піца 250 г»*, а потім додавай ще!\n"
+        "• 📦 **Власна база продуктів** — зберігай свої страви (`/add_product`) для точного підрахунку\n"
+        "• 📖 **Рецепти з КБЖВ** — за назвою або посиланням на відео",
         reply_markup=builder.as_markup(),
         parse_mode="Markdown"
     )
@@ -343,11 +408,79 @@ async def cmd_help(message: types.Message):
 
     await message.answer(
         "📖 **Довідка по роботі з ЇжLab:**\n\n"
-        "1️⃣ **Аналіз фото їжі:** Надішли фото страви (можна додати підпис, наприклад *«порція 300 г»*) — я розпізнаю продукти та порахую КБЖВ.\n"
-        "2️⃣ **Щоденник харчування:** Напиши *«Я сьогодні їв: борщ 300 г, хліб 2 шматочки»* — я порахую КБЖВ і додам у статистику за день (/today).\n"
-        "3️⃣ **Пошук рецепта:** Напиши назву страви або скинь посилання.",
+        "1️⃣ **Щоденник харчування з грамами:** Пиши у довільній формі: *«Чай з цукром 300 мл, піца домашня з куркою 250 г»*. Можеш додавати нові прийоми їжі скільки завгодно разів на день — усе підсумовується у `/today`.\n"
+        "2️⃣ **Видалити останній запис:** `/undo` — якщо помилився з вагою або продуктом.\n"
+        "3️⃣ **Своя база продуктів:** Напиши `/add_product Піца домашня | 245 | 12 | 9 | 28` (Назва | Ккал | Б | Ж | В на 100 г). Потім бот використовуватиме твої точні цифри!\n"
+        "4️⃣ **Аналіз фото їжі:** Надішли фото страви — я розпізнаю продукти та порахую КБЖВ.",
         parse_mode="Markdown"
     )
+
+@dp.message(Command("add_product"))
+async def cmd_add_product(message: types.Message):
+    user_id = message.from_user.id
+    if not is_user_authorized(user_id):
+        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
+        return
+
+    raw = message.text.replace("/add_product", "", 1).strip()
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) != 5:
+        await message.answer(
+            "📦 **Як додати свій продукт у базу (значення на 100 г):**\n\n"
+            "`/add_product Назва | Калорії | Білки | Жири | Вуглеводи`\n\n"
+            "**Приклад:**\n"
+            "`/add_product Піца домашня з куркою | 235 | 13.5 | 8.2 | 26.0`",
+            parse_mode="Markdown"
+        )
+        return
+
+    try:
+        name = parts[0]
+        kcal = float(parts[1].replace(",", "."))
+        prot = float(parts[2].replace(",", "."))
+        fat = float(parts[3].replace(",", "."))
+        carbs = float(parts[4].replace(",", "."))
+        db_add_custom_product(user_id, name, kcal, prot, fat, carbs)
+        await message.answer(
+            f"✅ Продукт **{name}** збережено у вашу базу!\n"
+            f"На 100 г: **{kcal:.0f} ккал** (Б: {prot} | Ж: {fat} | В: {carbs})\n\n"
+            f"Тепер просто пишіть наприклад: *«{name} 250 г»*, і я порахую за вашою базою!",
+            parse_mode="Markdown"
+        )
+    except ValueError:
+        await message.answer("⚠️ Помилка у цифрах. Перевірте формат: `/add_product Назва | 235 | 13 | 8 | 26`", parse_mode="Markdown")
+
+@dp.message(Command("products"))
+async def cmd_products(message: types.Message):
+    user_id = message.from_user.id
+    if not is_user_authorized(user_id):
+        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
+        return
+
+    prods = db_get_custom_products(user_id)
+    if not prods:
+        await message.answer(
+            "📦 Ваша персональна база продуктів поки порожня.\n\n"
+            "Додайте свою страву командою:\n"
+            "`/add_product Піца домашня | 235 | 13 | 8 | 26`",
+            parse_mode="Markdown"
+        )
+        return
+
+    lines = ["📦 **Ваша персональна база продуктів (на 100 г):**\n"]
+    for i, (name, kcal, p, f, c) in enumerate(prods, 1):
+        lines.append(f"{i}. **{name.capitalize()}** — {kcal:.0f} ккал (Б: {p} | Ж: {f} | В: {c})")
+    await message.answer("\n".join(lines), parse_mode="Markdown")
+
+@dp.message(Command("undo"))
+async def cmd_undo(message: types.Message):
+    user_id = message.from_user.id
+    if not is_user_authorized(user_id):
+        return
+    if db_delete_last_food_log(user_id):
+        await message.answer("↩️ Останній запис із сьогоднішнього раціону видалено! Перевірте `/today`.", parse_mode="Markdown")
+    else:
+        await message.answer("ℹ️ За сьогодні немає записів для видалення.")
 
 @dp.message(Command("today"))
 async def cmd_today(message: types.Message):
@@ -361,13 +494,13 @@ async def cmd_today(message: types.Message):
         await message.answer("📊 За сьогодні ще немає записів.\n\nНадішліть фото їжі або напишіть, що ви сьогодні їли!")
         return
 
-    total_kcal = sum(r[1] for r in rows)
-    total_p = sum(r[2] for r in rows)
-    total_f = sum(r[3] for r in rows)
-    total_c = sum(r[4] for r in rows)
+    total_kcal = sum(r[2] for r in rows)
+    total_p = sum(r[3] for r in rows)
+    total_f = sum(r[4] for r in rows)
+    total_c = sum(r[5] for r in rows)
 
     lines = ["📊 **Ваш раціон за сьогодні:**\n"]
-    for i, (meal, kcal, p, f, c) in enumerate(rows, 1):
+    for i, (_, meal, kcal, p, f, c) in enumerate(rows, 1):
         lines.append(f"{i}. {meal} — **{kcal:.0f} ккал** (Б: {p:.1f} | Ж: {f:.1f} | В: {c:.1f})")
 
     lines.append(
@@ -375,7 +508,10 @@ async def cmd_today(message: types.Message):
         f"💧 Калорії: **{total_kcal:.0f} ккал**\n"
         f"🥩 Білки: **{total_p:.1f} г** | 🥑 Жири: **{total_f:.1f} г** | 🍞 Вуглеводи: **{total_c:.1f} г**"
     )
-    await message.answer("\n".join(lines), parse_mode="Markdown")
+    builder = InlineKeyboardBuilder()
+    builder.button(text="↩️ Скасувати останній запис", callback_data="undo_last_meal")
+    builder.adjust(1)
+    await message.answer("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="Markdown")
 
 @dp.message(Command("favorites"))
 async def cmd_favorites(message: types.Message):
@@ -402,10 +538,35 @@ async def cmd_favorites(message: types.Message):
     builder.adjust(1)
     await message.answer(text, reply_markup=builder.as_markup() if favs else None, parse_mode="Markdown")
 
+@dp.callback_query(lambda c: c.data == "undo_last_meal")
+async def cb_undo_meal(callback: types.CallbackQuery):
+    if db_delete_last_food_log(callback.from_user.id):
+        await callback.answer("↩️ Останній запис видалено!", show_alert=True)
+        await callback.message.answer("↩️ Останній прийом їжі видалено. Натисніть /today, щоб побачити оновлений раціон.")
+    else:
+        await callback.answer("Немає записів для видалення.", show_alert=True)
+
+@dp.callback_query(lambda c: c.data == "show_products")
+async def cb_show_products(callback: types.CallbackQuery):
+    prods = db_get_custom_products(callback.from_user.id)
+    if not prods:
+        await callback.message.answer(
+            "📦 Ваша персональна база продуктів поки порожня.\n\n"
+            "Додайте свою страву командою:\n"
+            "`/add_product Піца домашня | 235 | 13 | 8 | 26`",
+            parse_mode="Markdown"
+        )
+    else:
+        lines = ["📦 **Ваша персональна база продуктів (на 100 г):**\n"]
+        for i, (name, kcal, p, f, c) in enumerate(prods, 1):
+            lines.append(f"{i}. **{name.capitalize()}** — {kcal:.0f} ккал (Б: {p} | Ж: {f} | В: {c})")
+        await callback.message.answer("\n".join(lines), parse_mode="Markdown")
+    await callback.answer()
+
 @dp.callback_query(lambda c: c.data == "help_info")
 async def cb_help(callback: types.CallbackQuery):
     await callback.message.answer(
-        "📖 Надішліть **фото страви**, напишіть **що ви сьогодні їли**, або введіть **назву страви / посилання**!",
+        "📖 Надішліть **фото страви**, напишіть **що ви з'їли з грамами** (наприклад: *«Піца домашня 250 г, чай 300 мл»*), або введіть **назву страви / посилання**!",
         parse_mode="Markdown"
     )
     await callback.answer()
@@ -417,18 +578,21 @@ async def cb_show_today(callback: types.CallbackQuery):
     if not rows:
         await callback.message.answer("📊 За сьогодні ще немає записів. Надішліть фото їжі або напишіть, що ви сьогодні їли!")
     else:
-        total_kcal = sum(r[1] for r in rows)
-        total_p = sum(r[2] for r in rows)
-        total_f = sum(r[3] for r in rows)
-        total_c = sum(r[4] for r in rows)
+        total_kcal = sum(r[2] for r in rows)
+        total_p = sum(r[3] for r in rows)
+        total_f = sum(r[4] for r in rows)
+        total_c = sum(r[5] for r in rows)
         lines = ["📊 **Ваш раціон за сьогодні:**\n"]
-        for i, (meal, kcal, p, f, c) in enumerate(rows, 1):
+        for i, (_, meal, kcal, p, f, c) in enumerate(rows, 1):
             lines.append(f"{i}. {meal} — **{kcal:.0f} ккал**")
         lines.append(
             f"\n🔥 **Разом за день:** **{total_kcal:.0f} ккал**\n"
             f"🥩 Б: {total_p:.1f} г | 🥑 Ж: {total_f:.1f} г | 🍞 В: {total_c:.1f} г"
         )
-        await callback.message.answer("\n".join(lines), parse_mode="Markdown")
+        builder = InlineKeyboardBuilder()
+        builder.button(text="↩️ Скасувати останній запис", callback_data="undo_last_meal")
+        builder.adjust(1)
+        await callback.message.answer("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="Markdown")
     await callback.answer()
 
 @dp.callback_query(lambda c: c.data == "show_favs")
@@ -518,12 +682,13 @@ async def handle_message(message: types.Message):
         if user_text == SECRET_PASSWORD:
             authorize_user_in_db(user_id)
             builder = InlineKeyboardBuilder()
-            builder.button(text="⭐ Мої улюблені рецепти", callback_data="show_favs")
             builder.button(text="📊 Мій раціон за сьогодні", callback_data="show_today_kcal")
+            builder.button(text="📦 Моя база продуктів", callback_data="show_products")
+            builder.button(text="⭐ Мої улюблені рецепти", callback_data="show_favs")
             builder.adjust(1)
             await message.answer(
                 "✅ Пароль вірний! Доступ відкрито 🎉\n\n"
-                "Надсилайте **фото їжі**, пишіть **що ви сьогодні їли**, або вводьте **назву страви**!",
+                "Надсилайте **фото їжі**, пишіть **що ви сьогодні їли з грамами**, або вводьте **назву страви**!",
                 reply_markup=builder.as_markup(),
                 parse_mode="Markdown"
             )
@@ -536,11 +701,24 @@ async def handle_message(message: types.Message):
         return
 
     if is_food_diary_query(user_text) and "http" not in user_text:
-        status_msg = await message.answer("🧮 Рахую калорії та БЖВ для вашого раціону...")
+        status_msg = await message.answer("🧮 Рахую калорії та БЖВ з урахуванням ваших грамів...")
         try:
+            custom_prods = db_get_custom_products(user_id)
+            custom_block = ""
+            if custom_prods:
+                items_str = "\n".join(
+                    f"- {name}: {kcal} ккал, Б: {p} г, Ж: {f} г, В: {c} г (на 100 г)"
+                    for name, kcal, p, f, c in custom_prods
+                )
+                custom_block = (
+                    "\nПерсональна база продуктів користувача (якщо страва збігається або схожа — ОБОВ'ЯЗКОВО рахуй пропорційно до вказаних грамів за цими даними):\n"
+                    f"{items_str}\n"
+                )
+
             prompt = (
-                f"Користувач написав що він їв: '{user_text}'.\n"
-                "Розрахуй калорійність та БЖВ для кожного продукту/страви (якщо вага не вказана — бери стандартну середню порцію і вкажи її в дужках).\n"
+                f"Користувач написав що він з'їв: '{user_text}'.\n"
+                f"{custom_block}"
+                "Розрахуй калорійність та БЖВ для кожного продукту/страви точно пропорційно до вказаної ваги в грамах чи мілілітрах (якщо вага не вказана — візьми стандартну середню порцію і вкажи її в дужках).\n"
                 "Відповідай українською мовою чітко за шаблоном:\n"
                 "🥗 **Розрахунок КБЖВ:**\n\n"
                 "• (продукт / страва, вага) — ... ккал (Б: ... г | Ж: ... г | В: ... г)\n\n"
@@ -550,11 +728,12 @@ async def handle_message(message: types.Message):
             result_text = await asyncio.to_thread(generate_with_fallback, prompt, False)
             result_text = result_text.strip()
 
-            clean_desc = re.sub(r"^(я\s+)?(сьогодні\s+)?(з['’]?їв|їв)[:\s,-]*", "", user_text, flags=re.I).strip() or user_text
+            clean_desc = re.sub(r"^(я\s+)?(сьогодні\s+)?(ще\s+)?(з['’]?їв|їв|додай)[:\s,-]*", "", user_text, flags=re.I).strip() or user_text
             parse_and_save_kcal(user_id, clean_desc, result_text)
 
             builder = InlineKeyboardBuilder()
             builder.button(text="📊 Мій раціон за сьогодні", callback_data="show_today_kcal")
+            builder.button(text="↩️ Скасувати цей запис", callback_data="undo_last_meal")
             builder.adjust(1)
 
             await status_msg.delete()

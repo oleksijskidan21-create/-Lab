@@ -254,6 +254,61 @@ def generate_with_fallback(contents, use_search: bool = False) -> str:
 
     raise RuntimeError(f"Помилка моделі Gemini: {last_error}")
 
+def generate_dish_image_bytes(dish_title: str, ingredients_hint: str = "") -> bytes | None:
+    if not ai_client:
+        return None
+    try:
+        prompt_builder = (
+            f"Write a short vivid English food photography prompt (max 35 words, no quotes) for a mouth-watering restaurant-quality photo of: {dish_title}. "
+            f"{f'Key ingredients/style: {ingredients_hint[:150]}. ' if ingredients_hint else ''}"
+            "Focus on appetizing close-up presentation, natural warm lighting, plated beautifully on rustic wooden or ceramic tableware, shallow depth of field, ultra realistic."
+        )
+        en_prompt = generate_with_fallback(prompt_builder, False).strip()
+        en_prompt = re.sub(r'["\n\r]', ' ', en_prompt).strip()
+        if not en_prompt:
+            en_prompt = f"Appetizing gourmet food photography of {dish_title}, beautifully plated, warm natural lighting, close-up"
+
+        # 1. Пробуємо Imagen моделі через generate_images
+        for imagen_model in ("imagen-3.0-generate-002", "imagen-3.0-generate-001"):
+            try:
+                img_resp = ai_client.models.generate_images(
+                    model=imagen_model,
+                    prompt=en_prompt,
+                    config=genai_types.GenerateImagesConfig(
+                        number_of_images=1,
+                        output_mime_type="image/jpeg",
+                        aspect_ratio="4:3",
+                    )
+                )
+                if img_resp and getattr(img_resp, "generated_images", None):
+                    img_obj = img_resp.generated_images[0].image
+                    if getattr(img_obj, "image_bytes", None):
+                        return img_obj.image_bytes
+            except Exception as e:
+                logging.info("Imagen %s недоступний: %s", imagen_model, e)
+
+        # 2. Пробуємо Gemini моделі з генерацією зображень через generate_content
+        for gemini_img_model in ("gemini-2.5-flash-image", "gemini-2.0-flash-exp-image-generation"):
+            try:
+                resp = ai_client.models.generate_content(
+                    model=gemini_img_model,
+                    contents=f"Generate a realistic, appetizing food photograph: {en_prompt}",
+                    config=genai_types.GenerateContentConfig(
+                        response_modalities=["IMAGE"]
+                    )
+                )
+                if resp and getattr(resp, "candidates", None):
+                    for part in resp.candidates[0].content.parts:
+                        inline = getattr(part, "inline_data", None)
+                        if inline and getattr(inline, "data", None):
+                            return inline.data
+            except Exception as e:
+                logging.info("Gemini image %s недоступний: %s", gemini_img_model, e)
+
+    except Exception as e:
+        logging.warning("Помилка AI-генерації фото страви: %s", e)
+    return None
+
 async def fetch_page_metadata(url: str) -> dict:
     import aiohttp
     headers = {
@@ -282,7 +337,6 @@ async def fetch_page_metadata(url: str) -> dict:
                         meta["image"] = data.get("thumbnail_url", "")
                         return meta
             elif "instagram.com" in url:
-                # 1. Пробуємо Instagram oEmbed API (як це робить Retsepa)
                 for ig_oembed in (
                     f"https://www.instagram.com/oembed/?url={quote(clean_url, safe='')}",
                     f"https://api.instagram.com/oembed/?url={quote(clean_url, safe='')}",
@@ -300,7 +354,6 @@ async def fetch_page_metadata(url: str) -> dict:
                     except Exception:
                         pass
 
-                # 2. Пробуємо embed-сторінку Instagram (/embed/captioned/) з User-Agent бота соцмереж
                 embed_base = clean_url.rstrip("/") + "/embed/captioned/"
                 bot_headers = {
                     "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
@@ -320,7 +373,6 @@ async def fetch_page_metadata(url: str) -> dict:
                 except Exception:
                     pass
 
-            # 3. Загальний парсинг OpenGraph (з маскуванням під facebookexternalhit для кращого доступу до соцмереж)
             og_headers = {
                 "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
                 "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -361,28 +413,16 @@ async def find_dish_photo_from_web(dish_query: str) -> str:
 
         timeout = aiohttp.ClientTimeout(total=8)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            api_url = (
-                "https://commons.wikimedia.org/w/api.php"
-                f"?action=query&generator=search&gsrsearch=filetype:bitmap+{quote(en_query + ' food dish')}"
-                "&gsrnamespace=6&gsrlimit=5&prop=imageinfo&iiprop=url&iiurlwidth=1000&format=json"
-            )
-            async with session.get(api_url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    pages = data.get("query", {}).get("pages", {})
-                    for page in pages.values():
-                        info = page.get("imageinfo", [{}])[0]
-                        thumb = info.get("thumburl") or info.get("url", "")
-                        if thumb and thumb.lower().endswith((".jpg", ".jpeg", ".png")):
-                            return thumb
-
-            flickr_url = f"https://www.flickr.com/services/feeds/photos_public.gne?tags={quote(en_query.replace(' ', ','))},food&format=json&nojsoncallback=1"
+            flickr_url = f"https://www.flickr.com/services/feeds/photos_public.gne?tags={quote(en_query.replace(' ', ','))},food,dish&tagmode=all&format=json&nojsoncallback=1"
             async with session.get(flickr_url) as resp:
                 if resp.status == 200:
                     data = await resp.json(content_type=None)
                     items = data.get("items", [])
-                    if items:
-                        media_url = items[0].get("media", {}).get("m", "")
+                    for item in items:
+                        title = item.get("title", "").lower()
+                        if any(bad in title for bad in ("statue", "monument", "sign", "building", "logo", "street")):
+                            continue
+                        media_url = item.get("media", {}).get("m", "")
                         if media_url:
                             return media_url.replace("_m.jpg", "_b.jpg")
     except Exception as e:
@@ -438,7 +478,7 @@ async def cmd_start(message: types.Message):
         "• 📸 **КБЖВ по фото страви** — просто надішли фото тарілки!\n"
         "• 🥗 **Гнучкий щоденник харчування** — пиши порції протягом дня: *«Чай з лимоном 300 мл, піца 250 г»*, а потім додавай ще!\n"
         "• 📦 **Власна база продуктів** — зберігай свої страви (`/add_product`) для точного підрахунку\n"
-        "• 📖 **Рецепти з КБЖВ** — за назвою або посиланням на відео з Instagram / TikTok / YouTube",
+        "• 📖 **Рецепти з КБЖВ та соковитими фото** — за назвою або посиланням на відео з Instagram / TikTok / YouTube",
         reply_markup=builder.as_markup(),
         parse_mode="Markdown"
     )
@@ -790,7 +830,7 @@ async def handle_message(message: types.Message):
     source_url = url_match.group(1) if url_match else ""
     extra_text = user_text.replace(source_url, "").strip() if source_url else user_text
 
-    status_msg = await message.answer("🔍 Перевіряю посилання та витягую рецепт...")
+    status_msg = await message.answer("🔍 Витягую рецепт та готую апетитне фото страви...")
 
     try:
         context_block = ""
@@ -852,10 +892,11 @@ async def handle_message(message: types.Message):
         title_match = re.search(r"🍽️\s*\*\*([^\*]+)\*\*", recipe_text)
         recipe_title = title_match.group(1).strip() if title_match else "Драйвовий рецепт"
 
-        if page_image and "static.cdninstagram.com" not in page_image and "scontent" not in page_image:
-            photo_url = page_image
-        else:
-            photo_url = await find_dish_photo_from_web(recipe_title)
+        ingr_match = re.search(r"Інгредієнти:\*\*(.*?)(?:👩‍🍳|Приготування)", recipe_text, re.S)
+        ingredients_hint = ingr_match.group(1).strip() if ingr_match else ""
+
+        # Генеруємо соковите ресторанне AI-фото страви напряму через Gemini/Imagen
+        generated_bytes = await asyncio.to_thread(generate_dish_image_bytes, recipe_title, ingredients_hint)
 
         await status_msg.delete()
 
@@ -865,7 +906,31 @@ async def handle_message(message: types.Message):
             keyboard.button(text="🔗 Дивитися оригінал відео", url=source_url)
         keyboard.adjust(1)
 
-        if len(final_caption) <= 1020:
+        if len(final_caption) > 1020:
+            trimmed_lines = []
+            current_len = 0
+            for line in final_caption.split("\n"):
+                if current_len + len(line) + 1 <= 1015:
+                    trimmed_lines.append(line)
+                    current_len += len(line) + 1
+                else:
+                    break
+            final_caption = "\n".join(trimmed_lines)
+
+        if generated_bytes:
+            photo_file = types.BufferedInputFile(generated_bytes, filename="dish.jpg")
+            sent_msg = await message.answer_photo(
+                photo=photo_file,
+                caption=final_caption,
+                reply_markup=keyboard.as_markup(),
+                parse_mode="Markdown"
+            )
+        else:
+            if page_image and "static.cdninstagram.com" not in page_image and "scontent" not in page_image:
+                photo_url = page_image
+            else:
+                photo_url = await find_dish_photo_from_web(recipe_title)
+
             try:
                 sent_msg = await message.answer_photo(
                     photo=photo_url,
@@ -881,22 +946,6 @@ async def handle_message(message: types.Message):
                     reply_markup=keyboard.as_markup(),
                     parse_mode="Markdown"
                 )
-        else:
-            trimmed_lines = []
-            current_len = 0
-            for line in final_caption.split("\n"):
-                if current_len + len(line) + 1 <= 1015:
-                    trimmed_lines.append(line)
-                    current_len += len(line) + 1
-                else:
-                    break
-            truncated_caption = "\n".join(trimmed_lines)
-            sent_msg = await message.answer_photo(
-                photo=photo_url,
-                caption=truncated_caption,
-                reply_markup=keyboard.as_markup(),
-                parse_mode="Markdown"
-            )
 
         MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
 

@@ -254,61 +254,6 @@ def generate_with_fallback(contents, use_search: bool = False) -> str:
 
     raise RuntimeError(f"Помилка моделі Gemini: {last_error}")
 
-def generate_dish_image_bytes(dish_title: str, ingredients_hint: str = "") -> bytes | None:
-    if not ai_client:
-        return None
-    try:
-        prompt_builder = (
-            f"Write a short vivid English food photography prompt (max 35 words, no quotes) for a mouth-watering restaurant-quality photo of: {dish_title}. "
-            f"{f'Key ingredients/style: {ingredients_hint[:150]}. ' if ingredients_hint else ''}"
-            "Focus on appetizing close-up presentation, natural warm lighting, plated beautifully on rustic wooden or ceramic tableware, shallow depth of field, ultra realistic."
-        )
-        en_prompt = generate_with_fallback(prompt_builder, False).strip()
-        en_prompt = re.sub(r'["\n\r]', ' ', en_prompt).strip()
-        if not en_prompt:
-            en_prompt = f"Appetizing gourmet food photography of {dish_title}, beautifully plated, warm natural lighting, close-up"
-
-        # 1. Пробуємо Imagen моделі через generate_images
-        for imagen_model in ("imagen-3.0-generate-002", "imagen-3.0-generate-001"):
-            try:
-                img_resp = ai_client.models.generate_images(
-                    model=imagen_model,
-                    prompt=en_prompt,
-                    config=genai_types.GenerateImagesConfig(
-                        number_of_images=1,
-                        output_mime_type="image/jpeg",
-                        aspect_ratio="4:3",
-                    )
-                )
-                if img_resp and getattr(img_resp, "generated_images", None):
-                    img_obj = img_resp.generated_images[0].image
-                    if getattr(img_obj, "image_bytes", None):
-                        return img_obj.image_bytes
-            except Exception as e:
-                logging.info("Imagen %s недоступний: %s", imagen_model, e)
-
-        # 2. Пробуємо Gemini моделі з генерацією зображень через generate_content
-        for gemini_img_model in ("gemini-2.5-flash-image", "gemini-2.0-flash-exp-image-generation"):
-            try:
-                resp = ai_client.models.generate_content(
-                    model=gemini_img_model,
-                    contents=f"Generate a realistic, appetizing food photograph: {en_prompt}",
-                    config=genai_types.GenerateContentConfig(
-                        response_modalities=["IMAGE"]
-                    )
-                )
-                if resp and getattr(resp, "candidates", None):
-                    for part in resp.candidates[0].content.parts:
-                        inline = getattr(part, "inline_data", None)
-                        if inline and getattr(inline, "data", None):
-                            return inline.data
-            except Exception as e:
-                logging.info("Gemini image %s недоступний: %s", gemini_img_model, e)
-
-    except Exception as e:
-        logging.warning("Помилка AI-генерації фото страви: %s", e)
-    return None
-
 async def fetch_page_metadata(url: str) -> dict:
     import aiohttp
     headers = {
@@ -413,14 +358,34 @@ async def find_dish_photo_from_web(dish_query: str) -> str:
 
         timeout = aiohttp.ClientTimeout(total=8)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            flickr_url = f"https://www.flickr.com/services/feeds/photos_public.gne?tags={quote(en_query.replace(' ', ','))},food,dish&tagmode=all&format=json&nojsoncallback=1"
+            # Шукаємо через Wikimedia Commons API (найбільш надійні та якісні фуд-фото)
+            api_url = (
+                "https://commons.wikimedia.org/w/api.php"
+                f"?action=query&generator=search&gsrsearch=filetype:bitmap+gourmet+{quote(en_query)}"
+                "&gsrnamespace=6&gsrlimit=10&prop=imageinfo&iiprop=url&iiurlwidth=1200&format=json"
+            )
+            async with session.get(api_url) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    pages = data.get("query", {}).get("pages", {})
+                    for page in pages.values():
+                        info = page.get("imageinfo", [{}])[0]
+                        thumb = info.get("thumburl") or info.get("url", "")
+                        title = page.get("title", "").lower()
+                        if any(bad in title for bad in ("map", "flag", "icon", "logo", "symbol", "diagram", "graph")):
+                            continue
+                        if thumb and thumb.lower().endswith((".jpg", ".jpeg", ".png")):
+                            return thumb
+
+            # Запасний варіант Flickr з фільтрацією
+            flickr_url = f"https://www.flickr.com/services/feeds/photos_public.gne?tags={quote(en_query.replace(' ', ','))},food,recipe,delicious&tagmode=any&format=json&nojsoncallback=1"
             async with session.get(flickr_url) as resp:
                 if resp.status == 200:
                     data = await resp.json(content_type=None)
                     items = data.get("items", [])
                     for item in items:
                         title = item.get("title", "").lower()
-                        if any(bad in title for bad in ("statue", "monument", "sign", "building", "logo", "street")):
+                        if any(bad in title for bad in ("statue", "monument", "sign", "building", "logo", "street", "people")):
                             continue
                         media_url = item.get("media", {}).get("m", "")
                         if media_url:
@@ -428,7 +393,7 @@ async def find_dish_photo_from_web(dish_query: str) -> str:
     except Exception as e:
         logging.warning("Помилка пошуку фото в інтернеті: %s", e)
 
-    return "https://images.unsplash.com/photo-1543353071-10c8ba85a904?auto=format&fit=crop&w=1000&q=80"
+    return "https://images.unsplash.com/photo-1555396273-367ea4eb4db5?auto=format&fit=crop&w=1200&q=80"
 
 def is_food_diary_query(text: str) -> bool:
     lower = text.lower()
@@ -478,7 +443,7 @@ async def cmd_start(message: types.Message):
         "• 📸 **КБЖВ по фото страви** — просто надішли фото тарілки!\n"
         "• 🥗 **Гнучкий щоденник харчування** — пиши порції протягом дня: *«Чай з лимоном 300 мл, піца 250 г»*, а потім додавай ще!\n"
         "• 📦 **Власна база продуктів** — зберігай свої страви (`/add_product`) для точного підрахунку\n"
-        "• 📖 **Рецепти з КБЖВ та соковитими фото** — за назвою або посиланням на відео з Instagram / TikTok / YouTube",
+        "• 📖 **Рецепти з КБЖВ та ідеальними фото** — за назвою або посиланням на відео з Instagram / TikTok / YouTube",
         reply_markup=builder.as_markup(),
         parse_mode="Markdown"
     )
@@ -723,7 +688,7 @@ async def handle_photo_kcal(message: types.Message):
             "Ти професійний нутриціолог. Проаналізуй це фото їжі"
             f"{f' (уточнення користувача: {caption})' if caption else ''}.\n"
             "Визнач усі страви/інгредієнти на фото, оціни приблизну вагу порції в грамах і розрахуй КБЖВ.\n"
-            "Відповідай українською мовою чітко за шаблоном:\n"
+            "Відповідай бездоганною літературною українською мовою без русизмів чи кальок, чітко за шаблоном:\n"
             "🍽️ **Розпізнана страва:** (назва)\n\n"
             "⚖️ **Склад та орієнтовна вага:**\n"
             "• (продукт — ~... г: ... ккал)\n\n"
@@ -802,7 +767,7 @@ async def handle_message(message: types.Message):
                 f"Користувач написав що він з'їв: '{user_text}'.\n"
                 f"{custom_block}"
                 "Розрахуй калорійність та БЖВ для кожного продукту/страви точно пропорційно до вказаної ваги в грамах чи мілілітрах (якщо вага не вказана — візьми стандартну середню порцію і вкажи її в дужках).\n"
-                "Відповідай українською мовою чітко за шаблоном:\n"
+                "Відповідай бездоганною літературною українською мовою без кальок чи русизмів, чітко за шаблоном:\n"
                 "🥗 **Розрахунок КБЖВ:**\n\n"
                 "• (продукт / страва, вага) — ... ккал (Б: ... г | Ж: ... г | В: ... г)\n\n"
                 "🔥 **Разом:** ... ккал | Б: ... г | Ж: ... г | В: ... г\n"
@@ -830,7 +795,7 @@ async def handle_message(message: types.Message):
     source_url = url_match.group(1) if url_match else ""
     extra_text = user_text.replace(source_url, "").strip() if source_url else user_text
 
-    status_msg = await message.answer("🔍 Витягую рецепт та готую апетитне фото страви...")
+    status_msg = await message.answer("🔍 Витягую рецепт та підбираю апетитне фото страви...")
 
     try:
         context_block = ""
@@ -861,17 +826,21 @@ async def handle_message(message: types.Message):
                 if dish_hint:
                     context_block = f"Страва або тема: {dish_hint}"
                 else:
-                    context_block = "Драйвова популярна домашня страва (наприклад: соковиті бургери або пікантні крильця)"
+                    context_block = "Популярна домашня страва"
 
         else:
             context_block = f"Назва страви або запит: {user_text}"
 
-        notice_text = "⚠️ *Рецепт, який ви скинули, неможливо напряму обробити через захист соцмережі, тому ми підготували для вас схожий драйвовий аналог, щоб було що приготувати!* 🔥\n\n" if link_failed else ""
+        notice_text = "⚠️ *Рецепт, який ви скинули, неможливо напряму обробити через захист соцмережі, тому ми підготували для вас схожий смачний аналог, щоб було що приготувати!* 🔥\n\n" if link_failed else ""
 
         prompt = (
             f"Дані про запит:\n{context_block}\n\n"
-            "Сформуй супер-драйвовий, апетитний та структурований рецепт українською мовою з емодзі.\n"
-            "ВАЖЛИВО: Весь текст рецепта має бути лаконічним і вміщуватися в межах 900 символів, щоб фото та рецепт об'єдналися в ОДНЕ повідомлення!\n"
+            "Сформуй апетитний та чітко структурований рецепт.\n"
+            "СУВОРІ ПРАВИЛА МОВИ:\n"
+            "1. Пиши ВИКЛЮЧНО бездоганною літературною українською мовою.\n"
+            "2. КАТЕГОРИЧНО ЗАБОРОНЕНО використовувати кальки, русизми чи штучні конструкції (наприклад, замість 'тане на роті' пиши ТІЛЬКИ 'тане в роті' або 'надзвичайно ніжний').\n"
+            "3. Назва страви має бути природною, апетитною і грамотною.\n"
+            "4. Весь текст рецепта має вміщуватися в межах 900 символів, щоб фото та рецепт об'єдналися в ОДНЕ повідомлення!\n\n"
             "Обов'язковий формат:\n"
             "🍽️ **НАЗВА СТРАВИ**\n\n"
             "📝 **Порада від шефа:** (1 коротке речення)\n\n"
@@ -890,13 +859,10 @@ async def handle_message(message: types.Message):
         final_caption = notice_text + recipe_text
 
         title_match = re.search(r"🍽️\s*\*\*([^\*]+)\*\*", recipe_text)
-        recipe_title = title_match.group(1).strip() if title_match else "Драйвовий рецепт"
+        recipe_title = title_match.group(1).strip() if recipe_title else "Апетитний рецепт"
 
-        ingr_match = re.search(r"Інгредієнти:\*\*(.*?)(?:👩‍🍳|Приготування)", recipe_text, re.S)
-        ingredients_hint = ingr_match.group(1).strip() if ingr_match else ""
-
-        # Генеруємо соковите ресторанне AI-фото страви напряму через Gemini/Imagen
-        generated_bytes = await asyncio.to_thread(generate_dish_image_bytes, recipe_title, ingredients_hint)
+        # Шукаємо якісне живе фото через Wikimedia/Flickr за назвою страви
+        photo_url = await find_dish_photo_from_web(recipe_title)
 
         await status_msg.delete()
 
@@ -917,35 +883,21 @@ async def handle_message(message: types.Message):
                     break
             final_caption = "\n".join(trimmed_lines)
 
-        if generated_bytes:
-            photo_file = types.BufferedInputFile(generated_bytes, filename="dish.jpg")
+        try:
             sent_msg = await message.answer_photo(
-                photo=photo_file,
+                photo=photo_url,
                 caption=final_caption,
                 reply_markup=keyboard.as_markup(),
                 parse_mode="Markdown"
             )
-        else:
-            if page_image and "static.cdninstagram.com" not in page_image and "scontent" not in page_image:
-                photo_url = page_image
-            else:
-                photo_url = await find_dish_photo_from_web(recipe_title)
-
-            try:
-                sent_msg = await message.answer_photo(
-                    photo=photo_url,
-                    caption=final_caption,
-                    reply_markup=keyboard.as_markup(),
-                    parse_mode="Markdown"
-                )
-            except Exception:
-                fallback_photo = "https://images.unsplash.com/photo-1543353071-10c8ba85a904?auto=format&fit=crop&w=1000&q=80"
-                sent_msg = await message.answer_photo(
-                    photo=fallback_photo,
-                    caption=final_caption,
-                    reply_markup=keyboard.as_markup(),
-                    parse_mode="Markdown"
-                )
+        except Exception:
+            fallback_photo = "https://images.unsplash.com/photo-1555396273-367ea4eb4db5?auto=format&fit=crop&w=1200&q=80"
+            sent_msg = await message.answer_photo(
+                photo=fallback_photo,
+                caption=final_caption,
+                reply_markup=keyboard.as_markup(),
+                parse_mode="Markdown"
+            )
 
         MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
 

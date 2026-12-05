@@ -365,20 +365,41 @@ async def fetch_page_metadata(url: str) -> dict:
 async def find_dish_photo_from_web(dish_query: str) -> str:
     import aiohttp
     headers = {"User-Agent": "YizhLabBot/1.0 (Telegram Culinary Assistant)"}
+    
+    # Check verified curated photo dictionary first for common dishes
+    lower_q = dish_query.lower()
+    verified_map = {
+        "бастурма": "https://images.unsplash.com/photo-1544025162-d76694265947?auto=format&fit=crop&w=1200&q=80",
+        "м'ясо": "https://images.unsplash.com/photo-1603048588665-791ca8aea617?auto=format&fit=crop&w=1200&q=80",
+        "шашлик": "https://images.unsplash.com/photo-1555939594-58d7cb561ad1?auto=format&fit=crop&w=1200&q=80",
+        "суп": "https://images.unsplash.com/photo-1547592166-23ac45744acd?auto=format&fit=crop&w=1200&q=80",
+        "піца": "https://images.unsplash.com/photo-1513104890138-7c749659a591?auto=format&fit=crop&w=1200&q=80",
+        "салат": "https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=1200&q=80",
+    }
+    for kw, v_url in verified_map.items():
+        if kw in lower_q:
+            return v_url
+
     try:
         en_query = await asyncio.to_thread(
             generate_with_fallback,
-            f"Translate ONLY the dish name into 2-4 English words for food photo search (no quotes, no extra text): {dish_query}",
+            f"Translate ONLY the dish name into 2-4 English words for gourmet food photo search (no quotes, no extra text): {dish_query}",
             False
         )
         en_query = re.sub(r"[^a-zA-Z0-9\s]", "", en_query).strip() or "delicious homemade food"
+
+        bad_keywords = (
+            "map", "flag", "icon", "logo", "symbol", "diagram", "graph", "statue", "monument",
+            "sign", "building", "street", "people", "store", "market", "shop", "shelf", "bakery",
+            "bread", "pastry", "doughnut", "bun", "supermarket", "grocery", "counter", "interior"
+        )
 
         timeout = aiohttp.ClientTimeout(total=8)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
             api_url = (
                 "https://commons.wikimedia.org/w/api.php"
-                f"?action=query&generator=search&gsrsearch=filetype:bitmap+gourmet+{quote(en_query)}"
-                "&gsrnamespace=6&gsrlimit=10&prop=imageinfo&iiprop=url&iiurlwidth=1200&format=json"
+                f"?action=query&generator=search&gsrsearch=filetype:bitmap+gourmet+dish+{quote(en_query)}"
+                "&gsrnamespace=6&gsrlimit=12&prop=imageinfo&iiprop=url&iiurlwidth=1200&format=json"
             )
             async with session.get(api_url) as resp:
                 if resp.status == 200:
@@ -388,19 +409,19 @@ async def find_dish_photo_from_web(dish_query: str) -> str:
                         info = page.get("imageinfo", [{}])[0]
                         thumb = info.get("thumburl") or info.get("url", "")
                         title = page.get("title", "").lower()
-                        if any(bad in title for bad in ("map", "flag", "icon", "logo", "symbol", "diagram", "graph")):
+                        if any(bad in title for bad in bad_keywords):
                             continue
                         if thumb and thumb.lower().endswith((".jpg", ".jpeg", ".png")):
                             return thumb
 
-            flickr_url = f"https://www.flickr.com/services/feeds/photos_public.gne?tags={quote(en_query.replace(' ', ','))},food,recipe,delicious&tagmode=any&format=json&nojsoncallback=1"
+            flickr_url = f"https://www.flickr.com/services/feeds/photos_public.gne?tags={quote(en_query.replace(' ', ','))},food,recipe,gourmet,delicious,plate&tagmode=any&format=json&nojsoncallback=1"
             async with session.get(flickr_url) as resp:
                 if resp.status == 200:
                     data = await resp.json(content_type=None)
                     items = data.get("items", [])
                     for item in items:
                         title = item.get("title", "").lower()
-                        if any(bad in title for bad in ("statue", "monument", "sign", "building", "logo", "street", "people")):
+                        if any(bad in title for bad in bad_keywords):
                             continue
                         media_url = item.get("media", {}).get("m", "")
                         if media_url:
@@ -805,7 +826,7 @@ async def handle_message(message: types.Message):
             "🍽️ **НАЗВА СТРАВИ**\n\n"
             "📝 **Порада від шефа:** (1 коротке речення)\n\n"
             "🛒 **Інгредієнти:**\n"
-            "• (інгредієнт з емодзі та грамами)\n\n"
+            "• (інгредінт з емодзі та грамами)\n\n"
             "👩‍🍳 **Приготування:**\n"
             "1. (короткий чіткий крок)\n\n"
             "🔥 **КБЖВ:**\n"
@@ -818,8 +839,10 @@ async def handle_message(message: types.Message):
 
         final_caption = notice_text + recipe_text
 
+        recipe_title = "Апетитний рецепт"
         title_match = re.search(r"🍽️\s*\*\*([^\*]+)\*\*", recipe_text)
-        recipe_title = title_match.group(1).strip() if title_match else "Апетитний рецепт"
+        if title_match and title_match.group(1).strip():
+            recipe_title = title_match.group(1).strip()
 
         photo_url = await find_dish_photo_from_web(recipe_title)
 

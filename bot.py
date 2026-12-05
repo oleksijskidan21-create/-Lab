@@ -9,6 +9,7 @@ from urllib.parse import quote, urlparse, unquote
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from google import genai
 from google.genai import types as genai_types
@@ -29,6 +30,22 @@ MESSAGE_RECIPES = {}
 
 DB_DIR = "/data" if os.path.isdir("/data") else "."
 DB_FILE = os.path.join(DB_DIR, "favorites.db")
+
+def get_main_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text="📊 Мій раціон"),
+                KeyboardButton(text="⭐ Улюблені рецепти")
+            ],
+            [
+                KeyboardButton(text="📦 Моя база продуктів"),
+                KeyboardButton(text="📖 Допомога")
+            ]
+        ],
+        resize_keyboard=True,
+        input_field_placeholder="Обери дію або надішли фото/посилання..."
+    )
 
 def init_db():
     conn = sqlite3.connect(DB_FILE)
@@ -358,7 +375,6 @@ async def find_dish_photo_from_web(dish_query: str) -> str:
 
         timeout = aiohttp.ClientTimeout(total=8)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            # Шукаємо через Wikimedia Commons API (найбільш надійні та якісні фуд-фото)
             api_url = (
                 "https://commons.wikimedia.org/w/api.php"
                 f"?action=query&generator=search&gsrsearch=filetype:bitmap+gourmet+{quote(en_query)}"
@@ -377,7 +393,6 @@ async def find_dish_photo_from_web(dish_query: str) -> str:
                         if thumb and thumb.lower().endswith((".jpg", ".jpeg", ".png")):
                             return thumb
 
-            # Запасний варіант Flickr з фільтрацією
             flickr_url = f"https://www.flickr.com/services/feeds/photos_public.gne?tags={quote(en_query.replace(' ', ','))},food,recipe,delicious&tagmode=any&format=json&nojsoncallback=1"
             async with session.get(flickr_url) as resp:
                 if resp.status == 200:
@@ -429,13 +444,6 @@ async def cmd_start(message: types.Message):
         await message.answer("🔐 Привіт! Цей бот захищений паролем.\n\nБудь ласка, введіть секретний пароль доступу:")
         return
 
-    builder = InlineKeyboardBuilder()
-    builder.button(text="📊 Мій раціон за сьогодні", callback_data="show_today_kcal")
-    builder.button(text="📦 Моя база продуктів", callback_data="show_products")
-    builder.button(text="⭐ Мої улюблені рецепти", callback_data="show_favs")
-    builder.button(text="📖 Допомога", callback_data="help_info")
-    builder.adjust(1)
-
     await message.answer(
         "Привіт! Я 🥙 **ЇжLab** 🔎\n\n"
         "Твій персональний AI-шеф та нутриціолог у Telegram!\n\n"
@@ -444,11 +452,12 @@ async def cmd_start(message: types.Message):
         "• 🥗 **Гнучкий щоденник харчування** — пиши порції протягом дня: *«Чай з лимоном 300 мл, піца 250 г»*, а потім додавай ще!\n"
         "• 📦 **Власна база продуктів** — зберігай свої страви (`/add_product`) для точного підрахунку\n"
         "• 📖 **Рецепти з КБЖВ та ідеальними фото** — за назвою або посиланням на відео з Instagram / TikTok / YouTube",
-        reply_markup=builder.as_markup(),
+        reply_markup=get_main_keyboard(),
         parse_mode="Markdown"
     )
 
 @dp.message(Command("help"))
+@dp.message(F.text == "📖 Допомога")
 async def cmd_help(message: types.Message):
     if not is_user_authorized(message.from_user.id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
@@ -499,6 +508,7 @@ async def cmd_add_product(message: types.Message):
         await message.answer("⚠️ Помилка у цифрах. Перевірте формат: `/add_product Назва | 235 | 13 | 8 | 26`", parse_mode="Markdown")
 
 @dp.message(Command("products"))
+@dp.message(F.text == "📦 Моя база продуктів")
 async def cmd_products(message: types.Message):
     user_id = message.from_user.id
     if not is_user_authorized(user_id):
@@ -531,6 +541,7 @@ async def cmd_undo(message: types.Message):
         await message.answer("ℹ️ За сьогодні немає записів для видалення.")
 
 @dp.message(Command("today"))
+@dp.message(F.text == "📊 Мій раціон")
 async def cmd_today(message: types.Message):
     user_id = message.from_user.id
     if not is_user_authorized(user_id):
@@ -562,6 +573,7 @@ async def cmd_today(message: types.Message):
     await message.answer("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="Markdown")
 
 @dp.message(Command("favorites"))
+@dp.message(F.text == "⭐ Улюблені рецепти")
 async def cmd_favorites(message: types.Message):
     user_id = message.from_user.id
     if not is_user_authorized(user_id):
@@ -590,34 +602,9 @@ async def cmd_favorites(message: types.Message):
 async def cb_undo_meal(callback: types.CallbackQuery):
     if db_delete_last_food_log(callback.from_user.id):
         await callback.answer("↩️ Останній запис видалено!", show_alert=True)
-        await callback.message.answer("↩️ Останній прийом їжі видалено. Натисніть /today, щоб побачити оновлений раціон.")
+        await callback.message.answer("↩️ Останній прийом їжі видалено. Натисніть «📊 Мій раціон», щоб побачити оновлені дані.")
     else:
         await callback.answer("Немає записів для видалення.", show_alert=True)
-
-@dp.callback_query(lambda c: c.data == "show_products")
-async def cb_show_products(callback: types.CallbackQuery):
-    prods = db_get_custom_products(callback.from_user.id)
-    if not prods:
-        await callback.message.answer(
-            "📦 Ваша персональна база продуктів поки порожня.\n\n"
-            "Додайте свою страву командою:\n"
-            "`/add_product Піца домашня | 235 | 13 | 8 | 26`",
-            parse_mode="Markdown"
-        )
-    else:
-        lines = ["📦 **Ваша персональна база продуктів (на 100 г):**\n"]
-        for i, (name, kcal, p, f, c) in enumerate(prods, 1):
-            lines.append(f"{i}. **{name.capitalize()}** — {kcal:.0f} ккал (Б: {p} | Ж: {f} | В: {c})")
-        await callback.message.answer("\n".join(lines), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.callback_query(lambda c: c.data == "help_info")
-async def cb_help(callback: types.CallbackQuery):
-    await callback.message.answer(
-        "📖 Надішліть **фото страви**, напишіть **що ви з'їли з грамами** (наприклад: *«Піца домашня 250 г, чай 300 мл»*), або введіть **назву страви / посилання**!",
-        parse_mode="Markdown"
-    )
-    await callback.answer()
 
 @dp.callback_query(lambda c: c.data == "show_today_kcal")
 async def cb_show_today(callback: types.CallbackQuery):
@@ -641,26 +628,6 @@ async def cb_show_today(callback: types.CallbackQuery):
         builder.button(text="↩️ Скасувати останній запис", callback_data="undo_last_meal")
         builder.adjust(1)
         await callback.message.answer("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.callback_query(lambda c: c.data == "show_favs")
-async def cb_show_favs(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    favs = db_get_favorites(user_id)
-
-    if not favs:
-        await callback.message.answer("⭐ У вас поки немає збережених улюблених рецептів.")
-    else:
-        text = "⭐ **Ваші улюблені рецепти:**\n\n"
-        builder = InlineKeyboardBuilder()
-        for idx, item in enumerate(favs, 1):
-            title = item["title"]
-            url = item["url"]
-            text += f"{idx}. **{title}**\n"
-            if url:
-                builder.button(text=f"▶️ {idx}. {title[:22]}...", url=url)
-        builder.adjust(1)
-        await callback.message.answer(text, reply_markup=builder.as_markup(), parse_mode="Markdown")
     await callback.answer()
 
 @dp.message(F.photo)
@@ -729,15 +696,10 @@ async def handle_message(message: types.Message):
     if not is_user_authorized(user_id):
         if user_text == SECRET_PASSWORD:
             authorize_user_in_db(user_id)
-            builder = InlineKeyboardBuilder()
-            builder.button(text="📊 Мій раціон за сьогодні", callback_data="show_today_kcal")
-            builder.button(text="📦 Моя база продуктів", callback_data="show_products")
-            builder.button(text="⭐ Мої улюблені рецепти", callback_data="show_favs")
-            builder.adjust(1)
             await message.answer(
                 "✅ Пароль вірний! Доступ відкрито 🎉\n\n"
                 "Надсилайте **фото їжі**, пишіть **що ви сьогодні їли з грамами**, або вводьте **назву страви**!",
-                reply_markup=builder.as_markup(),
+                reply_markup=get_main_keyboard(),
                 parse_mode="Markdown"
             )
         else:
@@ -799,13 +761,11 @@ async def handle_message(message: types.Message):
 
     try:
         context_block = ""
-        page_image = ""
         link_failed = False
 
         if source_url:
             meta = await fetch_page_metadata(source_url)
             slug_hint = extract_slug_hint(source_url)
-            page_image = meta.get("image", "")
 
             extracted_info = []
             title_val = meta.get("title", "").strip()
@@ -859,9 +819,8 @@ async def handle_message(message: types.Message):
         final_caption = notice_text + recipe_text
 
         title_match = re.search(r"🍽️\s*\*\*([^\*]+)\*\*", recipe_text)
-        recipe_title = title_match.group(1).strip() if recipe_title else "Апетитний рецепт"
+        recipe_title = title_match.group(1).strip() if title_match else "Апетитний рецепт"
 
-        # Шукаємо якісне живе фото через Wikimedia/Flickr за назвою страви
         photo_url = await find_dish_photo_from_web(recipe_title)
 
         await status_msg.delete()

@@ -6,16 +6,20 @@ import logging
 import sqlite3
 from datetime import datetime
 from urllib.parse import quote, urlparse, unquote
+from html import unescape as html_unescape
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from google import genai
 from google.genai import types as genai_types
 
 TOKEN = os.getenv("TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "")
+# Модель для генерації картинок. Можна змінити через змінну IMAGE_MODEL, не чіпаючи код.
+IMAGE_MODELS = [m for m in (os.getenv("IMAGE_MODEL"), "gemini-2.5-flash-image") if m]
 
 SECRET_PASSWORD = "3208"
 
@@ -288,7 +292,7 @@ async def fetch_page_metadata(url: str) -> dict:
                     if resp.status == 200:
                         data = await resp.json()
                         meta["title"] = data.get("title", "")
-                        meta["image"] = data.get("thumbnail_url", "")
+                        meta["image"] = data.get("thumbnail_url", "") or ""
                         return meta
             elif "tiktok.com" in url:
                 oembed_url = f"https://www.tiktok.com/oembed?url={quote(url, safe='')}"
@@ -296,7 +300,7 @@ async def fetch_page_metadata(url: str) -> dict:
                     if resp.status == 200:
                         data = await resp.json()
                         meta["title"] = data.get("title", "")
-                        meta["image"] = data.get("thumbnail_url", "")
+                        meta["image"] = data.get("thumbnail_url", "") or ""
                         return meta
             elif "instagram.com" in url:
                 for ig_oembed in (
@@ -309,9 +313,7 @@ async def fetch_page_metadata(url: str) -> dict:
                                 data = await resp.json(content_type=None)
                                 if data.get("title"):
                                     meta["title"] = data.get("title", "")
-                                if data.get("thumbnail_url"):
-                                    meta["image"] = data.get("thumbnail_url", "")
-                                if meta["title"]:
+                                    meta["image"] = data.get("thumbnail_url", "") or ""
                                     return meta
                     except Exception:
                         pass
@@ -331,6 +333,9 @@ async def fetch_page_metadata(url: str) -> dict:
                                 raw_cap = re.sub(r"\s+", " ", raw_cap).strip()
                                 if raw_cap:
                                     meta["description"] = raw_cap[:1500]
+                                    img_match = re.search(r'<img[^>]+class=["\']EmbeddedMediaImage["\'][^>]+src=["\']([^"\']+)', html, re.I)
+                                    if img_match:
+                                        meta["image"] = html_unescape(img_match.group(1)).strip()
                                     return meta
                 except Exception:
                     pass
@@ -348,88 +353,148 @@ async def fetch_page_metadata(url: str) -> dict:
                     og_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
                     if not og_desc:
                         og_desc = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:description["\']', html, re.I)
+
                     og_img = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
                     if not og_img:
                         og_img = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', html, re.I)
+                    if og_img:
+                        meta["image"] = html_unescape(og_img.group(1)).strip()
 
                     if og_title:
                         meta["title"] = og_title.group(1).strip()
                     if og_desc:
                         meta["description"] = og_desc.group(1).strip()
-                    if og_img:
-                        meta["image"] = og_img.group(1).strip()
     except Exception as e:
         logging.warning("Не вдалося отримати метадані з %s: %s", url, e)
     return meta
 
-async def find_dish_photo_from_web(dish_query: str) -> str:
+async def download_image_bytes(url: str):
     import aiohttp
-    headers = {"User-Agent": "YizhLabBot/1.0 (Telegram Culinary Assistant)"}
-    
-    # Check verified curated photo dictionary first for common dishes
-    lower_q = dish_query.lower()
-    verified_map = {
-        "бастурма": "https://images.unsplash.com/photo-1544025162-d76694265947?auto=format&fit=crop&w=1200&q=80",
-        "м'ясо": "https://images.unsplash.com/photo-1603048588665-791ca8aea617?auto=format&fit=crop&w=1200&q=80",
-        "шашлик": "https://images.unsplash.com/photo-1555939594-58d7cb561ad1?auto=format&fit=crop&w=1200&q=80",
-        "суп": "https://images.unsplash.com/photo-1547592166-23ac45744acd?auto=format&fit=crop&w=1200&q=80",
-        "піца": "https://images.unsplash.com/photo-1513104890138-7c749659a591?auto=format&fit=crop&w=1200&q=80",
-        "салат": "https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=1200&q=80",
-    }
-    for kw, v_url in verified_map.items():
-        if kw in lower_q:
-            return v_url
-
     try:
-        en_query = await asyncio.to_thread(
-            generate_with_fallback,
-            f"Translate ONLY the dish name into 2-4 English words for gourmet food photo search (no quotes, no extra text): {dish_query}",
-            False
-        )
-        en_query = re.sub(r"[^a-zA-Z0-9\s]", "", en_query).strip() or "delicious homemade food"
-
-        bad_keywords = (
-            "map", "flag", "icon", "logo", "symbol", "diagram", "graph", "statue", "monument",
-            "sign", "building", "street", "people", "store", "market", "shop", "shelf", "bakery",
-            "bread", "pastry", "doughnut", "bun", "supermarket", "grocery", "counter", "interior"
-        )
-
-        timeout = aiohttp.ClientTimeout(total=8)
+        timeout = aiohttp.ClientTimeout(total=15)
+        headers = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"}
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            api_url = (
-                "https://commons.wikimedia.org/w/api.php"
-                f"?action=query&generator=search&gsrsearch=filetype:bitmap+gourmet+dish+{quote(en_query)}"
-                "&gsrnamespace=6&gsrlimit=12&prop=imageinfo&iiprop=url&iiurlwidth=1200&format=json"
-            )
-            async with session.get(api_url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    pages = data.get("query", {}).get("pages", {})
-                    for page in pages.values():
-                        info = page.get("imageinfo", [{}])[0]
-                        thumb = info.get("thumburl") or info.get("url", "")
-                        title = page.get("title", "").lower()
-                        if any(bad in title for bad in bad_keywords):
-                            continue
-                        if thumb and thumb.lower().endswith((".jpg", ".jpeg", ".png")):
-                            return thumb
-
-            flickr_url = f"https://www.flickr.com/services/feeds/photos_public.gne?tags={quote(en_query.replace(' ', ','))},food,recipe,gourmet,delicious,plate&tagmode=any&format=json&nojsoncallback=1"
-            async with session.get(flickr_url) as resp:
-                if resp.status == 200:
-                    data = await resp.json(content_type=None)
-                    items = data.get("items", [])
-                    for item in items:
-                        title = item.get("title", "").lower()
-                        if any(bad in title for bad in bad_keywords):
-                            continue
-                        media_url = item.get("media", {}).get("m", "")
-                        if media_url:
-                            return media_url.replace("_m.jpg", "_b.jpg")
+            async with session.get(url, allow_redirects=True) as resp:
+                if resp.status != 200:
+                    return None
+                ctype = resp.headers.get("Content-Type", "").lower()
+                if not ctype.startswith("image/"):
+                    return None
+                data = await resp.read()
+                if not data or len(data) > 9_500_000:
+                    return None
+                return data
     except Exception as e:
-        logging.warning("Помилка пошуку фото в інтернеті: %s", e)
+        logging.warning("Не вдалося завантажити картинку %s: %s", url[:80], e)
+        return None
 
-    return "https://images.unsplash.com/photo-1555396273-367ea4eb4db5?auto=format&fit=crop&w=1200&q=80"
+def extract_main_ingredients(recipe_text: str, limit: int = 4) -> list:
+    m = re.search(r"Інгредієнти:\*\*(.*?)(?:Приготування|$)", recipe_text, re.S)
+    block = m.group(1) if m else ""
+    items = []
+    for line in block.splitlines():
+        line = line.strip()
+        if not line.startswith(("•", "-", "*")):
+            continue
+        line = re.sub(r"^[•\-\*]\s*", "", line)
+        line = re.sub(r"[^\w\s,'’-]", " ", line)
+        line = re.sub(r"\d+[.,]?\d*", " ", line)
+        line = re.sub(r"\b(г|гр|мл|кг|л|шт|ст|ч)\b", " ", line, flags=re.I)
+        line = re.sub(r"\s+", " ", line).strip(" ,-")
+        if line:
+            items.append(line)
+        if len(items) >= limit:
+            break
+    return items
+
+def get_english_dish_info(title: str, ingredients_ua: list):
+    fallback_ing = ", ".join(ingredients_ua)
+    prompt = (
+        "Translate into English. Reply with exactly two lines and nothing else:\n"
+        "DISH: <short natural English name of the dish>\n"
+        "INGREDIENTS: <up to 4 main ingredients, comma separated, in English>\n\n"
+        f"Dish: {title}\nIngredients: {fallback_ing}"
+    )
+    try:
+        text = generate_with_fallback(prompt, False)
+        dish_m = re.search(r"DISH:\s*(.+)", text)
+        ing_m = re.search(r"INGREDIENTS:\s*(.+)", text)
+        dish = dish_m.group(1).strip() if dish_m else title
+        ing = ing_m.group(1).strip() if ing_m else fallback_ing
+        return dish, ing
+    except Exception as e:
+        logging.warning("Не вдалося перекласти назву страви: %s", e)
+        return title, fallback_ing
+
+def generate_image_bytes(dish_en: str, ingredients_en: str):
+    if not ai_client:
+        return None
+    ing_part = f" ({ingredients_en})" if ingredients_en else ""
+    prompt = (
+        f"appetizing photo of {dish_en}{ing_part}, served on a plate, "
+        "top-down view, natural light, no text, no people, no watermark"
+    )
+    for model_name in IMAGE_MODELS:
+        for modalities in (["IMAGE"], ["TEXT", "IMAGE"]):
+            try:
+                response = ai_client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=genai_types.GenerateContentConfig(response_modalities=modalities),
+                )
+                candidates = getattr(response, "candidates", None) or []
+                if not candidates or not candidates[0].content:
+                    continue
+                for part in candidates[0].content.parts or []:
+                    inline = getattr(part, "inline_data", None)
+                    if inline and inline.data:
+                        return inline.data
+            except Exception as e:
+                logging.warning("Генерація картинки (%s, %s) не вдалася: %s", model_name, modalities, e)
+    return None
+
+async def search_pexels(query: str):
+    import aiohttp
+    if not PEXELS_API_KEY or not query:
+        return None
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(
+                "https://api.pexels.com/v1/search",
+                params={"query": f"{query} food dish", "per_page": 5, "orientation": "landscape"},
+                headers={"Authorization": PEXELS_API_KEY},
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+                photos = data.get("photos") or []
+                if photos:
+                    src_obj = photos[0].get("src", {})
+                    return src_obj.get("large") or src_obj.get("medium") or src_obj.get("original")
+    except Exception as e:
+        logging.warning("Pexels не відповів: %s", e)
+    return None
+
+async def fetch_dish_image(recipe_title: str, recipe_text: str, meta_image: str = ""):
+    """Повертає об'єкт для answer_photo (BufferedInputFile або URL) або None."""
+    try:
+        if meta_image:
+            data = await download_image_bytes(meta_image)
+            if data:
+                return BufferedInputFile(data, filename="dish.jpg")
+
+        ingredients_ua = extract_main_ingredients(recipe_text)
+        dish_en, ingredients_en = await asyncio.to_thread(get_english_dish_info, recipe_title, ingredients_ua)
+
+        data = await asyncio.to_thread(generate_image_bytes, dish_en, ingredients_en)
+        if data:
+            return BufferedInputFile(data, filename="dish.png")
+
+        return await search_pexels(dish_en)
+    except Exception as e:
+        logging.warning("Не вдалося підготувати картинку страви: %s", e)
+        return None
 
 def is_food_diary_query(text: str) -> bool:
     lower = text.lower()
@@ -472,7 +537,7 @@ async def cmd_start(message: types.Message):
         "• 📸 **КБЖВ по фото страви** — просто надішли фото тарілки!\n"
         "• 🥗 **Гнучкий щоденник харчування** — пиши порції протягом дня: *«Чай з лимоном 300 мл, піца 250 г»*, а потім додавай ще!\n"
         "• 📦 **Власна база продуктів** — зберігай свої страви (`/add_product`) для точного підрахунку\n"
-        "• 📖 **Рецепти з КБЖВ та ідеальними фото** — за назвою або посиланням на відео з Instagram / TikTok / YouTube",
+        "• 📖 **Рецепти з КБЖВ** — за назвою або посиланням на відео з Instagram / TikTok / YouTube",
         reply_markup=get_main_keyboard(),
         parse_mode="Markdown"
     )
@@ -778,14 +843,16 @@ async def handle_message(message: types.Message):
     source_url = url_match.group(1) if url_match else ""
     extra_text = user_text.replace(source_url, "").strip() if source_url else user_text
 
-    status_msg = await message.answer("🔍 Витягую рецепт та підбираю апетитне фото страви...")
+    status_msg = await message.answer("🔍 Витягую рецепт...")
 
     try:
         context_block = ""
         link_failed = False
+        meta_image = ""
 
         if source_url:
             meta = await fetch_page_metadata(source_url)
+            meta_image = meta.get("image", "")
             slug_hint = extract_slug_hint(source_url)
 
             extracted_info = []
@@ -820,8 +887,7 @@ async def handle_message(message: types.Message):
             "СУВОРІ ПРАВИЛА МОВИ:\n"
             "1. Пиши ВИКЛЮЧНО бездоганною літературною українською мовою.\n"
             "2. КАТЕГОРИЧНО ЗАБОРОНЕНО використовувати кальки, русизми чи штучні конструкції (наприклад, замість 'тане на роті' пиши ТІЛЬКИ 'тане в роті' або 'надзвичайно ніжний').\n"
-            "3. Назва страви має бути природною, апетитною і грамотною.\n"
-            "4. Весь текст рецепта має вміщуватися в межах 900 символів, щоб фото та рецепт об'єдналися в ОДНЕ повідомлення!\n\n"
+            "3. Назва страви має бути природною, апетитною і грамотною.\n\n"
             "Обов'язковий формат:\n"
             "🍽️ **НАЗВА СТРАВИ**\n\n"
             "📝 **Порада від шефа:** (1 коротке речення)\n\n"
@@ -837,16 +903,19 @@ async def handle_message(message: types.Message):
         recipe_text = await asyncio.to_thread(generate_with_fallback, prompt, False)
         recipe_text = recipe_text.strip()
 
-        final_caption = notice_text + recipe_text
+        final_text = notice_text + recipe_text
 
         recipe_title = "Апетитний рецепт"
         title_match = re.search(r"🍽️\s*\*\*([^\*]+)\*\*", recipe_text)
         if title_match and title_match.group(1).strip():
             recipe_title = title_match.group(1).strip()
 
-        photo_url = await find_dish_photo_from_web(recipe_title)
-
-        await status_msg.delete()
+        photo = await fetch_dish_image(recipe_title, recipe_text, meta_image)
+        if photo:
+            try:
+                await message.answer_photo(photo=photo, caption=f"🍽️ {recipe_title}"[:200])
+            except Exception as e:
+                logging.warning("Не вдалося надіслати фото: %s", e)
 
         keyboard = InlineKeyboardBuilder()
         keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
@@ -854,34 +923,18 @@ async def handle_message(message: types.Message):
             keyboard.button(text="🔗 Дивитися оригінал відео", url=source_url)
         keyboard.adjust(1)
 
-        if len(final_caption) > 1020:
-            trimmed_lines = []
-            current_len = 0
-            for line in final_caption.split("\n"):
-                if current_len + len(line) + 1 <= 1015:
-                    trimmed_lines.append(line)
-                    current_len += len(line) + 1
-                else:
-                    break
-            final_caption = "\n".join(trimmed_lines)
-
-        try:
-            sent_msg = await message.answer_photo(
-                photo=photo_url,
-                caption=final_caption,
-                reply_markup=keyboard.as_markup(),
-                parse_mode="Markdown"
-            )
-        except Exception:
-            fallback_photo = "https://images.unsplash.com/photo-1555396273-367ea4eb4db5?auto=format&fit=crop&w=1200&q=80"
-            sent_msg = await message.answer_photo(
-                photo=fallback_photo,
-                caption=final_caption,
-                reply_markup=keyboard.as_markup(),
-                parse_mode="Markdown"
-            )
+        sent_msg = await message.answer(
+            text=final_text,
+            reply_markup=keyboard.as_markup(),
+            parse_mode="Markdown"
+        )
 
         MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
+
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
 
     except Exception as e:
         logging.error("Помилка при генерації рецепта: %s", e)

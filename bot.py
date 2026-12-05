@@ -261,6 +261,7 @@ async def fetch_page_metadata(url: str) -> dict:
         "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
     }
     meta = {"title": "", "description": "", "image": ""}
+    clean_url = url.split("?")[0]
     try:
         timeout = aiohttp.ClientTimeout(total=10)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
@@ -280,8 +281,51 @@ async def fetch_page_metadata(url: str) -> dict:
                         meta["title"] = data.get("title", "")
                         meta["image"] = data.get("thumbnail_url", "")
                         return meta
+            elif "instagram.com" in url:
+                # 1. Пробуємо Instagram oEmbed API (як це робить Retsepa)
+                for ig_oembed in (
+                    f"https://www.instagram.com/oembed/?url={quote(clean_url, safe='')}",
+                    f"https://api.instagram.com/oembed/?url={quote(clean_url, safe='')}",
+                ):
+                    try:
+                        async with session.get(ig_oembed) as resp:
+                            if resp.status == 200:
+                                data = await resp.json(content_type=None)
+                                if data.get("title"):
+                                    meta["title"] = data.get("title", "")
+                                if data.get("thumbnail_url"):
+                                    meta["image"] = data.get("thumbnail_url", "")
+                                if meta["title"]:
+                                    return meta
+                    except Exception:
+                        pass
 
-            async with session.get(url, allow_redirects=True) as resp:
+                # 2. Пробуємо embed-сторінку Instagram (/embed/captioned/) з User-Agent бота соцмереж
+                embed_base = clean_url.rstrip("/") + "/embed/captioned/"
+                bot_headers = {
+                    "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                    "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8",
+                }
+                try:
+                    async with session.get(embed_base, headers=bot_headers, allow_redirects=True) as resp:
+                        if resp.status == 200:
+                            html = await resp.text(errors="ignore")
+                            cap_match = re.search(r'class=["\']Caption["\'][^>]*>(.*?)</div>', html, re.S | re.I)
+                            if cap_match:
+                                raw_cap = re.sub(r"<[^>]+>", " ", cap_match.group(1))
+                                raw_cap = re.sub(r"\s+", " ", raw_cap).strip()
+                                if raw_cap:
+                                    meta["description"] = raw_cap[:1500]
+                                    return meta
+                except Exception:
+                    pass
+
+            # 3. Загальний парсинг OpenGraph (з маскуванням під facebookexternalhit для кращого доступу до соцмереж)
+            og_headers = {
+                "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
+            }
+            async with session.get(clean_url if "instagram.com" in url else url, headers=og_headers, allow_redirects=True) as resp:
                 if resp.status == 200:
                     html = await resp.text(errors="ignore")
                     og_title = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
@@ -356,7 +400,6 @@ def is_food_diary_query(text: str) -> bool:
     )
     if any(t in lower for t in triggers):
         return True
-    # Якщо користувач просто перерахував продукти з грамами/мл (наприклад: "Чай з цукром 300 мл. Піца 250 г")
     if re.search(r"\d+\s*(г|гр|грам|мл|шт|шмат|порц)", lower):
         return True
     return False
@@ -395,7 +438,7 @@ async def cmd_start(message: types.Message):
         "• 📸 **КБЖВ по фото страви** — просто надішли фото тарілки!\n"
         "• 🥗 **Гнучкий щоденник харчування** — пиши порції протягом дня: *«Чай з лимоном 300 мл, піца 250 г»*, а потім додавай ще!\n"
         "• 📦 **Власна база продуктів** — зберігай свої страви (`/add_product`) для точного підрахунку\n"
-        "• 📖 **Рецепти з КБЖВ** — за назвою або посиланням на відео",
+        "• 📖 **Рецепти з КБЖВ** — за назвою або посиланням на відео з Instagram / TikTok / YouTube",
         reply_markup=builder.as_markup(),
         parse_mode="Markdown"
     )
@@ -747,7 +790,7 @@ async def handle_message(message: types.Message):
     source_url = url_match.group(1) if url_match else ""
     extra_text = user_text.replace(source_url, "").strip() if source_url else user_text
 
-    status_msg = await message.answer("🔍 Перевіряю посилання та підбираю драйвовий рецепт...")
+    status_msg = await message.answer("🔍 Перевіряю посилання та витягую рецепт...")
 
     try:
         context_block = ""
@@ -760,8 +803,9 @@ async def handle_message(message: types.Message):
             page_image = meta.get("image", "")
 
             extracted_info = []
-            if meta.get("title") and "instagram" not in meta["title"].lower() and "tiktok" not in meta["title"].lower():
-                extracted_info.append(f"Заголовок сторінки: {meta['title']}")
+            title_val = meta.get("title", "").strip()
+            if title_val and title_val.lower() not in ("instagram", "tiktok", "youtube"):
+                extracted_info.append(f"Заголовок / текст допису: {title_val}")
             if meta.get("description"):
                 extracted_info.append(f"Опис відео/посту: {meta['description']}")
             if slug_hint:

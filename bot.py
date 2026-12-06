@@ -1,29 +1,23 @@
 import os
 import re
-import hmac
 import io
 import asyncio
 import logging
 import sqlite3
 from datetime import datetime
 from urllib.parse import quote, urlparse, unquote
-from html import unescape as html_unescape
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from google import genai
 from google.genai import types as genai_types
 
 TOKEN = os.getenv("TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "")
-# Модель для генерації картинок. Можна змінити через змінну IMAGE_MODEL, не чіпаючи код.
-IMAGE_MODELS = [m for m in (os.getenv("IMAGE_MODEL"), "gemini-2.5-flash-image") if m]
 
-# Пароль доступу береться зі змінної середовища SECRET_PASSWORD (у коді його немає).
-SECRET_PASSWORD = os.getenv("SECRET_PASSWORD", "").strip()
+SECRET_PASSWORD = "3208"
 
 logging.basicConfig(level=logging.INFO)
 
@@ -129,10 +123,19 @@ def db_add_favorite(user_id: int, title: str, url: str):
 def db_get_favorites(user_id: int):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute("SELECT title, url FROM favorites WHERE user_id = ?", (user_id,))
+    cursor.execute("SELECT rowid, title, url FROM favorites WHERE user_id = ? ORDER BY rowid ASC", (user_id,))
     rows = cursor.fetchall()
     conn.close()
-    return [{"title": row[0], "url": row[1]} for row in rows]
+    return [{"id": row[0], "title": row[1], "url": row[2]} for row in rows]
+
+def db_delete_favorite(user_id: int, fav_id: int) -> bool:
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM favorites WHERE user_id = ? AND rowid = ?", (user_id, fav_id))
+    conn.commit()
+    deleted = cursor.rowcount > 0
+    conn.close()
+    return deleted
 
 def db_add_food_log(user_id: int, meal_text: str, kcal: float, prot: float, fat: float, carbs: float):
     today = datetime.now().strftime("%Y-%m-%d")
@@ -202,6 +205,31 @@ def db_get_custom_products(user_id: int):
     rows = cursor.fetchall()
     conn.close()
     return rows
+
+def build_favorites_message(user_id: int):
+    favs = db_get_favorites(user_id)
+    if not favs:
+        return "⭐ У вас поки немає збережених улюблених рецептів.", None
+
+    text = "⭐ **Ваші улюблені рецепти:**\n\n"
+    builder = InlineKeyboardBuilder()
+    row_sizes = []
+
+    for idx, item in enumerate(favs, 1):
+        fav_id = item["id"]
+        title = item["title"]
+        url = item["url"]
+        text += f"{idx}. **{title}**\n"
+        if url:
+            builder.button(text=f"▶️ {idx}. {title[:20]}...", url=url)
+            builder.button(text=f"🗑 Видалити #{idx}", callback_data=f"del_fav:{fav_id}")
+            row_sizes.extend([1, 1])
+        else:
+            builder.button(text=f"🗑 Видалити #{idx}. {title[:18]}", callback_data=f"del_fav:{fav_id}")
+            row_sizes.append(1)
+
+    builder.adjust(*row_sizes)
+    return text, builder.as_markup()
 
 def extract_slug_hint(url: str) -> str:
     try:
@@ -294,7 +322,6 @@ async def fetch_page_metadata(url: str) -> dict:
                     if resp.status == 200:
                         data = await resp.json()
                         meta["title"] = data.get("title", "")
-                        meta["image"] = data.get("thumbnail_url", "") or ""
                         return meta
             elif "tiktok.com" in url:
                 oembed_url = f"https://www.tiktok.com/oembed?url={quote(url, safe='')}"
@@ -302,7 +329,6 @@ async def fetch_page_metadata(url: str) -> dict:
                     if resp.status == 200:
                         data = await resp.json()
                         meta["title"] = data.get("title", "")
-                        meta["image"] = data.get("thumbnail_url", "") or ""
                         return meta
             elif "instagram.com" in url:
                 for ig_oembed in (
@@ -315,7 +341,6 @@ async def fetch_page_metadata(url: str) -> dict:
                                 data = await resp.json(content_type=None)
                                 if data.get("title"):
                                     meta["title"] = data.get("title", "")
-                                    meta["image"] = data.get("thumbnail_url", "") or ""
                                     return meta
                     except Exception:
                         pass
@@ -335,9 +360,6 @@ async def fetch_page_metadata(url: str) -> dict:
                                 raw_cap = re.sub(r"\s+", " ", raw_cap).strip()
                                 if raw_cap:
                                     meta["description"] = raw_cap[:1500]
-                                    img_match = re.search(r'<img[^>]+class=["\']EmbeddedMediaImage["\'][^>]+src=["\']([^"\']+)', html, re.I)
-                                    if img_match:
-                                        meta["image"] = html_unescape(img_match.group(1)).strip()
                                     return meta
                 except Exception:
                     pass
@@ -356,12 +378,6 @@ async def fetch_page_metadata(url: str) -> dict:
                     if not og_desc:
                         og_desc = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:description["\']', html, re.I)
 
-                    og_img = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
-                    if not og_img:
-                        og_img = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', html, re.I)
-                    if og_img:
-                        meta["image"] = html_unescape(og_img.group(1)).strip()
-
                     if og_title:
                         meta["title"] = og_title.group(1).strip()
                     if og_desc:
@@ -369,230 +385,6 @@ async def fetch_page_metadata(url: str) -> dict:
     except Exception as e:
         logging.warning("Не вдалося отримати метадані з %s: %s", url, e)
     return meta
-
-async def download_image_bytes(url: str):
-    import aiohttp
-    try:
-        timeout = aiohttp.ClientTimeout(total=15)
-        headers = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"}
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            async with session.get(url, allow_redirects=True) as resp:
-                if resp.status != 200:
-                    return None
-                ctype = resp.headers.get("Content-Type", "").lower()
-                if not ctype.startswith("image/"):
-                    return None
-                data = await resp.read()
-                if not data or len(data) > 9_500_000:
-                    return None
-                return data
-    except Exception as e:
-        logging.warning("Не вдалося завантажити картинку %s: %s", url[:80], e)
-        return None
-
-def extract_main_ingredients(recipe_text: str, limit: int = 4) -> list:
-    m = re.search(r"Інгредієнти:\*\*(.*?)(?:Приготування|$)", recipe_text, re.S)
-    block = m.group(1) if m else ""
-    items = []
-    for line in block.splitlines():
-        line = line.strip()
-        if not line.startswith(("•", "-", "*")):
-            continue
-        line = re.sub(r"^[•\-\*]\s*", "", line)
-        line = re.sub(r"[^\w\s,'’-]", " ", line)
-        line = re.sub(r"\d+[.,]?\d*", " ", line)
-        line = re.sub(r"\b(г|гр|мл|кг|л|шт|ст|ч)\b", " ", line, flags=re.I)
-        line = re.sub(r"\s+", " ", line).strip(" ,-")
-        if line:
-            items.append(line)
-        if len(items) >= limit:
-            break
-    return items
-
-def get_english_dish_info(title: str, ingredients_ua: list):
-    fallback_ing = ", ".join(ingredients_ua)
-    prompt = (
-        "Translate into English. Reply with exactly two lines and nothing else:\n"
-        "DISH: <short natural English name of the dish>\n"
-        "INGREDIENTS: <up to 4 main ingredients, comma separated, in English>\n\n"
-        f"Dish: {title}\nIngredients: {fallback_ing}"
-    )
-    try:
-        text = generate_with_fallback(prompt, False)
-        dish_m = re.search(r"DISH:\s*(.+)", text)
-        ing_m = re.search(r"INGREDIENTS:\s*(.+)", text)
-        dish = dish_m.group(1).strip() if dish_m else title
-        ing = ing_m.group(1).strip() if ing_m else fallback_ing
-        return dish, ing
-    except Exception as e:
-        logging.warning("Не вдалося перекласти назву страви: %s", e)
-        return title, fallback_ing
-
-_DISCOVERED_IMAGE_MODELS = None
-
-def _discover_image_models(exclude: set) -> list:
-    """Шукає серед моделей акаунта ті, що вміють малювати (якщо назву моделі змінили)."""
-    global _DISCOVERED_IMAGE_MODELS
-    if _DISCOVERED_IMAGE_MODELS is None:
-        found = []
-        try:
-            for m in ai_client.models.list():
-                clean = (getattr(m, "name", "") or "").replace("models/", "")
-                low = clean.lower()
-                if "image" not in low or "imagen" in low:
-                    continue
-                actions = getattr(m, "supported_actions", None)
-                if actions and "generateContent" not in actions:
-                    continue
-                found.append(clean)
-        except Exception as e:
-            logging.warning("Не вдалося отримати список моделей для картинок: %s", e)
-        _DISCOVERED_IMAGE_MODELS = found
-    return [m for m in _DISCOVERED_IMAGE_MODELS if m not in exclude][:3]
-
-def _try_image_model(model_name: str, prompt: str):
-    """Повертає (байти або None, чи вичерпано ліміт)."""
-    for modalities in (["IMAGE"], ["TEXT", "IMAGE"]):
-        try:
-            response = ai_client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=genai_types.GenerateContentConfig(response_modalities=modalities),
-            )
-            candidates = getattr(response, "candidates", None) or []
-            if not candidates or not candidates[0].content:
-                continue
-            for part in candidates[0].content.parts or []:
-                inline = getattr(part, "inline_data", None)
-                if inline and inline.data:
-                    return inline.data, False
-        except Exception as e:
-            logging.warning("Генерація картинки (%s, %s) не вдалася: %s", model_name, modalities, e)
-            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                return None, True
-    return None, False
-
-def generate_image_bytes(dish_en: str, ingredients_en: str):
-    if not ai_client:
-        return None
-    ing_part = f" ({ingredients_en})" if ingredients_en else ""
-    prompt = (
-        f"appetizing photo of {dish_en}{ing_part}, served on a plate, "
-        "top-down view, natural light, no text, no people, no watermark"
-    )
-    tried = set()
-    for model_name in IMAGE_MODELS:
-        tried.add(model_name)
-        data, quota_hit = _try_image_model(model_name, prompt)
-        if data:
-            return data
-        if quota_hit:
-            return None
-    for model_name in _discover_image_models(tried):
-        data, quota_hit = _try_image_model(model_name, prompt)
-        if data:
-            return data
-        if quota_hit:
-            return None
-    return None
-
-async def search_pexels(query: str):
-    import aiohttp
-    if not PEXELS_API_KEY or not query:
-        return None
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(
-                "https://api.pexels.com/v1/search",
-                params={"query": f"{query} food dish", "per_page": 5, "orientation": "landscape"},
-                headers={"Authorization": PEXELS_API_KEY},
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
-                photos = data.get("photos") or []
-                if photos:
-                    src_obj = photos[0].get("src", {})
-                    return src_obj.get("large") or src_obj.get("medium") or src_obj.get("original")
-    except Exception as e:
-        logging.warning("Pexels не відповів: %s", e)
-    return None
-
-async def fetch_dish_image(recipe_title: str, recipe_text: str, meta_image: str = ""):
-    """Повертає об'єкт для answer_photo (BufferedInputFile або URL) або None."""
-    try:
-        if meta_image:
-            data = await download_image_bytes(meta_image)
-            if data:
-                return BufferedInputFile(data, filename="dish.jpg")
-
-        ingredients_ua = extract_main_ingredients(recipe_text)
-        dish_en, ingredients_en = await asyncio.to_thread(get_english_dish_info, recipe_title, ingredients_ua)
-
-        data = await asyncio.to_thread(generate_image_bytes, dish_en, ingredients_en)
-        if data:
-            return BufferedInputFile(data, filename="dish.png")
-
-        return await search_pexels(dish_en)
-    except Exception as e:
-        logging.warning("Не вдалося підготувати картинку страви: %s", e)
-        return None
-
-CAPTION_LIMIT = 1024
-
-def split_for_caption(text: str, limit: int = CAPTION_LIMIT):
-    """Ділить текст на частину для підпису до фото (до 1024 символів) і решту."""
-    if len(text) <= limit:
-        return text, ""
-    blocks = text.split("\n\n")
-    head = ""
-    for i, block in enumerate(blocks):
-        candidate = f"{head}\n\n{block}" if head else block
-        if len(candidate) > limit:
-            if head:
-                return head, "\n\n".join(blocks[i:])
-            break
-        head = candidate
-    else:
-        return head, ""
-    lines = text.split("\n")
-    head = ""
-    for i, line in enumerate(lines):
-        candidate = f"{head}\n{line}" if head else line
-        if len(candidate) > limit:
-            return head, "\n".join(lines[i:])
-        head = candidate
-    return head, ""
-
-async def answer_markdown_safe(message: types.Message, text: str, reply_markup=None):
-    try:
-        return await message.answer(text=text, reply_markup=reply_markup, parse_mode="Markdown")
-    except Exception as e:
-        logging.warning("Markdown не прийнято, надсилаю без форматування: %s", e)
-        return await message.answer(text=text, reply_markup=reply_markup)
-
-async def send_recipe_message(message: types.Message, final_text: str, photo, reply_markup):
-    """Фото + рецепт як одне ціле. Повертає повідомлення, до якого прикріплені кнопки."""
-    if photo:
-        head, rest = split_for_caption(final_text)
-        photo_msg = None
-        for mode in ("Markdown", None):
-            try:
-                photo_msg = await message.answer_photo(
-                    photo=photo,
-                    caption=head or None,
-                    parse_mode=mode,
-                    reply_markup=None if rest else reply_markup,
-                )
-                break
-            except Exception as e:
-                logging.warning("Не вдалося надіслати фото (parse_mode=%s): %s", mode, e)
-        if photo_msg:
-            if not rest:
-                return photo_msg
-            return await answer_markdown_safe(message, rest, reply_markup)
-    return await answer_markdown_safe(message, final_text, reply_markup)
 
 def is_food_diary_query(text: str) -> bool:
     lower = text.lower()
@@ -764,23 +556,28 @@ async def cmd_favorites(message: types.Message):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
 
-    favs = db_get_favorites(user_id)
-    if not favs:
-        await message.answer("⭐ У вас поки немає збережених улюблених рецептів.")
+    text, markup = build_favorites_message(user_id)
+    await message.answer(text, reply_markup=markup, parse_mode="Markdown")
+
+@dp.callback_query(lambda c: c.data and c.data.startswith("del_fav:"))
+async def cb_delete_favorite(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    try:
+        fav_id = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("⚠️ Некоректний запит.", show_alert=True)
         return
 
-    text = "⭐ **Ваші улюблені рецепти:**\n\n"
-    builder = InlineKeyboardBuilder()
-
-    for idx, item in enumerate(favs, 1):
-        title = item["title"]
-        url = item["url"]
-        text += f"{idx}. **{title}**\n"
-        if url:
-            builder.button(text=f"▶️ {idx}. {title[:22]}...", url=url)
-
-    builder.adjust(1)
-    await message.answer(text, reply_markup=builder.as_markup() if favs else None, parse_mode="Markdown")
+    deleted = db_delete_favorite(user_id, fav_id)
+    if deleted:
+        await callback.answer("🗑 Рецепт видалено з улюблених!", show_alert=False)
+        text, markup = build_favorites_message(user_id)
+        try:
+            await callback.message.edit_text(text, reply_markup=markup, parse_mode="Markdown")
+        except Exception:
+            await callback.message.answer(text, reply_markup=markup, parse_mode="Markdown")
+    else:
+        await callback.answer("ℹ️ Цей рецепт уже видалено.", show_alert=True)
 
 @dp.callback_query(lambda c: c.data == "undo_last_meal")
 async def cb_undo_meal(callback: types.CallbackQuery):
@@ -878,7 +675,7 @@ async def handle_message(message: types.Message):
         return
 
     if not is_user_authorized(user_id):
-        if SECRET_PASSWORD and hmac.compare_digest(user_text.encode("utf-8"), SECRET_PASSWORD.encode("utf-8")):
+        if user_text == SECRET_PASSWORD:
             authorize_user_in_db(user_id)
             await message.answer(
                 "✅ Пароль вірний! Доступ відкрито 🎉\n\n"
@@ -886,8 +683,6 @@ async def handle_message(message: types.Message):
                 reply_markup=get_main_keyboard(),
                 parse_mode="Markdown"
             )
-        elif not SECRET_PASSWORD:
-            await message.answer("⚠️ Пароль доступу ще не налаштовано на сервері. Зверніться до адміністратора бота.")
         else:
             await message.answer("❌ Неправильний пароль. Спробуйте ще раз:")
         return
@@ -948,11 +743,9 @@ async def handle_message(message: types.Message):
     try:
         context_block = ""
         link_failed = False
-        meta_image = ""
 
         if source_url:
             meta = await fetch_page_metadata(source_url)
-            meta_image = meta.get("image", "")
             slug_hint = extract_slug_hint(source_url)
 
             extracted_info = []
@@ -1010,7 +803,7 @@ async def handle_message(message: types.Message):
         if title_match and title_match.group(1).strip():
             recipe_title = title_match.group(1).strip()
 
-        photo = await fetch_dish_image(recipe_title, recipe_text, meta_image)
+        await status_msg.delete()
 
         keyboard = InlineKeyboardBuilder()
         keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
@@ -1018,14 +811,13 @@ async def handle_message(message: types.Message):
             keyboard.button(text="🔗 Дивитися оригінал відео", url=source_url)
         keyboard.adjust(1)
 
-        sent_msg = await send_recipe_message(message, final_text, photo, keyboard.as_markup())
+        sent_msg = await message.answer(
+            text=final_text,
+            reply_markup=keyboard.as_markup(),
+            parse_mode="Markdown"
+        )
 
         MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
-
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
 
     except Exception as e:
         logging.error("Помилка при генерації рецепта: %s", e)
@@ -1078,8 +870,6 @@ async def start_web_server():
     await site.start()
 
 async def main():
-    if not SECRET_PASSWORD:
-        logging.error("Змінну середовища SECRET_PASSWORD не задано: нові користувачі не зможуть отримати доступ!")
     await start_web_server()
     await bot.delete_webhook(drop_pending_updates=True)
     print("🥙ЇжLab🔎 запущено та готовий працювати!")

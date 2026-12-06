@@ -16,8 +16,7 @@ from google.genai import types as genai_types
 
 TOKEN = os.getenv("TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-
-SECRET_PASSWORD = "3208"
+SECRET_PASSWORD = os.getenv("SECRET_PASSWORD")
 
 logging.basicConfig(level=logging.INFO)
 
@@ -27,6 +26,7 @@ dp = Dispatcher()
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 MESSAGE_RECIPES = {}
+WAITING_FOR_AIRFRYER = set()
 
 DB_DIR = "/data" if os.path.isdir("/data") else "."
 DB_FILE = os.path.join(DB_DIR, "favorites.db")
@@ -40,6 +40,9 @@ def get_main_keyboard():
             ],
             [
                 KeyboardButton(text="📦 Моя база продуктів"),
+                KeyboardButton(text="🍟 Мій аерогриль")
+            ],
+            [
                 KeyboardButton(text="📖 Допомога")
             ]
         ],
@@ -87,12 +90,20 @@ def init_db():
             UNIQUE(user_id, name)
         )
     """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS user_appliances (
+            user_id INTEGER PRIMARY KEY,
+            airfryer_model TEXT
+        )
+    """)
     conn.commit()
     conn.close()
 
 init_db()
 
 def is_user_authorized(user_id: int) -> bool:
+    if not SECRET_PASSWORD:
+        return True
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute("SELECT user_id FROM authorized_users WHERE user_id = ?", (user_id,))
@@ -106,6 +117,37 @@ def authorize_user_in_db(user_id: int):
     cursor.execute("INSERT OR IGNORE INTO authorized_users (user_id) VALUES (?)", (user_id,))
     conn.commit()
     conn.close()
+
+def db_set_airfryer(user_id: int, model_name: str):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT INTO user_appliances (user_id, airfryer_model)
+        VALUES (?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET airfryer_model=excluded.airfryer_model
+        """,
+        (user_id, model_name.strip())
+    )
+    conn.commit()
+    conn.close()
+
+def db_get_airfryer(user_id: int) -> str:
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("SELECT airfryer_model FROM user_appliances WHERE user_id = ?", (user_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row[0] if row and row[0] else ""
+
+def db_delete_airfryer(user_id: int) -> bool:
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM user_appliances WHERE user_id = ?", (user_id,))
+    conn.commit()
+    deleted = cursor.rowcount > 0
+    conn.close()
+    return deleted
 
 def db_add_favorite(user_id: int, title: str, url: str):
     conn = sqlite3.connect(DB_FILE)
@@ -388,6 +430,8 @@ async def fetch_page_metadata(url: str) -> dict:
 
 def is_food_diary_query(text: str) -> bool:
     lower = text.lower()
+    if any(w in lower for w in ("рецепт", "аерогриль", "аерогрилі", "айрогриль", "айрогрилі", "приготувати", "як зготувати")):
+        return False
     triggers = (
         "я сьогодні їв", "сьогодні їв", "я їв", "я з'їв", "я зїв", "з'їв сьогодні",
         "ще з'їв", "ще зїв", "додай до раціону", "додати до раціону", "додай ",
@@ -416,6 +460,7 @@ def parse_and_save_kcal(user_id: int, meal_desc: str, ai_response: str):
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
+    WAITING_FOR_AIRFRYER.discard(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Привіт! Цей бот захищений паролем.\n\nБудь ласка, введіть секретний пароль доступу:")
         return
@@ -427,6 +472,7 @@ async def cmd_start(message: types.Message):
         "• 📸 **КБЖВ по фото страви** — просто надішли фото тарілки!\n"
         "• 🥗 **Гнучкий щоденник харчування** — пиши порції протягом дня: *«Чай з лимоном 300 мл, піца 250 г»*, а потім додавай ще!\n"
         "• 📦 **Власна база продуктів** — зберігай свої страви (`/add_product`) для точного підрахунку\n"
+        "• 🍟 **Мій аерогриль** — вкажи свою модель, і всі рецепти для аерогриля матимуть точні режими, температуру й час саме під твій прилад!\n"
         "• 📖 **Рецепти з КБЖВ** — за назвою або посиланням на відео з Instagram / TikTok / YouTube",
         reply_markup=get_main_keyboard(),
         parse_mode="Markdown"
@@ -435,6 +481,7 @@ async def cmd_start(message: types.Message):
 @dp.message(Command("help"))
 @dp.message(F.text == "📖 Допомога")
 async def cmd_help(message: types.Message):
+    WAITING_FOR_AIRFRYER.discard(message.from_user.id)
     if not is_user_authorized(message.from_user.id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
@@ -444,13 +491,83 @@ async def cmd_help(message: types.Message):
         "1️⃣ **Щоденник харчування з грамами:** Пиши у довільній формі: *«Чай з цукром 300 мл, піца домашня з куркою 250 г»*. Можеш додавати нові прийоми їжі скільки завгодно разів на день — усе підсумовується у `/today`.\n"
         "2️⃣ **Видалити останній запис:** `/undo` — якщо помилився з вагою або продуктом.\n"
         "3️⃣ **Своя база продуктів:** Напиши `/add_product Піца домашня | 245 | 12 | 9 | 28` (Назва | Ккал | Б | Ж | В на 100 г). Потім бот використовуватиме твої точні цифри!\n"
-        "4️⃣ **Аналіз фото їжі:** Надішли фото страви — я розпізнаю продукти та порахую КБЖВ.",
+        "4️⃣ **Мій аерогриль:** Натисни кнопку **«🍟 Мій аерогриль»** та вкажи точну модель (наприклад, *Philips NA221/00* або *Xiaomi Smart Air Fryer 6.5L*). Коли просиш рецепт для аерогриля, бот адаптує програму, температуру, час і об'єм чаші під твою модель.\n"
+        "5️⃣ **Аналіз фото їжі:** Надішли фото страви — я розпізнаю продукти та порахую КБЖВ.",
         parse_mode="Markdown"
     )
+
+@dp.message(Command("airfryer"))
+@dp.message(F.text == "🍟 Мій аерогриль")
+async def cmd_airfryer(message: types.Message):
+    user_id = message.from_user.id
+    WAITING_FOR_AIRFRYER.discard(user_id)
+    if not is_user_authorized(user_id):
+        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
+        return
+
+    current_model = db_get_airfryer(user_id)
+    builder = InlineKeyboardBuilder()
+    if current_model:
+        builder.button(text="✏️ Змінити модель аерогриля", callback_data="set_airfryer_prompt")
+        builder.button(text="🗑 Видалити модель", callback_data="del_airfryer")
+        builder.adjust(1)
+        await message.answer(
+            f"🍟 **Ваш збережений аерогриль:**\n"
+            f"🔹 **{current_model}**\n\n"
+            "Коли ви замовляєте рецепт для аерогриля (наприклад: *«Курка в аерогрилі»* або *«Картопля фрі в аерогрилі»*), бот автоматично підбирає точний режим/програму, температуру, час приготування та об'єм порції саме під вашу модель.",
+            reply_markup=builder.as_markup(),
+            parse_mode="Markdown"
+        )
+    else:
+        WAITING_FOR_AIRFRYER.add(user_id)
+        builder.button(text="❌ Скасувати", callback_data="cancel_airfryer_input")
+        builder.adjust(1)
+        await message.answer(
+            "🍟 **Налаштування моделі аерогриля**\n\n"
+            "Напишіть у відповідь точну назву та модель вашого аерогриля (наприклад: *Philips Airfryer XXL HD9650/90*, *Cosori Dual Blaze 6.4L*, *Xiaomi Smart Air Fryer Pro 4L* або *Tefal Easy Fry*).\n\n"
+            "Після збереження всі рецепти для аерогриля формуватимуться з точними параметрами вашого приладу!",
+            reply_markup=builder.as_markup(),
+            parse_mode="Markdown"
+        )
+
+@dp.callback_query(lambda c: c.data == "set_airfryer_prompt")
+async def cb_set_airfryer_prompt(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    WAITING_FOR_AIRFRYER.add(user_id)
+    builder = InlineKeyboardBuilder()
+    builder.button(text="❌ Скасувати", callback_data="cancel_airfryer_input")
+    builder.adjust(1)
+    await callback.message.answer(
+        "✏️ Введіть нову модель вашого аерогриля (наприклад: *Cosori TurboBlaze 6.0L*):",
+        reply_markup=builder.as_markup(),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+@dp.callback_query(lambda c: c.data == "cancel_airfryer_input")
+async def cb_cancel_airfryer(callback: types.CallbackQuery):
+    WAITING_FOR_AIRFRYER.discard(callback.from_user.id)
+    await callback.answer("Скасовано")
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+
+@dp.callback_query(lambda c: c.data == "del_airfryer")
+async def cb_delete_airfryer(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    WAITING_FOR_AIRFRYER.discard(user_id)
+    db_delete_airfryer(user_id)
+    await callback.answer("🗑 Модель аерогриля видалено!", show_alert=True)
+    try:
+        await callback.message.edit_text("ℹ️ Збережену модель аерогриля видалено. Натисніть **«🍟 Мій аерогриль»**, щоб додати нову.", parse_mode="Markdown")
+    except Exception:
+        pass
 
 @dp.message(Command("add_product"))
 async def cmd_add_product(message: types.Message):
     user_id = message.from_user.id
+    WAITING_FOR_AIRFRYER.discard(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
@@ -487,6 +604,7 @@ async def cmd_add_product(message: types.Message):
 @dp.message(F.text == "📦 Моя база продуктів")
 async def cmd_products(message: types.Message):
     user_id = message.from_user.id
+    WAITING_FOR_AIRFRYER.discard(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
@@ -509,6 +627,7 @@ async def cmd_products(message: types.Message):
 @dp.message(Command("undo"))
 async def cmd_undo(message: types.Message):
     user_id = message.from_user.id
+    WAITING_FOR_AIRFRYER.discard(user_id)
     if not is_user_authorized(user_id):
         return
     if db_delete_last_food_log(user_id):
@@ -520,6 +639,7 @@ async def cmd_undo(message: types.Message):
 @dp.message(F.text == "📊 Мій раціон")
 async def cmd_today(message: types.Message):
     user_id = message.from_user.id
+    WAITING_FOR_AIRFRYER.discard(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
@@ -552,6 +672,7 @@ async def cmd_today(message: types.Message):
 @dp.message(F.text == "⭐ Улюблені рецепти")
 async def cmd_favorites(message: types.Message):
     user_id = message.from_user.id
+    WAITING_FOR_AIRFRYER.discard(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
@@ -614,6 +735,7 @@ async def cb_show_today(callback: types.CallbackQuery):
 @dp.message(F.photo)
 async def handle_photo_kcal(message: types.Message):
     user_id = message.from_user.id
+    WAITING_FOR_AIRFRYER.discard(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть секретний пароль доступу:")
         return
@@ -675,7 +797,7 @@ async def handle_message(message: types.Message):
         return
 
     if not is_user_authorized(user_id):
-        if user_text == SECRET_PASSWORD:
+        if SECRET_PASSWORD and user_text == SECRET_PASSWORD:
             authorize_user_in_db(user_id)
             await message.answer(
                 "✅ Пароль вірний! Доступ відкрито 🎉\n\n"
@@ -685,6 +807,17 @@ async def handle_message(message: types.Message):
             )
         else:
             await message.answer("❌ Неправильний пароль. Спробуйте ще раз:")
+        return
+
+    if user_id in WAITING_FOR_AIRFRYER:
+        WAITING_FOR_AIRFRYER.discard(user_id)
+        db_set_airfryer(user_id, user_text)
+        await message.answer(
+            f"✅ Модель аерогриля збережено: **{user_text}** 🍟\n\n"
+            "Тепер, коли ви просите будь-який рецепт для аерогриля (наприклад: *«Крильця в аерогрилі»* або *«Сирники в аерогрилі»*), я налаштую температуру, час, програму та закладку точно під вашу модель!",
+            reply_markup=get_main_keyboard(),
+            parse_mode="Markdown"
+        )
         return
 
     if not ai_client:
@@ -774,8 +907,20 @@ async def handle_message(message: types.Message):
 
         notice_text = "⚠️ *Рецепт, який ви скинули, неможливо напряму обробити через захист соцмережі, тому ми підготували для вас схожий смачний аналог, щоб було що приготувати!* 🔥\n\n" if link_failed else ""
 
+        airfryer_model = db_get_airfryer(user_id)
+        airfryer_instruction = ""
+        if airfryer_model:
+            airfryer_instruction = (
+                f"\nВАЖЛИВО ПРО ТЕХНІКУ КОРИСТУВАЧА:\n"
+                f"У користувача є аерогриль моделі: **{airfryer_model}**.\n"
+                "Якщо запит або страва стосується аерогриля (слова «аерогриль», «аерогрилі», «айрогриль», «airfryer», «мультипіч» або посилання на рецепт для аерогриля) — "
+                f"ОБОВ'ЯЗКОВО адаптуй рецепт саме під характеристики та програми моделі **{airfryer_model}** (точна температура °C, точний час у хвилинах, назва вбудованої програми цієї моделі, чи потрібен попередній розігрів, чи треба струшувати/перевертати кошик, оптимальна вага/кількість порцій під об'єм чаші цієї моделі) і додай окремий блок:\n"
+                f"🍟 **Режим для {airfryer_model}:** (програма, температура, час, нюанси закладки)\n"
+            )
+
         prompt = (
-            f"Дані про запит:\n{context_block}\n\n"
+            f"Дані про запит:\n{context_block}\n"
+            f"{airfryer_instruction}\n"
             "Сформуй апетитний та чітко структурований рецепт.\n"
             "СУВОРІ ПРАВИЛА МОВИ:\n"
             "1. Пиши ВИКЛЮЧНО бездоганною літературною українською мовою.\n"
@@ -793,7 +938,8 @@ async def handle_message(message: types.Message):
             "• Порція: ... ккал | Б: ... г | Ж: ... г | В: ... г"
         )
 
-        recipe_text = await asyncio.to_thread(generate_with_fallback, prompt, False)
+        use_search = bool(airfryer_model and any(w in (context_block + user_text).lower() for w in ("аерогриль", "аерогрилі", "айрогриль", "айрогрилі", "airfryer", "мультипіч")))
+        recipe_text = await asyncio.to_thread(generate_with_fallback, prompt, use_search)
         recipe_text = recipe_text.strip()
 
         final_text = notice_text + recipe_text

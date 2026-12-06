@@ -1,5 +1,6 @@
 import os
 import re
+import hmac
 import io
 import asyncio
 import logging
@@ -21,7 +22,8 @@ PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "")
 # Модель для генерації картинок. Можна змінити через змінну IMAGE_MODEL, не чіпаючи код.
 IMAGE_MODELS = [m for m in (os.getenv("IMAGE_MODEL"), "gemini-2.5-flash-image") if m]
 
-SECRET_PASSWORD = "3208"
+# Пароль доступу береться зі змінної середовища SECRET_PASSWORD (у коді його немає).
+SECRET_PASSWORD = os.getenv("SECRET_PASSWORD", "").strip()
 
 logging.basicConfig(level=logging.INFO)
 
@@ -426,6 +428,50 @@ def get_english_dish_info(title: str, ingredients_ua: list):
         logging.warning("Не вдалося перекласти назву страви: %s", e)
         return title, fallback_ing
 
+_DISCOVERED_IMAGE_MODELS = None
+
+def _discover_image_models(exclude: set) -> list:
+    """Шукає серед моделей акаунта ті, що вміють малювати (якщо назву моделі змінили)."""
+    global _DISCOVERED_IMAGE_MODELS
+    if _DISCOVERED_IMAGE_MODELS is None:
+        found = []
+        try:
+            for m in ai_client.models.list():
+                clean = (getattr(m, "name", "") or "").replace("models/", "")
+                low = clean.lower()
+                if "image" not in low or "imagen" in low:
+                    continue
+                actions = getattr(m, "supported_actions", None)
+                if actions and "generateContent" not in actions:
+                    continue
+                found.append(clean)
+        except Exception as e:
+            logging.warning("Не вдалося отримати список моделей для картинок: %s", e)
+        _DISCOVERED_IMAGE_MODELS = found
+    return [m for m in _DISCOVERED_IMAGE_MODELS if m not in exclude][:3]
+
+def _try_image_model(model_name: str, prompt: str):
+    """Повертає (байти або None, чи вичерпано ліміт)."""
+    for modalities in (["IMAGE"], ["TEXT", "IMAGE"]):
+        try:
+            response = ai_client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=genai_types.GenerateContentConfig(response_modalities=modalities),
+            )
+            candidates = getattr(response, "candidates", None) or []
+            if not candidates or not candidates[0].content:
+                continue
+            for part in candidates[0].content.parts or []:
+                inline = getattr(part, "inline_data", None)
+                if inline and inline.data:
+                    return inline.data, False
+        except Exception as e:
+            logging.warning("Генерація картинки (%s, %s) не вдалася: %s", model_name, modalities, e)
+            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                return None, True
+    return None, False
+
 def generate_image_bytes(dish_en: str, ingredients_en: str):
     if not ai_client:
         return None
@@ -434,23 +480,20 @@ def generate_image_bytes(dish_en: str, ingredients_en: str):
         f"appetizing photo of {dish_en}{ing_part}, served on a plate, "
         "top-down view, natural light, no text, no people, no watermark"
     )
+    tried = set()
     for model_name in IMAGE_MODELS:
-        for modalities in (["IMAGE"], ["TEXT", "IMAGE"]):
-            try:
-                response = ai_client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=genai_types.GenerateContentConfig(response_modalities=modalities),
-                )
-                candidates = getattr(response, "candidates", None) or []
-                if not candidates or not candidates[0].content:
-                    continue
-                for part in candidates[0].content.parts or []:
-                    inline = getattr(part, "inline_data", None)
-                    if inline and inline.data:
-                        return inline.data
-            except Exception as e:
-                logging.warning("Генерація картинки (%s, %s) не вдалася: %s", model_name, modalities, e)
+        tried.add(model_name)
+        data, quota_hit = _try_image_model(model_name, prompt)
+        if data:
+            return data
+        if quota_hit:
+            return None
+    for model_name in _discover_image_models(tried):
+        data, quota_hit = _try_image_model(model_name, prompt)
+        if data:
+            return data
+        if quota_hit:
+            return None
     return None
 
 async def search_pexels(query: str):
@@ -495,6 +538,61 @@ async def fetch_dish_image(recipe_title: str, recipe_text: str, meta_image: str 
     except Exception as e:
         logging.warning("Не вдалося підготувати картинку страви: %s", e)
         return None
+
+CAPTION_LIMIT = 1024
+
+def split_for_caption(text: str, limit: int = CAPTION_LIMIT):
+    """Ділить текст на частину для підпису до фото (до 1024 символів) і решту."""
+    if len(text) <= limit:
+        return text, ""
+    blocks = text.split("\n\n")
+    head = ""
+    for i, block in enumerate(blocks):
+        candidate = f"{head}\n\n{block}" if head else block
+        if len(candidate) > limit:
+            if head:
+                return head, "\n\n".join(blocks[i:])
+            break
+        head = candidate
+    else:
+        return head, ""
+    lines = text.split("\n")
+    head = ""
+    for i, line in enumerate(lines):
+        candidate = f"{head}\n{line}" if head else line
+        if len(candidate) > limit:
+            return head, "\n".join(lines[i:])
+        head = candidate
+    return head, ""
+
+async def answer_markdown_safe(message: types.Message, text: str, reply_markup=None):
+    try:
+        return await message.answer(text=text, reply_markup=reply_markup, parse_mode="Markdown")
+    except Exception as e:
+        logging.warning("Markdown не прийнято, надсилаю без форматування: %s", e)
+        return await message.answer(text=text, reply_markup=reply_markup)
+
+async def send_recipe_message(message: types.Message, final_text: str, photo, reply_markup):
+    """Фото + рецепт як одне ціле. Повертає повідомлення, до якого прикріплені кнопки."""
+    if photo:
+        head, rest = split_for_caption(final_text)
+        photo_msg = None
+        for mode in ("Markdown", None):
+            try:
+                photo_msg = await message.answer_photo(
+                    photo=photo,
+                    caption=head or None,
+                    parse_mode=mode,
+                    reply_markup=None if rest else reply_markup,
+                )
+                break
+            except Exception as e:
+                logging.warning("Не вдалося надіслати фото (parse_mode=%s): %s", mode, e)
+        if photo_msg:
+            if not rest:
+                return photo_msg
+            return await answer_markdown_safe(message, rest, reply_markup)
+    return await answer_markdown_safe(message, final_text, reply_markup)
 
 def is_food_diary_query(text: str) -> bool:
     lower = text.lower()
@@ -780,7 +878,7 @@ async def handle_message(message: types.Message):
         return
 
     if not is_user_authorized(user_id):
-        if user_text == SECRET_PASSWORD:
+        if SECRET_PASSWORD and hmac.compare_digest(user_text.encode("utf-8"), SECRET_PASSWORD.encode("utf-8")):
             authorize_user_in_db(user_id)
             await message.answer(
                 "✅ Пароль вірний! Доступ відкрито 🎉\n\n"
@@ -788,6 +886,8 @@ async def handle_message(message: types.Message):
                 reply_markup=get_main_keyboard(),
                 parse_mode="Markdown"
             )
+        elif not SECRET_PASSWORD:
+            await message.answer("⚠️ Пароль доступу ще не налаштовано на сервері. Зверніться до адміністратора бота.")
         else:
             await message.answer("❌ Неправильний пароль. Спробуйте ще раз:")
         return
@@ -911,11 +1011,6 @@ async def handle_message(message: types.Message):
             recipe_title = title_match.group(1).strip()
 
         photo = await fetch_dish_image(recipe_title, recipe_text, meta_image)
-        if photo:
-            try:
-                await message.answer_photo(photo=photo, caption=f"🍽️ {recipe_title}"[:200])
-            except Exception as e:
-                logging.warning("Не вдалося надіслати фото: %s", e)
 
         keyboard = InlineKeyboardBuilder()
         keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav")
@@ -923,11 +1018,7 @@ async def handle_message(message: types.Message):
             keyboard.button(text="🔗 Дивитися оригінал відео", url=source_url)
         keyboard.adjust(1)
 
-        sent_msg = await message.answer(
-            text=final_text,
-            reply_markup=keyboard.as_markup(),
-            parse_mode="Markdown"
-        )
+        sent_msg = await send_recipe_message(message, final_text, photo, keyboard.as_markup())
 
         MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
 
@@ -987,6 +1078,8 @@ async def start_web_server():
     await site.start()
 
 async def main():
+    if not SECRET_PASSWORD:
+        logging.error("Змінну середовища SECRET_PASSWORD не задано: нові користувачі не зможуть отримати доступ!")
     await start_web_server()
     await bot.delete_webhook(drop_pending_updates=True)
     print("🥙ЇжLab🔎 запущено та готовий працювати!")

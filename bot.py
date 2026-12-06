@@ -18,7 +18,6 @@ TOKEN = os.getenv("TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 SECRET_PASSWORD = os.getenv("SECRET_PASSWORD")
 
-# Впишіть сюди ваш Telegram ID (числа) у змінну оточення ADMIN_ID на Railway, щоб завжди мати безкоштовний Преміум та права адміна
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
 logging.basicConfig(level=logging.INFO)
@@ -518,6 +517,44 @@ async def fetch_page_metadata(url: str) -> dict:
                                     return meta
                     except Exception:
                         pass
+
+                embed_base = clean_url.rstrip("/") + "/embed/captioned/"
+                bot_headers = {
+                    "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                    "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8",
+                }
+                try:
+                    async with session.get(embed_base, headers=bot_headers, allow_redirects=True) as resp:
+                        if resp.status == 200:
+                            html = await resp.text(errors="ignore")
+                            cap_match = re.search(r'class=["\']Caption["\'][^>]*>(.*?)</div>', html, re.S | re.I)
+                            if cap_match:
+                                raw_cap = re.sub(r"<[^>]+>", " ", cap_match.group(1))
+                                raw_cap = re.sub(r"\s+", " ", raw_cap).strip()
+                                if raw_cap:
+                                    meta["description"] = raw_cap[:1500]
+                                    return meta
+                except Exception:
+                    pass
+
+            og_headers = {
+                "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
+            }
+            async with session.get(clean_url if "instagram.com" in url else url, headers=og_headers, allow_redirects=True) as resp:
+                if resp.status == 200:
+                    html = await resp.text(errors="ignore")
+                    og_title = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
+                    if not og_title:
+                        og_title = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']', html, re.I)
+                    og_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
+                    if not og_desc:
+                        og_desc = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:description["\']', html, re.I)
+
+                    if og_title:
+                        meta["title"] = og_title.group(1).strip()
+                    if og_desc:
+                        meta["description"] = og_desc.group(1).strip()
     except Exception as e:
         logging.warning("Не вдалося отримати метадані з %s: %s", url, e)
     return meta
@@ -1050,7 +1087,6 @@ async def handle_photo_scan_or_kcal(message: types.Message):
         await bot.download_file(file_info.file_path, buf)
         image_bytes = buf.getvalue()
 
-        # Перевірка на наявність Преміуму для сканера штрих-кодів/упаковок
         if is_user_premium(user_id):
             prompt = (
                 "Проаналізуй це фото. Якщо на фото зображено штрих-код товару, етикетку зі складом/КБЖВ або упаковку магазинного продукту — "
@@ -1107,7 +1143,6 @@ async def handle_photo_scan_or_kcal(message: types.Message):
             await message.answer("💎 **Сканер штрих-кодів та упаковок доступний у підписці ЇжLab Преміум!**\nНатисніть «💎 ЇжLab Преміум», щоб активувати.", parse_mode="Markdown")
             return
 
-        # Звичайний аналіз готової страви на тарілці
         prompt_food = (
             "Ти професійний нутриціолог. Проаналізуй це фото їжі"
             f"{f' (уточнення: {caption})' if caption else ''}.\n"
@@ -1239,14 +1274,15 @@ async def handle_message(message: types.Message):
 
     try:
         context_block = ""
-        link_failed = False
+        is_fallback_mode = False
 
         if source_url:
             meta = await fetch_page_metadata(source_url)
             slug_hint = extract_slug_hint(source_url)
             extracted_info = []
-            if meta.get("title"):
-                extracted_info.append(f"Заголовок: {meta['title']}")
+            title_val = meta.get("title", "").strip()
+            if title_val and title_val.lower() not in ("instagram", "tiktok", "youtube"):
+                extracted_info.append(f"Заголовок: {title_val}")
             if meta.get("description"):
                 extracted_info.append(f"Опис: {meta['description']}")
             if slug_hint:
@@ -1257,12 +1293,10 @@ async def handle_message(message: types.Message):
             if extracted_info:
                 context_block = "\n".join(extracted_info)
             else:
-                link_failed = True
-                context_block = f"Страва: {slug_hint or extra_text or 'Популярна страва'}"
+                is_fallback_mode = True
+                context_block = f"Посилання: {source_url}. Опис недоступний через захист соцмережі, але підбери популярний смачний рецепт страви, яка ідеально підходить для приготування (наприклад, у аерогрилі або на сковороді), якщо вказано додатковий текст: {extra_text}"
         else:
             context_block = f"Назва страви або запит: {user_text}"
-
-        notice_text = "⚠️ *Рецепт підготовано на основі аналогу через захист соцмережі!* 🔥\n\n" if link_failed else ""
 
         airfryer_model = db_get_airfryer(user_id)
         airfryer_instruction = ""
@@ -1270,7 +1304,7 @@ async def handle_message(message: types.Message):
             airfryer_instruction = (
                 f"\nВАЖЛИВО ПРО ТЕХНІКУ КОРИСТУВАЧА:\n"
                 f"У користувача є аерогриль моделі: **{airfryer_model}**.\n"
-                f"Якщо рецепт для аерогриля — адаптуй його під характеристики **{airfryer_model}** та додай блок:\n"
+                f"Якщо рецепт стосується аерогриля — адаптуй його під характеристики **{airfryer_model}** та додай блок:\n"
                 f"🍟 **Режим для {airfryer_model}:** (програма, температура, час)\n"
             )
 
@@ -1294,7 +1328,10 @@ async def handle_message(message: types.Message):
         recipe_text = await asyncio.to_thread(generate_with_fallback, prompt, use_search)
         recipe_text = recipe_text.strip()
 
-        final_text = notice_text + recipe_text
+        if is_fallback_mode:
+            warning_header = "⚠️ *Рецепт підготовано на основі аналогу через захист соцмережі!*\n\n"
+            recipe_text = warning_header + recipe_text
+
         recipe_title = "Рецепт"
         title_match = re.search(r"🍽️\s*\*\*([^\*]+)\*\*", recipe_text)
         if title_match:
@@ -1313,7 +1350,7 @@ async def handle_message(message: types.Message):
             keyboard.button(text="🔗 Дивитися оригінал", url=source_url)
         keyboard.adjust(1)
 
-        sent_msg = await message.answer(text=final_text, reply_markup=keyboard.as_markup(), parse_mode="Markdown")
+        sent_msg = await message.answer(text=recipe_text, reply_markup=keyboard.as_markup(), parse_mode="Markdown")
         MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
 
     except Exception as e:

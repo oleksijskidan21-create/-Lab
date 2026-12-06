@@ -495,6 +495,8 @@ async def fetch_page_metadata(url: str) -> dict:
                     if resp.status == 200:
                         data = await resp.json()
                         meta["title"] = data.get("title", "")
+                        if data.get("thumbnail_url"):
+                            meta["image"] = data.get("thumbnail_url", "")
                         return meta
             elif "tiktok.com" in url:
                 oembed_url = f"https://www.tiktok.com/oembed?url={quote(url, safe='')}"
@@ -502,6 +504,8 @@ async def fetch_page_metadata(url: str) -> dict:
                     if resp.status == 200:
                         data = await resp.json()
                         meta["title"] = data.get("title", "")
+                        if data.get("thumbnail_url"):
+                            meta["image"] = data.get("thumbnail_url", "")
                         return meta
             elif "instagram.com" in url:
                 for ig_oembed in (
@@ -514,28 +518,11 @@ async def fetch_page_metadata(url: str) -> dict:
                                 data = await resp.json(content_type=None)
                                 if data.get("title"):
                                     meta["title"] = data.get("title", "")
-                                    return meta
+                                if data.get("thumbnail_url"):
+                                    meta["image"] = data.get("thumbnail_url", "")
+                                return meta
                     except Exception:
                         pass
-
-                embed_base = clean_url.rstrip("/") + "/embed/captioned/"
-                bot_headers = {
-                    "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-                    "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8",
-                }
-                try:
-                    async with session.get(embed_base, headers=bot_headers, allow_redirects=True) as resp:
-                        if resp.status == 200:
-                            html = await resp.text(errors="ignore")
-                            cap_match = re.search(r'class=["\']Caption["\'][^>]*>(.*?)</div>', html, re.S | re.I)
-                            if cap_match:
-                                raw_cap = re.sub(r"<[^>]+>", " ", cap_match.group(1))
-                                raw_cap = re.sub(r"\s+", " ", raw_cap).strip()
-                                if raw_cap:
-                                    meta["description"] = raw_cap[:1500]
-                                    return meta
-                except Exception:
-                    pass
 
             og_headers = {
                 "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
@@ -550,11 +537,16 @@ async def fetch_page_metadata(url: str) -> dict:
                     og_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
                     if not og_desc:
                         og_desc = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:description["\']', html, re.I)
+                    og_image = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
+                    if not og_image:
+                        og_image = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', html, re.I)
 
                     if og_title:
                         meta["title"] = og_title.group(1).strip()
                     if og_desc:
                         meta["description"] = og_desc.group(1).strip()
+                    if og_image:
+                        meta["image"] = og_image.group(1).strip()
     except Exception as e:
         logging.warning("Не вдалося отримати метадані з %s: %s", url, e)
     return meta
@@ -1275,9 +1267,11 @@ async def handle_message(message: types.Message):
     try:
         context_block = ""
         is_fallback_mode = False
+        page_image = ""
 
         if source_url:
             meta = await fetch_page_metadata(source_url)
+            page_image = meta.get("image", "")
             slug_hint = extract_slug_hint(source_url)
             extracted_info = []
             title_val = meta.get("title", "").strip()
@@ -1350,7 +1344,30 @@ async def handle_message(message: types.Message):
             keyboard.button(text="🔗 Дивитися оригінал", url=source_url)
         keyboard.adjust(1)
 
-        sent_msg = await message.answer(text=recipe_text, reply_markup=keyboard.as_markup(), parse_mode="Markdown")
+        if page_image and page_image.startswith("http"):
+            try:
+                sent_msg = await message.answer_photo(
+                    photo=page_image,
+                    caption=recipe_text[:1024],
+                    reply_markup=keyboard.as_markup() if len(recipe_text) <= 1024 else None,
+                    parse_mode="Markdown"
+                )
+                if len(recipe_text) > 1024:
+                    sent_msg = await message.answer(
+                        text=recipe_text[1024:],
+                        reply_markup=keyboard.as_markup(),
+                        parse_mode="Markdown"
+                    )
+                MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
+                return
+            except Exception:
+                pass
+
+        sent_msg = await message.answer(
+            text=recipe_text,
+            reply_markup=keyboard.as_markup(),
+            parse_mode="Markdown"
+        )
         MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url}
 
     except Exception as e:

@@ -4,6 +4,7 @@ import json
 import asyncio
 import logging
 import sqlite3
+from pathlib import Path
 from datetime import datetime, timedelta
 from urllib.parse import quote, urlparse, unquote
 from aiohttp import web
@@ -46,7 +47,8 @@ WAITING_FOR_ONBOARDING_NAME = set()
 WAITING_FOR_ONBOARDING_CITY = set()
 WAITING_FOR_CITY_UPDATE = set()
 
-DB_DIR = "/data" if os.path.isdir("/data") else "."
+BASE_DIR = Path(__file__).resolve().parent
+DB_DIR = "/data" if os.path.isdir("/data") else str(BASE_DIR)
 DB_FILE = os.path.join(DB_DIR, "recipes_lab.db")
 
 
@@ -792,7 +794,15 @@ def resolve_city_stores(city: str):
     return matched
 
 
-async def generate_structured_recipe(user_id: int, user_text: str, selected_airfryer: str = "") -> dict:
+AIRFRYER_KEYWORDS = ("аерогриль", "аерогрилі", "айрогриль", "айрогрилі", "airfryer", "air fryer", "мультипіч", "мультипечі")
+
+
+def has_airfryer_mention(text: str) -> bool:
+    low = (text or "").lower()
+    return any(w in low for w in AIRFRYER_KEYWORDS)
+
+
+async def generate_structured_recipe(user_id: int, user_text: str, selected_airfryer: str = "", force_airfryer: bool = False) -> dict:
     url_match = re.search(r"(https?://\S+)", user_text)
     source_url = url_match.group(1) if url_match else ""
     extra_text = user_text.replace(source_url, "").strip() if source_url else user_text
@@ -830,19 +840,31 @@ async def generate_structured_recipe(user_id: int, user_text: str, selected_airf
     city_stores = resolve_city_stores(user_city)
     store_names_str = ", ".join([s["name"] for s in city_stores])
 
-    airfryer_note = ""
-    if selected_airfryer:
-        airfryer_note = f"Страву готуємо в аерогрилі моделі '{selected_airfryer}'. Вкажи точні параметри часу і температури у полі airfryer_mode."
+    wants_airfryer = force_airfryer or bool(selected_airfryer) or has_airfryer_mention(context_block + " " + user_text)
+
+    if wants_airfryer:
+        model_label = f" моделі '{selected_airfryer}'" if selected_airfryer else ""
+        airfryer_instruction = (
+            f"Страву готуємо в аерогрилі (мультипечі){model_label}. "
+            "Обов'язково заповни поле airfryer_mode (температура, час та короткі поради для аерогриля)."
+        )
+    else:
+        airfryer_instruction = (
+            "ВАЖЛИВО: Користувач НЕ просив готувати в аерогрилі, і в рецепті не згадується аерогриль/мультипіч. "
+            "Залиш поле airfryer_mode порожнім рядком \"\" і НЕ згадуй аерогриль у кроках приготування!"
+        )
 
     prompt = (
-        f"Запит користувача:\n{context_block}\n{airfryer_note}\n"
+        f"Запит користувача:\n{context_block}\n"
+        f"{airfryer_instruction}\n"
         f"Місто користувача: '{user_city or 'не вказано'}'. Доступні супермаркети у цьому місті: {store_names_str}.\n"
         "Поверни відповідь ВИКЛЮЧНО у форматі валідного JSON (без ```json та без будь-якого зайвого тексту) українською мовою за такою структурою:\n"
         "{\n"
         '  "title": "Назва страви",\n'
         '  "servings": 2,\n'
         '  "chef_tip": "Коротка порада від шефа (1 речення)",\n'
-        '  "airfryer_mode": "Режим для аерогриля (або порожній рядок, якщо не стосується)",\n'
+        '  "airfryer_mode": "",\n'
+        '  "kbzhu": "265 ккал (Б: 24г, Ж: 9г, В: 22г)",\n'
         '  "ingredients": [\n'
         '    {"name": "Назва продукту", "amount": 400, "unit": "г", "store": "Назва магазину з доступних у місті"}\n'
         "  ],\n"
@@ -851,12 +873,12 @@ async def generate_structured_recipe(user_id: int, user_text: str, selected_airf
         '    "Крок 2..."\n'
         "  ]\n"
         "}\n"
+        "У полі kbzhu обов'язково розрахуй орієнтовне КБЖВ на 1 порцію у форматі 'XXX ккал (Б: XXг, Ж: XXг, В: XXг)'. "
         "У полі amount вказуй числове значення (наприклад 400, 2, 0.5), у полі unit — одиницю виміру ('г', 'мл', 'шт.', 'ст. л.', 'ч. л.'). "
         f"У полі store обирай ТІЛЬКИ магазини зі списку доступних у місті ({store_names_str})."
     )
 
-    use_search = bool(selected_airfryer or any(w in (context_block + user_text).lower() for w in ("аерогриль", "аерогрилі", "айрогриль", "айрогрилі", "airfryer", "мультипіч")))
-    raw_resp = await asyncio.to_thread(generate_with_fallback, prompt, use_search)
+    raw_resp = await asyncio.to_thread(generate_with_fallback, prompt, wants_airfryer)
     cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_resp.strip(), flags=re.I)
 
     try:
@@ -901,11 +923,15 @@ async def generate_structured_recipe(user_id: int, user_text: str, selected_airf
             "checked": False
         })
 
+    af_mode_val = str(recipe_obj.get("airfryer_mode", "") or "").strip() if wants_airfryer else ""
+    kbzhu_val = str(recipe_obj.get("kbzhu", "") or "").strip()
+
     return {
         "title": title,
         "servings": int(recipe_obj.get("servings", 2) or 2),
         "chef_tip": recipe_obj.get("chef_tip", ""),
-        "airfryer_mode": recipe_obj.get("airfryer_mode", ""),
+        "airfryer_mode": af_mode_val,
+        "kbzhu": kbzhu_val,
         "ingredients": enriched_ingredients,
         "steps": recipe_obj.get("steps", []),
         "image_url": page_image,
@@ -936,19 +962,30 @@ def format_recipe_markdown(recipe_data: dict) -> str:
         lines.append(f"• {ing['name']} — {amt} {ing['unit']}")
     lines.append("")
 
-    if recipe_data.get("is_premium"):
-        city_label = f" ({recipe_data['city']})" if recipe_data.get("city") else ""
-        lines.append(f"🛍️ **Список покупок та магазини{city_label}:**")
-        for ing in recipe_data.get("ingredients", []):
-            lines.append(f"• [{ing['name']} — {ing['store']}]({ing['store_url']})")
-        lines.append("")
-
     lines.append("👩‍🍳 **Приготування:**")
     for idx, step in enumerate(recipe_data.get("steps", []), 1):
         lines.append(f"{idx}. {step}")
 
-    if not recipe_data.get("is_premium"):
-        lines.append("\n🔒 _Розумний список покупок із прямими посиланнями на магазини вашого міста доступний у **ЇжLab Преміум** 💎_")
+    if recipe_data.get("kbzhu"):
+        lines.append(f"\n🔥 **КБЖВ порції (орієнтовно):** {recipe_data['kbzhu']}")
+
+    return "\n".join(lines)
+
+
+def format_shopping_list_markdown(recipe_data: dict) -> str:
+    city_label = f" ({recipe_data['city']})" if recipe_data.get("city") else ""
+    lines = [
+        f"🛍️ **Список покупок для страви «{recipe_data.get('title', 'Рецепт')}»{city_label}:**\n",
+        "_Натисніть на продукт, щоб відкрити пошук у магазині:_\n"
+    ]
+    for ing in recipe_data.get("ingredients", []):
+        amt = int(ing["amount"]) if float(ing["amount"]).is_integer() else ing["amount"]
+        lines.append(f"• [{ing['name']} ({amt} {ing['unit']}) — {ing['store']}]({ing['store_url']})")
+
+    stores = recipe_data.get("city_stores", [])
+    if stores:
+        store_links = " | ".join([f"[{s['name']}]({s['url']})" for s in stores])
+        lines.append(f"\n🏪 **Магазини вашого міста:** {store_links}")
 
     return "\n".join(lines)
 
@@ -971,8 +1008,8 @@ async def send_welcome_menu(message: types.Message, user_id: int):
         "Твій персональний AI-шеф для найкращих рецептів та аерогрилів!\n\n"
         "🔥 Що є всередині бота та Mini App:\n"
         "• 📱 Внутрішній додаток ЇжLab — зручний каталог, редактор кількості інгредієнтів та вибіркове керування рецептами.\n"
-        "• 🛍️ Список покупок (Преміум) — перехід на сайти магазинів саме вашого міста (Сільпо, АТБ, VARUS тощо).\n"
-        "• 🍟 Мульти-аерогриль — вибір конкретного пристрою для точного налаштування температури.\n"
+        "• 🛍️ Список покупок (окремою кнопкою під рецептом) — перехід на сайти магазинів саме вашого міста (Сільпо, АТБ, VARUS тощо).\n"
+        "• 🍟 Мульти-аерогриль — вмикається лише для страв в аерогрилі або за вашим запитом.\n"
         "• 📁 Колекції рецептів — перенесення зі «Загальних» у власні папки."
     )
 
@@ -1097,7 +1134,8 @@ async def cmd_help(message: types.Message):
         "📖 **Довідка по роботі з ЇжLab:**\n\n"
         "1️⃣ **Mini App («📱 Відкрити ЇжLab App»):** Повноцінний додаток всередині Telegram, де можна змінювати кількість порцій/продуктів, вибірково видаляти й додавати рецепти та переходити на сайти магазинів вашого міста.\n"
         "2️⃣ **Рецепти в чаті:** Надішліть посилання на соцмережу (Instagram, TikTok, YouTube) або назву страви.\n"
-        "3️⃣ **Аерогрилі та Колекції:** Керуйте технікою та папками як у чаті, так і в додатку.",
+        "3️⃣ **Список покупок:** Натисніть кнопку «🛍️ Список покупок» під рецептом, щоб отримати прямі посилання на товари у магазинах вашого міста.\n"
+        "4️⃣ **Аерогриль:** Якщо хочете приготувати звичайну страву в аерогрилі — вкажіть це в запиті або натисніть «🍟 Адаптувати під аерогриль» під рецептом.",
         reply_markup=get_main_keyboard(is_prem),
         parse_mode="Markdown"
     )
@@ -1122,7 +1160,7 @@ async def cmd_premium(message: types.Message):
         await message.answer(
             f"👑 **У вас активна підписка ЇжLab Преміум!**\n\n"
             f"⏳ Термін дії до: **{exp_str}**\n\n"
-            "Вам доступні безліміт рецептів, безліміт колекцій, список покупок із переходом на сайти магазинів вашого міста та підбір аерогрилів!",
+            "Вам доступні безліміт рецептів, безліміт колекцій, окремий список покупок із переходом на сайти магазинів вашого міста та підбір режимів аерогрилів!",
             reply_markup=get_main_keyboard(True),
             parse_mode="Markdown"
         )
@@ -1389,6 +1427,71 @@ async def cb_buy_prem_prompt(callback: types.CallbackQuery):
     await callback.answer()
 
 
+@dp.callback_query(lambda c: c.data == "show_shopping_list")
+async def cb_show_shopping_list(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    if not is_user_premium(user_id):
+        builder = InlineKeyboardBuilder()
+        builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
+        builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
+        builder.adjust(1)
+        await callback.message.answer(
+            "💎 **Список покупок із прямими посиланнями на магазини вашого міста доступний у ЇжLab Преміум!**\n\n"
+            "Хочете підключити Преміум?",
+            reply_markup=builder.as_markup(),
+            parse_mode="Markdown"
+        )
+        await callback.answer()
+        return
+
+    msg_id = callback.message.message_id
+    recipe_info = MESSAGE_RECIPES.get(msg_id)
+    if not recipe_info or not recipe_info.get("data"):
+        await callback.answer("⚠️ Дані рецепта застаріли. Згенеруйте рецепт ще раз.", show_alert=True)
+        return
+
+    try:
+        recipe_data = json.loads(recipe_info["data"])
+    except Exception:
+        await callback.answer("⚠️ Помилка читання списку покупок.", show_alert=True)
+        return
+
+    shop_text = format_shopping_list_markdown(recipe_data)
+    await callback.message.answer(shop_text, parse_mode="Markdown", disable_web_page_preview=True)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "adapt_airfryer")
+async def cb_adapt_airfryer(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    msg_id = callback.message.message_id
+    recipe_info = MESSAGE_RECIPES.get(msg_id)
+    if not recipe_info or not recipe_info.get("title"):
+        await callback.answer("⚠️ Дані рецепта застаріли. Надішліть запит ще раз.", show_alert=True)
+        return
+
+    title = recipe_info["title"]
+    fryers = db_get_airfryers(user_id)
+    if len(fryers) > 1:
+        PENDING_RECIPE_REQUESTS[user_id] = f"{title} в аерогрилі"
+        builder = InlineKeyboardBuilder()
+        for f in fryers:
+            safe_model = f['model'].replace(":", "-")
+            builder.button(text=f"🍟 {f['model']}", callback_data=f"pick_af:{f['id']}:{safe_model}")
+        builder.adjust(1)
+        await callback.message.answer(
+            "🍟 У вас збережено кілька аерогрилів. Оберіть, у якому з них будете готувати:",
+            reply_markup=builder.as_markup(),
+            parse_mode="Markdown"
+        )
+        await callback.answer()
+        return
+
+    selected_af = fryers[0]['model'] if len(fryers) == 1 else ""
+    await callback.answer()
+    await process_recipe_generation(callback.message, user_id, f"{title} в аерогрилі", selected_airfryer=selected_af, force_airfryer=True)
+
+
 @dp.callback_query(lambda c: c.data == "cancel_col_input")
 async def cb_cancel_col(callback: types.CallbackQuery):
     WAITING_FOR_COLLECTION_NAME.discard(callback.from_user.id)
@@ -1493,13 +1596,13 @@ async def cb_pick_airfryer(callback: types.CallbackQuery):
         return
 
     await callback.answer()
-    await process_recipe_generation(callback.message, user_id, query_text, selected_airfryer=af_model)
+    await process_recipe_generation(callback.message, user_id, query_text, selected_airfryer=af_model, force_airfryer=True)
 
 
-async def process_recipe_generation(message: types.Message, user_id: int, user_text: str, selected_airfryer: str = ""):
+async def process_recipe_generation(message: types.Message, user_id: int, user_text: str, selected_airfryer: str = "", force_airfryer: bool = False):
     status_msg = await message.answer("🔍 Витягую рецепт та шукаю апетитне фото...")
     try:
-        recipe_data = await generate_structured_recipe(user_id, user_text, selected_airfryer=selected_airfryer)
+        recipe_data = await generate_structured_recipe(user_id, user_text, selected_airfryer=selected_airfryer, force_airfryer=force_airfryer)
         recipe_text = format_recipe_markdown(recipe_data)
         recipe_title = recipe_data["title"]
         source_url = recipe_data.get("source_url", "")
@@ -1522,13 +1625,19 @@ async def process_recipe_generation(message: types.Message, user_id: int, user_t
         else:
             keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav_prompt")
 
+        if is_prem:
+            keyboard.button(text="🛍️ Список покупок (магазини)", callback_data="show_shopping_list")
+        else:
+            keyboard.button(text="🛍️ Список покупок (Преміум)", callback_data="show_shopping_list")
+
+        if not recipe_data.get("airfryer_mode"):
+            keyboard.button(text="🍟 Адаптувати під аерогриль", callback_data="adapt_airfryer")
+
         if WEBAPP_URL and WEBAPP_URL.startswith("https://"):
             keyboard.button(text="📱 Змінити кількість продуктів в App", web_app=WebAppInfo(url=WEBAPP_URL))
 
         if source_url:
             keyboard.button(text="🔗 Дивитися оригінал", url=source_url)
-        if not is_prem:
-            keyboard.button(text="🛍️ Список покупок (Преміум)", callback_data="buy_prem_prompt")
         keyboard.adjust(1)
 
         if photo_bytes:
@@ -1659,8 +1768,7 @@ async def handle_message(message: types.Message):
         return
 
     airfryers = db_get_airfryers(user_id)
-    lower_text = user_text.lower()
-    needs_airfryer_check = any(w in lower_text for w in ("аерогриль", "аерогрилі", "айрогриль", "айрогрилі", "airfryer", "мультипіч"))
+    needs_airfryer_check = has_airfryer_mention(user_text)
 
     if needs_airfryer_check and len(airfryers) > 1:
         PENDING_RECIPE_REQUESTS[user_id] = user_text
@@ -1676,8 +1784,14 @@ async def handle_message(message: types.Message):
         )
         return
 
-    selected_af = airfryers[0]['model'] if len(airfryers) == 1 else ""
-    await process_recipe_generation(message, user_id, user_text, selected_airfryer=selected_af)
+    selected_af = airfryers[0]['model'] if (needs_airfryer_check and len(airfryers) == 1) else ""
+    await process_recipe_generation(
+        message,
+        user_id,
+        user_text,
+        selected_airfryer=selected_af,
+        force_airfryer=needs_airfryer_check
+    )
 
 
 # ==================== TELEGRAM MINI APP (WEBAPP + API) ====================
@@ -1687,9 +1801,15 @@ async def health_check(request):
 
 
 async def serve_webapp(request):
-    html_path = os.path.join(os.path.dirname(__file__), "webapp", "index.html")
-    if os.path.exists(html_path):
-        return web.FileResponse(html_path)
+    candidates = [
+        BASE_DIR / "webapp_index.html",
+        BASE_DIR / "webapp" / "index.html",
+        BASE_DIR / "index.html",
+        Path("/data/webapp_index.html"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return web.FileResponse(str(candidate))
     return web.Response(text="WebApp UI not found", status=404)
 
 
@@ -1735,7 +1855,12 @@ async def api_generate_recipe(request):
         }, status=403)
 
     try:
-        recipe_data = await generate_structured_recipe(user_id, query, selected_airfryer=airfryer)
+        recipe_data = await generate_structured_recipe(
+            user_id,
+            query,
+            selected_airfryer=airfryer,
+            force_airfryer=bool(airfryer) or has_airfryer_mention(query)
+        )
         return web.json_response({"recipe": recipe_data})
     except Exception as e:
         logging.error("API generate error: %s", e)

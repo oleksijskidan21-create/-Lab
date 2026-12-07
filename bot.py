@@ -28,26 +28,23 @@ dp = Dispatcher()
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 MESSAGE_RECIPES = {}
+PENDING_RECIPE_REQUESTS = {} # user_id -> recipe query text awaiting airfryer selection
 WAITING_FOR_AIRFRYER = set()
 WAITING_FOR_COLLECTION_NAME = set()
 
 DB_DIR = "/data" if os.path.isdir("/data") else "."
-DB_FILE = os.path.join(DB_DIR, "favorites.db")
+DB_FILE = os.path.join(DB_DIR, "recipes_lab.db")
 
 def get_main_keyboard(is_prem: bool = False):
     prem_badge = "👑 Преміум Активно" if is_prem else "💎 ЇжLab Преміум"
     return ReplyKeyboardMarkup(
         keyboard=[
             [
-                KeyboardButton(text="📊 Мій раціон"),
-                KeyboardButton(text="⭐ Улюблені рецепти")
+                KeyboardButton(text="⭐ Улюблені рецепти"),
+                KeyboardButton(text="📁 Колекції")
             ],
             [
-                KeyboardButton(text="📦 Моя база продуктів"),
-                KeyboardButton(text="🍟 Мій аерогриль")
-            ],
-            [
-                KeyboardButton(text="📁 Колекції"),
+                KeyboardButton(text="🍟 Мої аерогрилі"),
                 KeyboardButton(text=prem_badge)
             ],
             [
@@ -55,7 +52,7 @@ def get_main_keyboard(is_prem: bool = False):
             ]
         ],
         resize_keyboard=True,
-        input_field_placeholder="Обери дію або надішли фото/штрих-код..."
+        input_field_placeholder="Надішли посилання на рецепт або назву страви..."
     )
 
 def init_db():
@@ -70,49 +67,15 @@ def init_db():
             UNIQUE(user_id, title)
         )
     """)
-    try:
-        cursor.execute("ALTER TABLE favorites ADD COLUMN collection_id INTEGER DEFAULT 0")
-    except Exception:
-        pass
-
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS authorized_users (
             user_id INTEGER PRIMARY KEY
         )
     """)
     cursor.execute("""
-        CREATE TABLE IF NOT EXISTS daily_food_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            log_date TEXT,
-            meal_text TEXT,
-            calories REAL,
-            protein REAL,
-            fat REAL,
-            carbs REAL
-        )
-    """)
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS custom_products (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            name TEXT,
-            kcal_per_100g REAL,
-            protein_per_100g REAL,
-            fat_per_100g REAL,
-            carbs_per_100g REAL,
-            image_url TEXT,
-            UNIQUE(user_id, name)
-        )
-    """)
-    try:
-        cursor.execute("ALTER TABLE custom_products ADD COLUMN image_url TEXT")
-    except Exception:
-        pass
-
-    cursor.execute("""
         CREATE TABLE IF NOT EXISTS user_appliances (
-            user_id INTEGER PRIMARY KEY,
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
             airfryer_model TEXT
         )
     """)
@@ -129,6 +92,14 @@ def init_db():
             user_id INTEGER,
             name TEXT,
             UNIQUE(user_id, name)
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS recipe_usage (
+            user_id INTEGER,
+            week_str TEXT,
+            count INTEGER,
+            PRIMARY KEY (user_id, week_str)
         )
     """)
     conn.commit()
@@ -202,36 +173,48 @@ def activate_user_premium(user_id: int, days: int = 30):
     conn.commit()
     conn.close()
 
-def db_set_airfryer(user_id: int, model_name: str):
+def db_add_airfryer(user_id: int, model_name: str):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute(
-        """
-        INSERT INTO user_appliances (user_id, airfryer_model)
-        VALUES (?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET airfryer_model=excluded.airfryer_model
-        """,
-        (user_id, model_name.strip())
-    )
+    cursor.execute("INSERT INTO user_appliances (user_id, airfryer_model) VALUES (?, ?)", (user_id, model_name.strip()))
     conn.commit()
     conn.close()
 
-def db_get_airfryer(user_id: int) -> str:
+def db_get_airfryers(user_id: int):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute("SELECT airfryer_model FROM user_appliances WHERE user_id = ?", (user_id,))
+    cursor.execute("SELECT id, airfryer_model FROM user_appliances WHERE user_id = ?", (user_id,))
+    rows = cursor.fetchall()
+    conn.close()
+    return [{"id": r[0], "model": r[1]} for r in rows]
+
+def db_delete_airfryer(user_id: int, airfryer_id: int):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM user_appliances WHERE user_id = ? AND id = ?", (user_id, airfryer_id))
+    conn.commit()
+    conn.close()
+
+def check_and_increment_recipe_limit(user_id: int) -> bool:
+    if is_user_premium(user_id):
+        return True
+    week_str = datetime.now().strftime("%Y-%W")
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("SELECT count FROM recipe_usage WHERE user_id = ? AND week_str = ?", (user_id, week_str))
     row = cursor.fetchone()
-    conn.close()
-    return row[0] if row and row[0] else ""
-
-def db_delete_airfryer(user_id: int) -> bool:
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM user_appliances WHERE user_id = ?", (user_id,))
+    current_count = row[0] if row else 0
+    if current_count >= 10:
+        conn.close()
+        return False
+    
+    if row:
+        cursor.execute("UPDATE recipe_usage SET count = count + 1 WHERE user_id = ? AND week_str = ?", (user_id, week_str))
+    else:
+        cursor.execute("INSERT INTO recipe_usage (user_id, week_str, count) VALUES (?, ?, 1)", (user_id, week_str))
     conn.commit()
-    deleted = cursor.rowcount > 0
     conn.close()
-    return deleted
+    return True
 
 def db_add_favorite(user_id: int, title: str, url: str, collection_id: int = 0):
     conn = sqlite3.connect(DB_FILE)
@@ -278,6 +261,9 @@ def db_get_collections(user_id: int):
     return [{"id": row[0], "name": row[1]} for row in rows]
 
 def db_add_collection(user_id: int, name: str) -> bool:
+    cols = db_get_collections(user_id)
+    if not is_user_premium(user_id) and len(cols) >= 3:
+        return False
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     try:
@@ -288,76 +274,6 @@ def db_add_collection(user_id: int, name: str) -> bool:
         added = False
     conn.close()
     return added
-
-def db_add_food_log(user_id: int, meal_text: str, kcal: float, prot: float, fat: float, carbs: float):
-    today = datetime.now().strftime("%Y-%m-%d")
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT INTO daily_food_log (user_id, log_date, meal_text, calories, protein, fat, carbs) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (user_id, today, meal_text[:150], kcal, prot, fat, carbs)
-    )
-    conn.commit()
-    conn.close()
-
-def db_get_today_summary(user_id: int):
-    today = datetime.now().strftime("%Y-%m-%d")
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT id, meal_text, calories, protein, fat, carbs FROM daily_food_log WHERE user_id = ? AND log_date = ?",
-        (user_id, today)
-    )
-    rows = cursor.fetchall()
-    conn.close()
-    return rows
-
-def db_delete_last_food_log(user_id: int) -> bool:
-    today = datetime.now().strftime("%Y-%m-%d")
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT id FROM daily_food_log WHERE user_id = ? AND log_date = ? ORDER BY id DESC LIMIT 1",
-        (user_id, today)
-    )
-    row = cursor.fetchone()
-    if row:
-        cursor.execute("DELETE FROM daily_food_log WHERE id = ?", (row[0],))
-        conn.commit()
-        conn.close()
-        return True
-    conn.close()
-    return False
-
-def db_add_custom_product(user_id: int, name: str, kcal: float, p: float, f: float, c: float, image_url: str = ""):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        INSERT INTO custom_products (user_id, name, kcal_per_100g, protein_per_100g, fat_per_100g, carbs_per_100g, image_url)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(user_id, name) DO UPDATE SET
-            kcal_per_100g=excluded.kcal_per_100g,
-            protein_per_100g=excluded.protein_per_100g,
-            fat_per_100g=excluded.fat_per_100g,
-            carbs_per_100g=excluded.carbs_per_100g,
-            image_url=COALESCE(NULLIF(excluded.image_url, ''), custom_products.image_url)
-        """,
-        (user_id, name.lower().strip(), kcal, p, f, c, image_url)
-    )
-    conn.commit()
-    conn.close()
-
-def db_get_custom_products(user_id: int):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT name, kcal_per_100g, protein_per_100g, fat_per_100g, carbs_per_100g, image_url FROM custom_products WHERE user_id = ?",
-        (user_id,)
-    )
-    rows = cursor.fetchall()
-    conn.close()
-    return rows
 
 def build_favorites_message(user_id: int, collection_id: int = 0):
     favs = db_get_favorites(user_id, collection_id)
@@ -397,9 +313,8 @@ def build_favorites_message(user_id: int, collection_id: int = 0):
                 builder.button(text=f"📁 {c['name']}", callback_data=f"show_col:{c['id']}")
                 row_sizes.append(1)
 
-    if is_user_premium(user_id):
-        builder.button(text="➕ Створити нову колекцію", callback_data="new_collection_prompt")
-        row_sizes.append(1)
+    builder.button(text="➕ Створити нову колекцію", callback_data="new_collection_prompt")
+    row_sizes.append(1)
 
     builder.adjust(*row_sizes)
     return text, builder.as_markup()
@@ -551,34 +466,23 @@ async def fetch_page_metadata(url: str) -> dict:
         logging.warning("Не вдалося отримати метадані з %s: %s", url, e)
     return meta
 
-def is_food_diary_query(text: str) -> bool:
-    lower = text.lower()
-    if any(w in lower for w in ("рецепт", "аерогриль", "аерогрилі", "айрогриль", "айрогрилі", "приготувати", "як зготувати")):
-        return False
-    triggers = (
-        "я сьогодні їв", "сьогодні їв", "я їв", "я з'їв", "я зїв", "з'їв сьогодні",
-        "ще з'їв", "ще зїв", "додай до раціону", "додати до раціону", "додай ",
-        "порахуй кбжу", "порахуй кбжв", "кбжу", "кбжв", "скільки калорій",
-        "на сніданок", "на обід", "на вечерю", "перекус", "мій раціон", "за день"
+async def fetch_appetizing_image(dish_query: str) -> str:
+    prompt = (
+        f"Знайди пряме посилання на апетитну якісну фотографії готовї страви: '{dish_query}' в інтернеті. "
+        "Поверни ВИКЛЮЧНО пряме посилання (URL) на зображення (jpg, png, webp), без жодних додаткових слів чи тегів."
     )
-    if any(t in lower for t in triggers):
-        return True
-    if re.search(r"\d+\s*(г|гр|грам|мл|шт|шмат|порц)", lower):
-        return True
-    return False
-
-def parse_and_save_kcal(user_id: int, meal_desc: str, ai_response: str):
-    kcal_m = re.search(r"Разом[^\n]*?(\d+(?:[.,]\d+)?)\s*ккал", ai_response, re.I)
-    prot_m = re.search(r"Разом[^\n]*?Б:\s*(\d+(?:[.,]\d+)?)", ai_response, re.I)
-    fat_m = re.search(r"Разом[^\n]*?Ж:\s*(\d+(?:[.,]\d+)?)", ai_response, re.I)
-    carb_m = re.search(r"Разом[^\n]*?В:\s*(\d+(?:[.,]\d+)?)", ai_response, re.I)
-
-    if kcal_m:
-        kcal = float(kcal_m.group(1).replace(",", "."))
-        prot = float(prot_m.group(1).replace(",", ".")) if prot_m else 0.0
-        fat = float(fat_m.group(1).replace(",", ".")) if fat_m else 0.0
-        carbs = float(carb_m.group(1).replace(",", ".")) if carb_m else 0.0
-        db_add_food_log(user_id, meal_desc, kcal, prot, fat, carbs)
+    try:
+        res = await asyncio.to_thread(generate_with_fallback, prompt, True)
+        url_match = re.search(r"(https?://\S+?\.(?:jpg|jpeg|png|webp)(?:\?\S*)?)", res, re.I)
+        if url_match:
+            return url_match.group(1)
+        # fallback if any http url returned
+        url_match2 = re.search(r"(https?://\S+)", res)
+        if url_match2:
+            return url_match2.group(1).strip()
+    except Exception:
+        pass
+    return ""
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
@@ -592,14 +496,13 @@ async def cmd_start(message: types.Message):
     is_prem = is_user_premium(user_id)
     await message.answer(
         "Привіт! Я 🥙 **ЇжLab** 🔎\n\n"
-        "Твій персональний AI-шеф та нутриціолог у Telegram!\n\n"
+        "Твій персональний AI-шеф для найкращих рецептів та аерогрилів!\n\n"
         "🔥 **Що я вмію:**\n"
-        "• 📸 **КБЖВ по фото страви або штрих-коду** — надішли фото упаковки зі штрих-кодом, і я розпізнаю продукт, порахую КБЖВ та автоматично збережу його у твою базу з фото!\n"
-        "• 🥗 **Гнучкий щоденник харчування** — пиши порції протягом дня: *«Чай з лимоном 300 мл, піца 250 г»*.\n"
-        "• 📦 **Власна база продуктів** — твої відскановані продукти зберігаються тут автоматично.\n"
-        "• 🍟 **Мій аерогриль** — точні режими під твою модель.\n"
-        "• 📁 **Кастомні колекції** — створюй власні папки для рецептів (Преміум).\n"
-        "• 💎 **ЇжLab Преміум** — безліміт, сканер штрих-кодів та колекції за Telegram Stars!",
+        "• 🍳 **Створення рецептів** з посилань або в ручному режимі з апетитними фото.\n"
+        "• 🛒 **Список покупок** з підказками, де і в яких магазинах придбати інгредієнти.\n"
+        "• 🍟 **Розумний аерогриль** — вибір конкретного пристрою для точного налаштування часу та температури.\n"
+        "• 📁 **Колекції рецептів** (до 3-х безкоштовно або безліміт у Преміум).\n"
+        "• 💎 **Безліміт рецептів** з підпискою ЇжLab Преміум (10 безкоштовно на тиждень)!",
         reply_markup=get_main_keyboard(is_prem),
         parse_mode="Markdown"
     )
@@ -632,9 +535,9 @@ async def cmd_help(message: types.Message):
 
     await message.answer(
         "📖 **Довідка по роботі з ЇжLab:**\n\n"
-        "1️⃣ **Сканер штрих-кодів та упаковок:** Надішліть фото будь-якого штрих-коду на товарі або фото упаковки продукту (доступно в Преміум). Бот розпізнає товар, знайде його КБЖВ на 100 г, підтягне фото і **автоматично збереже у вашу базу продуктів**!\n"
-        "2️⃣ **Щоденник харчування:** Пишіть порції у довільній формі, усе сумується у `/today`.\n"
-        "3️⃣ **Колекції та аерогриль:** Кнопка «📁 Колекції» (для преміум-папок) та «🍟 Мій аерогриль».",
+        "1️⃣ **Рецепти:** Надішліть посилання на соцмережу (Instagram, TikTok, YouTube) або просто назву страви. Бот знайде або сформує рецепт з інгредієнтами, списком покупок та режимом для аерогриля.\n"
+        "2️⃣ **Аерогрилі:** У розділі «🍟 Мої аерогрилі» ви можете додати скільки завгодно ваших моделей пристроїв.\n"
+        "3️⃣ **Колекції та Преміум:** Створюйте папки для рецептів та насолоджуйтесь безлімітом!",
         parse_mode="Markdown"
     )
 
@@ -658,23 +561,22 @@ async def cmd_premium(message: types.Message):
         await message.answer(
             f"👑 **У вас активна підписка ЇжLab Преміум!**\n\n"
             f"⏳ Термін дії до: **{exp_str}**\n\n"
-            "Вам доступні сканер штрих-кодів з автозбереженням, безліміт рецептів та кастомні колекції!",
+            "Вам доступні безліміт рецептів, безліміт колекцій та розширений підбір аерогрилів!",
             parse_mode="Markdown"
         )
         return
 
     builder = InlineKeyboardBuilder()
     builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
-    builder.button(text="🔥 Преміум на 1 рік / 1200 грн (1500 Stars)", callback_data="buy_prem_1500")
+    builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
     builder.adjust(1)
 
     await message.answer(
         "💎 **ЇжLab Преміум**\n\n"
         "Отримайте максимум можливостей:\n"
-        "• 📷 **Сканер штрих-кодів та упаковок** з автозбереженням у базу та картинкою продукту!\n"
-        "• ♾️ **Безліміт рецептів** з Instagram, TikTok, YouTube та фото\n"
-        "• 📁 **Кастомні колекції** (власні папки та розділи рецептів)\n"
-        "• 🍟 **Розумний аерогриль+** (адаптація під об'єм вашої чаші)\n\n"
+        "• ♾️ **Безліміт рецептів** (без ліміту в 10 рецептів на тиждень)\n"
+        "• 📁 **Безліміт колекцій** (більше ніж 3 папки)\n"
+        "• 🍟 **Мульти-аерогриль** та розширені рекомендації\n\n"
         "Оберіть зручний тариф:",
         reply_markup=builder.as_markup(),
         parse_mode="Markdown"
@@ -686,11 +588,11 @@ async def cb_buy_prem(callback: types.CallbackQuery):
     if callback.data == "buy_prem_150":
         prices = [LabeledPrice(label="ЇжLab Преміум (1 місяць)", amount=150)]
         payload = "premium_monthly_150"
-        desc = "Підписка на 1 місяць: сканер штрих-кодів, безліміт та колекції"
+        desc = "Підписка на 1 місяць: безліміт рецептів та колекцій"
     else:
         prices = [LabeledPrice(label="ЇжLab Преміум (1 рік)", amount=1500)]
         payload = "premium_yearly_1500"
-        desc = "Вигідна підписка на 1 рік (еквівалент 1200 грн)"
+        desc = "Вигідна підписка на 1 рік"
 
     await bot.send_invoice(
         chat_id=callback.from_user.id,
@@ -717,14 +619,14 @@ async def successful_payment_handler(message: types.Message):
     await message.answer(
         "🎉 **Вітаємо! Оплата пройшла успішно!**\n\n"
         "Ваша підписка **ЇжLab Преміум** активована! 👑\n"
-        "Тепер вам доступний сканер штрих-кодів з автозбереженням, колекції та безліміт.",
+        "Тепер вам доступний безліміт рецептів та колекцій.",
         reply_markup=get_main_keyboard(is_prem=True),
         parse_mode="Markdown"
     )
 
-@dp.message(Command("airfryer"))
-@dp.message(F.text == "🍟 Мій аерогриль")
-async def cmd_airfryer(message: types.Message):
+@dp.message(Command("airfryers"))
+@dp.message(F.text == "🍟 Мої аерогрилі")
+async def cmd_airfryers(message: types.Message):
     user_id = message.from_user.id
     WAITING_FOR_AIRFRYER.discard(user_id)
     WAITING_FOR_COLLECTION_NAME.discard(user_id)
@@ -732,46 +634,37 @@ async def cmd_airfryer(message: types.Message):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
 
-    current_model = db_get_airfryer(user_id)
+    fryers = db_get_airfryers(user_id)
     builder = InlineKeyboardBuilder()
-    if current_model:
-        builder.button(text="✏️ Змінити модель аерогриля", callback_data="set_airfryer_prompt")
-        builder.button(text="🗑 Видалити модель", callback_data="del_airfryer")
-        builder.adjust(1)
-        await message.answer(
-            f"🍟 **Ваш збережений аерогриль:**\n"
-            f"🔹 **{current_model}**\n\n"
-            "Рецепти для аерогриля автоматично підбираються під вашу модель.",
-            reply_markup=builder.as_markup(),
-            parse_mode="Markdown"
-        )
+    text = "🍟 **Ваші збережені аерогрилі:**\n\n"
+    if not fryers:
+        text += "У вас поки немає збережених аерогрилів.\n"
     else:
-        WAITING_FOR_AIRFRYER.add(user_id)
-        builder.button(text="❌ Скасувати", callback_data="cancel_airfryer_input")
+        for f in fryers:
+            text += f"🔹 {f['model']}\n"
+            builder.button(text=f"🗑 Видалити: {f['model'][:18]}", callback_data=f"del_af:{f['id']}")
         builder.adjust(1)
-        await message.answer(
-            "🍟 **Налаштування моделі аерогриля**\n\n"
-            "Напишіть у відповідь модель вашого аерогриля (наприклад: *Philips NA221/00* або *Cosori 6.4L*).",
-            reply_markup=builder.as_markup(),
-            parse_mode="Markdown"
-        )
 
-@dp.callback_query(lambda c: c.data == "set_airfryer_prompt")
-async def cb_set_airfryer_prompt(callback: types.CallbackQuery):
+    builder.row(types.InlineKeyboardButton(text="➕ Додати аерогриль", callback_data="add_airfryer_prompt"))
+    
+    await message.answer(text, reply_markup=builder.as_markup(), parse_mode="Markdown")
+
+@dp.callback_query(lambda c: c.data == "add_airfryer_prompt")
+async def cb_add_airfryer_prompt(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     WAITING_FOR_AIRFRYER.add(user_id)
     builder = InlineKeyboardBuilder()
-    builder.button(text="❌ Скасувати", callback_data="cancel_airfryer_input")
+    builder.button(text="❌ Скасувати", callback_data="cancel_af_input")
     builder.adjust(1)
     await callback.message.answer(
-        "✏️ Введіть модель аерогриля:",
+        "✏️ Напишіть назву та модель вашого аерогриля (наприклад: *Philips NA221/00* або *Cosori 6.4L*):",
         reply_markup=builder.as_markup(),
         parse_mode="Markdown"
     )
     await callback.answer()
 
-@dp.callback_query(lambda c: c.data == "cancel_airfryer_input")
-async def cb_cancel_airfryer(callback: types.CallbackQuery):
+@dp.callback_query(lambda c: c.data == "cancel_af_input")
+async def cb_cancel_af(callback: types.CallbackQuery):
     WAITING_FOR_AIRFRYER.discard(callback.from_user.id)
     await callback.answer("Скасовано")
     try:
@@ -779,116 +672,27 @@ async def cb_cancel_airfryer(callback: types.CallbackQuery):
     except Exception:
         pass
 
-@dp.callback_query(lambda c: c.data == "del_airfryer")
+@dp.callback_query(lambda c: c.data and c.data.startswith("del_af:"))
 async def cb_delete_airfryer(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    WAITING_FOR_AIRFRYER.discard(user_id)
-    db_delete_airfryer(user_id)
-    await callback.answer("🗑 Модель видалено!", show_alert=True)
     try:
-        await callback.message.edit_text("ℹ️ Модель аерогриля видалено.", parse_mode="Markdown")
-    except Exception:
-        pass
-
-@dp.message(Command("products"))
-@dp.message(F.text == "📦 Моя база продуктів")
-async def cmd_products(message: types.Message):
-    user_id = message.from_user.id
-    WAITING_FOR_AIRFRYER.discard(user_id)
-    WAITING_FOR_COLLECTION_NAME.discard(user_id)
-    if not is_user_authorized(user_id):
-        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
-        return
-
-    prods = db_get_custom_products(user_id)
-    if not prods:
-        await message.answer(
-            "📦 Ваша персональна база продуктів поки порожня.\n\n"
-            "Надішліть фото штрих-коду товару або додайте вручну:\n"
-            "`/add_product Піца домашня | 235 | 13 | 8 | 26`",
-            parse_mode="Markdown"
-        )
-        return
-
-    lines = ["📦 **Ваша персональна база продуктів (на 100 г):**\n"]
-    for i, (name, kcal, p, f, c, img_url) in enumerate(prods, 1):
-        img_tag = f" [🖼️]({img_url})" if img_url else ""
-        lines.append(f"{i}. **{name.capitalize()}**{img_tag} — {kcal:.0f} ккал (Б: {p} | Ж: {f} | В: {c})")
-    await message.answer("\n".join(lines), parse_mode="Markdown", disable_web_page_preview=True)
-
-@dp.message(Command("add_product"))
-async def cmd_add_product(message: types.Message):
-    user_id = message.from_user.id
-    WAITING_FOR_AIRFRYER.discard(user_id)
-    WAITING_FOR_COLLECTION_NAME.discard(user_id)
-    if not is_user_authorized(user_id):
-        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
-        return
-
-    raw = message.text.replace("/add_product", "", 1).strip()
-    parts = [p.strip() for p in raw.split("|")]
-    if len(parts) != 5:
-        await message.answer(
-            "📦 **Як додати свій продукт у базу (значення на 100 г):**\n\n"
-            "`/add_product Назва | Калорії | Білки | Жири | Вуглеводи`",
-            parse_mode="Markdown"
-        )
-        return
-
-    try:
-        name = parts[0]
-        kcal = float(parts[1].replace(",", "."))
-        prot = float(parts[2].replace(",", "."))
-        fat = float(parts[3].replace(",", "."))
-        carbs = float(parts[4].replace(",", "."))
-        db_add_custom_product(user_id, name, kcal, prot, fat, carbs)
-        await message.answer(f"✅ Продукт **{name}** збережено у вашу базу!", parse_mode="Markdown")
-    except ValueError:
-        await message.answer("⚠️ Помилка у цифрах. Перевірте формат.", parse_mode="Markdown")
-
-@dp.message(Command("today"))
-@dp.message(F.text == "📊 Мій раціон")
-async def cmd_today(message: types.Message):
-    user_id = message.from_user.id
-    WAITING_FOR_AIRFRYER.discard(user_id)
-    WAITING_FOR_COLLECTION_NAME.discard(user_id)
-    if not is_user_authorized(user_id):
-        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
-        return
-
-    rows = db_get_today_summary(user_id)
-    if not rows:
-        await message.answer("📊 За сьогодні ще немає записів.\n\nНадішліть фото їжі або напишіть, що ви сьогодні їли!")
-        return
-
-    total_kcal = sum(r[2] for r in rows)
-    total_p = sum(r[3] for r in rows)
-    total_f = sum(r[4] for r in rows)
-    total_c = sum(r[5] for r in rows)
-
-    lines = ["📊 **Ваш раціон за сьогодні:**\n"]
-    for i, (_, meal, kcal, p, f, c) in enumerate(rows, 1):
-        lines.append(f"{i}. {meal} — **{kcal:.0f} ккал** (Б: {p:.1f} | Ж: {f:.1f} | В: {c:.1f})")
-
-    lines.append(
-        f"\n🔥 **Разом за день:**\n"
-        f"💧 Калорії: **{total_kcal:.0f} ккал**\n"
-        f"🥩 Білки: **{total_p:.1f} г** | 🥑 Жири: **{total_f:.1f} г** | 🍞 Вуглеводи: **{total_c:.1f} г**"
-    )
-    builder = InlineKeyboardBuilder()
-    builder.button(text="↩️ Скасувати останній запис", callback_data="undo_last_meal")
-    builder.adjust(1)
-    await message.answer("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="Markdown")
-
-@dp.message(Command("undo"))
-async def cmd_undo(message: types.Message):
-    user_id = message.from_user.id
-    if not is_user_authorized(user_id):
-        return
-    if db_delete_last_food_log(user_id):
-        await message.answer("↩️ Останній запис із сьогоднішнього раціону видалено!", parse_mode="Markdown")
-    else:
-        await message.answer("ℹ️ За сьогодні немає записів для видалення.")
+        af_id = int(callback.data.split(":", 1)[1])
+        db_delete_airfryer(user_id, af_id)
+        await callback.answer("🗑 Аерогриль видалено!", show_alert=True)
+        fryers = db_get_airfryers(user_id)
+        builder = InlineKeyboardBuilder()
+        text = "🍟 **Ваші збережені аерогрилі:**\n\n"
+        if not fryers:
+            text += "У вас поки немає збережених аерогрилів.\n"
+        else:
+            for f in fryers:
+                text += f"🔹 {f['model']}\n"
+                builder.button(text=f"🗑 Видалити: {f['model'][:18]}", callback_data=f"del_af:{f['id']}")
+            builder.adjust(1)
+        builder.row(types.InlineKeyboardButton(text="➕ Додати аерогриль", callback_data="add_airfryer_prompt"))
+        await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="Markdown")
+    except Exception as e:
+        await callback.answer(f"Помилка: {e}", show_alert=True)
 
 @dp.message(Command("collections"))
 @dp.message(F.text == "📁 Колекції")
@@ -921,9 +725,20 @@ async def cb_show_collection(callback: types.CallbackQuery):
 @dp.callback_query(lambda c: c.data == "new_collection_prompt")
 async def cb_new_collection_prompt(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    if not is_user_premium(user_id):
-        await callback.answer("💎 Створення колекцій доступне лише для Преміум!", show_alert=True)
+    cols = db_get_collections(user_id)
+    if not is_user_premium(user_id) and len(cols) >= 3:
+        builder = InlineKeyboardBuilder()
+        builder.button(text="💎 Оформити Преміум", callback_data="buy_prem_prompt")
+        builder.adjust(1)
+        await callback.message.answer(
+            "📁 У вас вже є 3 безкоштовні колекції.\n"
+            "Щоб створювати більше колекцій без обмежень, оформіть **ЇжLab Преміум**!",
+            reply_markup=builder.as_markup(),
+            parse_mode="Markdown"
+        )
+        await callback.answer()
         return
+
     WAITING_FOR_COLLECTION_NAME.add(user_id)
     builder = InlineKeyboardBuilder()
     builder.button(text="❌ Скасувати", callback_data="cancel_col_input")
@@ -933,6 +748,15 @@ async def cb_new_collection_prompt(callback: types.CallbackQuery):
         reply_markup=builder.as_markup(),
         parse_mode="Markdown"
     )
+    await callback.answer()
+
+@dp.callback_query(lambda c: c.data == "buy_prem_prompt")
+async def cb_buy_prem_prompt(callback: types.CallbackQuery):
+    builder = InlineKeyboardBuilder()
+    builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
+    builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
+    builder.adjust(1)
+    await callback.message.answer("💎 Оберіть тариф підписки **ЇжLab Преміум**:", reply_markup=builder.as_markup(), parse_mode="Markdown")
     await callback.answer()
 
 @dp.callback_query(lambda c: c.data == "cancel_col_input")
@@ -1022,249 +846,28 @@ async def cb_save_to_collection(callback: types.CallbackQuery):
     except Exception:
         pass
 
-@dp.callback_query(lambda c: c.data == "undo_last_meal")
-async def cb_undo_meal(callback: types.CallbackQuery):
-    if db_delete_last_food_log(callback.from_user.id):
-        await callback.answer("↩️ Останній запис видалено!", show_alert=True)
-        await callback.message.answer("↩️ Останній прийом їжі видалено.")
-    else:
-        await callback.answer("Немає записів для видалення.", show_alert=True)
-
-@dp.callback_query(lambda c: c.data == "show_today_kcal")
-async def cb_show_today(callback: types.CallbackQuery):
+@dp.callback_query(lambda c: c.data and c.data.startswith("pick_af:"))
+async def cb_pick_airfryer(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    rows = db_get_today_summary(user_id)
-    if not rows:
-        await callback.message.answer("📊 За сьогодні ще немає записів.")
-    else:
-        total_kcal = sum(r[2] for r in rows)
-        total_p = sum(r[3] for r in rows)
-        total_f = sum(r[4] for r in rows)
-        total_c = sum(r[5] for r in rows)
-        lines = ["📊 **Ваш раціон за сьогодні:**\n"]
-        for i, (_, meal, kcal, p, f, c) in enumerate(rows, 1):
-            lines.append(f"{i}. {meal} — **{kcal:.0f} ккал**")
-        lines.append(
-            f"\n🔥 **Разом за день:** **{total_kcal:.0f} ккал**\n"
-            f"🥩 Б: {total_p:.1f} г | 🥑 Ж: {total_f:.1f} г | 🍞 В: {total_c:.1f} г"
-        )
-        builder = InlineKeyboardBuilder()
-        builder.button(text="↩️ Скасувати останній запис", callback_data="undo_last_meal")
-        builder.adjust(1)
-        await callback.message.answer("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="Markdown")
+    parts = callback.data.split(":")
+    af_id = parts[1]
+    af_model = parts[2] if len(parts) > 2 else "Аерогриль"
+    
+    query_text = PENDING_RECIPE_REQUESTS.pop(user_id, "")
+    if not query_text:
+        await callback.answer("⚠️ Час запиту минув. Будь ласка, надішліть запит знову.", show_alert=True)
+        return
+
     await callback.answer()
+    await process_recipe_generation(callback.message, user_id, query_text, selected_airfryer=af_model)
 
-@dp.message(F.photo)
-async def handle_photo_scan_or_kcal(message: types.Message):
-    user_id = message.from_user.id
-    WAITING_FOR_AIRFRYER.discard(user_id)
-    WAITING_FOR_COLLECTION_NAME.discard(user_id)
-    if not is_user_authorized(user_id):
-        await message.answer("🔐 Спочатку введіть секретний пароль доступу:")
-        return
-
-    if not ai_client:
-        await message.answer("⚠️ Штучний інтелект ще не налаштовано.")
-        return
-
-    caption = (message.caption or "").strip()
-    lower_cap = caption.lower()
-
-    status_msg = await message.answer("📷 Аналізую фото...")
-
+async def process_recipe_generation(message: types.Message, user_id: int, user_text: str, selected_airfryer: str = ""):
+    status_msg = await message.answer("🔍 Витягую рецепт та формую список покупок...")
     try:
-        photo = message.photo[-1]
-        file_info = await bot.get_file(photo.file_id)
-        buf = io.BytesIO()
-        await bot.download_file(file_info.file_path, buf)
-        image_bytes = buf.getvalue()
+        url_match = re.search(r"(https?://\S+)", user_text)
+        source_url = url_match.group(1) if url_match else ""
+        extra_text = user_text.replace(source_url, "").strip() if source_url else user_text
 
-        if is_user_premium(user_id):
-            prompt = (
-                "Проаналізуй це фото. Якщо на фото зображено штрих-код товару, етикетку зі складом/КБЖВ або упаковку магазинного продукту — "
-                "визнач точну назву продукту, його харчову цінність на 100 г (Калорії, Білки, Жири, Вуглеводи) за допомогою пошуку, "
-                "а також знайди пряме посилання на зображення (картинку) цього продукту в інтернеті.\n"
-                "Якщо це звичайна готова страва на тарілці (не магазинний продукт/штрих-код), відповідай: NOT_A_BARCODE.\n\n"
-                "Якщо це штрих-код/продукт, відповідай СУВОРО за шаблоном:\n"
-                "🏷️ **Назва продукту:** (назва)\n"
-                "📊 **КБЖВ на 100 г:** (ккал) ккал | Б: (білки) г | Ж: (жири) г | В: (вуглеводи) г\n"
-                "🖼️ **Фото URL:** (пряме посилання на картинку або порожньо)\n"
-                "💡 **Опис:** (1 коротке речення)"
-            )
-            contents = [
-                genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-                prompt,
-            ]
-            result_text = await asyncio.to_thread(generate_with_fallback, contents, True)
-            result_text = result_text.strip()
-
-            if "NOT_A_BARCODE" not in result_text:
-                name_m = re.search(r"Назва продукту:\*\*\s*(.+)", result_text)
-                kcal_m = re.search(r"КБЖВ на 100 г:\*\*\s*(\d+(?:[.,]\d+)?)\s*ккал", result_text, re.I)
-                p_m = re.search(r"Б:\s*(\d+(?:[.,]\d+)?)", result_text, re.I)
-                f_m = re.search(r"Ж:\s*(\d+(?:[.,]\d+)?)", result_text, re.I)
-                c_m = re.search(r"В:\s*(\d+(?:[.,]\d+)?)", result_text, re.I)
-                img_m = re.search(r"Фото URL:\*\*\s*(https?://\S+)", result_text, re.I)
-
-                if name_m and kcal_m:
-                    prod_name = name_m.group(1).strip()
-                    kcal = float(kcal_m.group(1).replace(",", "."))
-                    p = float(p_m.group(1).replace(",", ".")) if p_m else 0.0
-                    f = float(f_m.group(1).replace(",", ".")) if f_m else 0.0
-                    c = float(c_m.group(1).replace(",", ".")) if c_m else 0.0
-                    img_url = img_m.group(1).strip() if img_m else ""
-
-                    db_add_custom_product(user_id, prod_name, kcal, p, f, c, img_url)
-
-                    await status_msg.delete()
-                    reply_text = (
-                        f"✅ **Продукт розпізнано та автоматично додано у вашу базу!** 📦\n\n"
-                        f"{result_text}\n\n"
-                        f"💡 Тепер ви можете написати: *«{prod_name} 150 г»*, і бот порахує калорії з вашої бази!"
-                    )
-                    if img_url and img_url.startswith("http"):
-                        try:
-                            await message.answer_photo(photo=img_url, caption=reply_text, parse_mode="Markdown")
-                            return
-                        except Exception:
-                            pass
-                    await message.answer(reply_text, parse_mode="Markdown")
-                    return
-        elif any(w in lower_cap for w in ("штрих", "код", "скан")):
-            await status_msg.delete()
-            await message.answer("💎 **Сканер штрих-кодів та упаковок доступний у підписці ЇжLab Преміум!**\nНатисніть «💎 ЇжLab Преміум», щоб активувати.", parse_mode="Markdown")
-            return
-
-        prompt_food = (
-            "Ти професійний нутриціолог. Проаналізуй це фото їжі"
-            f"{f' (уточнення: {caption})' if caption else ''}.\n"
-            "Визнач усі страви/інгредієнти на фото, оціни приблизну вагу порції в грамах і розрахуй КБЖВ.\n"
-            "Відповідай бездоганною літературною українською мовою, чітко за шаблоном:\n"
-            "🍽️ **Розпізнана страва:** (назва)\n\n"
-            "⚖️ **Склад та орієнтовна вага:**\n"
-            "• (продукт — ~... г: ... ккал)\n\n"
-            "🔥 **Разом за порцію:** ... ккал | Б: ... г | Ж: ... г | В: ... г\n"
-            "💡 **Коментар нутриціолога:** (1 коротке речення)"
-        )
-        contents_food = [
-            genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-            prompt_food,
-        ]
-        result_food = await asyncio.to_thread(generate_with_fallback, contents_food, False)
-        result_food = result_food.strip()
-
-        meal_title_match = re.search(r"Розпізнана страва:\*\*\s*(.+)", result_food)
-        meal_name = meal_title_match.group(1).strip() if meal_title_match else (caption or "Страва з фото")
-        parse_and_save_kcal(user_id, meal_name, result_food)
-
-        builder = InlineKeyboardBuilder()
-        builder.button(text="📊 Мій раціон за сьогодні", callback_data="show_today_kcal")
-        builder.adjust(1)
-
-        await status_msg.delete()
-        await message.answer(result_food, reply_markup=builder.as_markup(), parse_mode="Markdown")
-
-    except Exception as e:
-        logging.error("Помилка при обробці фото: %s", e)
-        await status_msg.edit_text(f"⚠️ Не вдалося обробити зображення: {str(e)[:200]}")
-
-@dp.message()
-async def handle_message(message: types.Message):
-    user_text = (message.text or message.caption or "").strip()
-    user_id = message.from_user.id
-    if not user_text:
-        return
-
-    if not is_user_authorized(user_id):
-        if SECRET_PASSWORD and user_text == SECRET_PASSWORD:
-            authorize_user_in_db(user_id)
-            is_prem = is_user_premium(user_id)
-            await message.answer(
-                "✅ Пароль вірний! Доступ відкрито 🎉\n\n"
-                "Надсилайте фото, штрих-коди або пишіть що ви їли!",
-                reply_markup=get_main_keyboard(is_prem),
-                parse_mode="Markdown"
-            )
-        else:
-            await message.answer("❌ Неправильний пароль. Спробуйте ще раз:")
-        return
-
-    if user_id in WAITING_FOR_AIRFRYER:
-        WAITING_FOR_AIRFRYER.discard(user_id)
-        db_set_airfryer(user_id, user_text)
-        is_prem = is_user_premium(user_id)
-        await message.answer(
-            f"✅ Модель аерогриля збережено: **{user_text}** 🍟",
-            reply_markup=get_main_keyboard(is_prem),
-            parse_mode="Markdown"
-        )
-        return
-
-    if user_id in WAITING_FOR_COLLECTION_NAME:
-        WAITING_FOR_COLLECTION_NAME.discard(user_id)
-        added = db_add_collection(user_id, user_text)
-        is_prem = is_user_premium(user_id)
-        if added:
-            await message.answer(
-                f"✅ Колекцію **«{user_text}»** створено! 📁",
-                reply_markup=get_main_keyboard(is_prem),
-                parse_mode="Markdown"
-            )
-        else:
-            await message.answer("⚠️ Така колекція вже існує.", reply_markup=get_main_keyboard(is_prem))
-        return
-
-    if not ai_client:
-        await message.answer("⚠️ Штучний інтелект не налаштовано.")
-        return
-
-    if is_food_diary_query(user_text) and "http" not in user_text:
-        status_msg = await message.answer("🧮 Рахую калорії та БЖВ з урахуванням ваших грамів...")
-        try:
-            custom_prods = db_get_custom_products(user_id)
-            custom_block = ""
-            if custom_prods:
-                items_str = "\n".join(
-                    f"- {name}: {kcal} ккал, Б: {p} г, Ж: {f} г, В: {c} г (на 100 г)"
-                    for name, kcal, p, f, c, _ in custom_prods
-                )
-                custom_block = f"\nПерсональна база продуктів користувача:\n{items_str}\n"
-
-            prompt = (
-                f"Користувач написав що він з'їв: '{user_text}'.\n"
-                f"{custom_block}"
-                "Розрахуй калорійність та БЖВ пропорційно до вказаної ваги.\n"
-                "Відповідай бездоганною літературною українською мовою, за шаблоном:\n"
-                "🥗 **Розрахунок КБЖВ:**\n\n"
-                "• (продукт / страва, вага) — ... ккал (Б: ... г | Ж: ... г | В: ... г)\n\n"
-                "🔥 **Разом:** ... ккал | Б: ... г | Ж: ... г | В: ... г\n"
-                "💡 **Порада:** (1 коротке речення)"
-            )
-            result_text = await asyncio.to_thread(generate_with_fallback, prompt, False)
-            result_text = result_text.strip()
-
-            clean_desc = re.sub(r"^(я\s+)?(сьогодні\s+)?(ще\s+)?(з['’]?їв|їв|додай)[:\s,-]*", "", user_text, flags=re.I).strip() or user_text
-            parse_and_save_kcal(user_id, clean_desc, result_text)
-
-            builder = InlineKeyboardBuilder()
-            builder.button(text="📊 Мій раціон за сьогодні", callback_data="show_today_kcal")
-            builder.button(text="↩️ Скасувати цей запис", callback_data="undo_last_meal")
-            builder.adjust(1)
-
-            await status_msg.delete()
-            await message.answer(result_text, reply_markup=builder.as_markup(), parse_mode="Markdown")
-        except Exception as e:
-            logging.error("Помилка розрахунку КБЖВ: %s", e)
-            await status_msg.edit_text(f"⚠️ Помилка розрахунку: {str(e)[:200]}")
-        return
-
-    url_match = re.search(r"(https?://\S+)", user_text)
-    source_url = url_match.group(1) if url_match else ""
-    extra_text = user_text.replace(source_url, "").strip() if source_url else user_text
-
-    status_msg = await message.answer("🔍 Витягую рецепт...")
-
-    try:
         context_block = ""
         is_fallback_mode = False
         page_image = ""
@@ -1288,37 +891,37 @@ async def handle_message(message: types.Message):
                 context_block = "\n".join(extracted_info)
             else:
                 is_fallback_mode = True
-                context_block = f"Посилання: {source_url}. Опис недоступний через захист соцмережі, але підбери популярний смачний рецепт страви, яка ідеально підходить для приготування (наприклад, у аерогрилі або на сковороді), якщо вказано додатковий текст: {extra_text}"
+                context_block = f"Посилання: {source_url}. Опис недоступний через захист соцмережі, підбери популярний смачний рецепт страви, якщо вказано додатковий текст: {extra_text}"
         else:
             context_block = f"Назва страви або запит: {user_text}"
 
-        airfryer_model = db_get_airfryer(user_id)
         airfryer_instruction = ""
-        if airfryer_model:
+        if selected_airfryer:
             airfryer_instruction = (
-                f"\nВАЖЛИВО ПРО ТЕХНІКУ КОРИСТУВАЧА:\n"
-                f"У користувача є аерогриль моделі: **{airfryer_model}**.\n"
-                f"Якщо рецепт стосується аерогриля — адаптуй його під характеристики **{airfryer_model}** та додай блок:\n"
-                f"🍟 **Режим для {airfryer_model}:** (програма, температура, час)\n"
+                f"\nВАЖЛИВО ПРО ВИБРАНУ ТЕХНІКУ:\n"
+                f"Користувач обрав для приготування аерогриль: **{selected_airfryer}**.\n"
+                f"Обов'язково адаптуй час та температуру під цей пристрій та додай блок:\n"
+                f"🍟 **Режим для {selected_airfryer}:** (температура, час, поради з приготування)\n"
             )
 
         prompt = (
             f"Дані про запит:\n{context_block}\n"
             f"{airfryer_instruction}\n"
             "Сформуй апетитний та чітко структурований рецепт виключно українською мовою.\n"
+            "Обов'язково додай розділ зі списком покупок (де і в якому місті/магазині краще придбати інгредієнти, наприклад Сільпо, АТБ або ринок у Запоріжжі).\n"
             "Формат:\n"
             "🍽️ **НАЗВА СТРАВИ**\n\n"
             "📝 **Порада від шефа:** (1 речення)\n\n"
             "🛒 **Інгредієнти:**\n"
             "• (інгредіент з грамами)\n\n"
+            "🛍️ **Список покупок та де купити:**\n"
+            "• (продукт — де краще купити / магазин)\n\n"
             "👩‍🍳 **Приготування:**\n"
             "1. (крок)\n\n"
-            "🔥 **КБЖВ:**\n"
-            "• 100 г: ... ккал | Б: ... г | Ж: ... г | В: ... г\n"
-            "• Порція: ... ккал | Б: ... г | Ж: ... г | В: ... г"
+            "🔥 **КБЖВ порції (орієнтовно):** ... ккал"
         )
 
-        use_search = bool(airfryer_model and any(w in (context_block + user_text).lower() for w in ("аерогриль", "аерогрилі", "айрогриль", "айрогрилі", "airfryer", "мультипіч")))
+        use_search = bool(selected_airfryer or any(w in (context_block + user_text).lower() for w in ("аерогриль", "аерогрилі", "айрогриль", "айрогрилі", "airfryer", "мультипіч")))
         recipe_text = await asyncio.to_thread(generate_with_fallback, prompt, use_search)
         recipe_text = recipe_text.strip()
 
@@ -1331,11 +934,15 @@ async def handle_message(message: types.Message):
         if title_match:
             recipe_title = title_match.group(1).strip()
 
+        # If image is missing, fetch from internet
+        if not page_image or not page_image.startswith("http"):
+            page_image = await fetch_appetizing_image(recipe_title)
+
         await status_msg.delete()
 
         keyboard = InlineKeyboardBuilder()
         cols = db_get_collections(user_id)
-        if cols and is_user_premium(user_id):
+        if cols:
             keyboard.button(text="⭐ Зберегти в колекцію", callback_data="save_fav_prompt")
         else:
             keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav_prompt")
@@ -1374,8 +981,98 @@ async def handle_message(message: types.Message):
         logging.error("Помилка генерації рецепта: %s", e)
         await status_msg.edit_text(f"⚠️ Помилка AI: {str(e)[:250]}")
 
+@dp.message()
+async def handle_message(message: types.Message):
+    user_text = (message.text or message.caption or "").strip()
+    user_id = message.from_user.id
+    if not user_text:
+        return
+
+    if not is_user_authorized(user_id):
+        if SECRET_PASSWORD and user_text == SECRET_PASSWORD:
+            authorize_user_in_db(user_id)
+            is_prem = is_user_premium(user_id)
+            await message.answer(
+                "✅ Пароль вірний! Доступ відкрито 🎉\n\n"
+                "Надсилайте посилання на рецепти або назви страв!",
+                reply_markup=get_main_keyboard(is_prem),
+                parse_mode="Markdown"
+            )
+        else:
+            await message.answer("❌ Неправильний пароль. Спробуйте ще раз:")
+        return
+
+    if user_id in WAITING_FOR_AIRFRYER:
+        WAITING_FOR_AIRFRYER.discard(user_id)
+        db_add_airfryer(user_id, user_text)
+        is_prem = is_user_premium(user_id)
+        fryers_count = len(db_get_airfryers(user_id))
+        await message.answer(
+            f"✅ Аерогриль успішно додано! (Всього збережено: {fryers_count}) 🍟",
+            reply_markup=get_main_keyboard(is_prem),
+            parse_mode="Markdown"
+        )
+        return
+
+    if user_id in WAITING_FOR_COLLECTION_NAME:
+        WAITING_FOR_COLLECTION_NAME.discard(user_id)
+        added = db_add_collection(user_id, user_text)
+        is_prem = is_user_premium(user_id)
+        if added:
+            await message.answer(
+                f"✅ Колекцію **«{user_text}»** створено! 📁",
+                reply_markup=get_main_keyboard(is_prem),
+                parse_mode="Markdown"
+            )
+        else:
+            builder = InlineKeyboardBuilder()
+            builder.button(text="💎 Оформити Преміум", callback_data="buy_prem_prompt")
+            builder.adjust(1)
+            await message.answer(
+                "⚠️ Не вдалося створити колекцію. Можливо, ви досягли ліміту у 3 колекції для безкоштовного тарифу. Оформіть Преміум для безліміту!",
+                reply_markup=builder.as_markup(),
+                parse_mode="Markdown"
+            )
+        return
+
+    # Check recipe usage limits for free tier
+    if not check_and_increment_recipe_limit(user_id):
+        builder = InlineKeyboardBuilder()
+        builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
+        builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
+        builder.adjust(1)
+        await message.answer(
+            "⏳ Ви вичерпали ліміт у **10 безкоштовних рецептів на тиждень**!\n\n"
+            "Оформіть **ЇжLab Преміум**, щоб отримати безліміт рецептів без обмежень:",
+            reply_markup=builder.as_markup(),
+            parse_mode="Markdown"
+        )
+        return
+
+    # Check if airfryer selection is needed
+    airfryers = db_get_airfryers(user_id)
+    lower_text = user_text.lower()
+    needs_airfryer_check = any(w in lower_text for w in ("аерогриль", "аерогрилі", "айрогриль", "айрогрилі", "airfryer", "мультипіч"))
+
+    if needs_airfryer_check and len(airfryers) > 1:
+        PENDING_RECIPE_REQUESTS[user_id] = user_text
+        builder = InlineKeyboardBuilder()
+        for f in airfryers:
+            safe_model = f['model'].replace(":", "-")
+            builder.button(text=f"🍟 {f['model']}", callback_data=f"pick_af:{f['id']}:{safe_model}")
+        builder.adjust(1)
+        await message.answer(
+            "🍟 У вас збережено кілька аерогрилів. Оберіть, у якому з них будете готувати:",
+            reply_markup=builder.as_markup(),
+            parse_mode="Markdown"
+        )
+        return
+
+    selected_af = airfryers[0]['model'] if len(airfryers) == 1 else ""
+    await process_recipe_generation(message, user_id, user_text, selected_airfryer=selected_af)
+
 async def health_check(request):
-    return web.Response(text="🥙ЇжLab🔎 is running!")
+    return web.Response(text="🥙ЇжLab🔎 Recipe Bot is running!")
 
 async def start_web_server():
     app = web.Application()
@@ -1389,7 +1086,7 @@ async def start_web_server():
 async def main():
     await start_web_server()
     await bot.delete_webhook(drop_pending_updates=True)
-    print("🥙ЇжLab🔎 запущено!")
+    print("🥙ЇжLab🔎 Recipe Bot запущено!")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":

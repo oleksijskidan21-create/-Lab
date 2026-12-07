@@ -27,10 +27,10 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 SECRET_PASSWORD = os.getenv("SECRET_PASSWORD")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
-# Автоматичне визначення домену Railway, якщо WEBAPP_URL не задано вручну
-RAILWAY_DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
+# Автоматичне визначення домену Railway та очищення від випадкових пробілів
+RAILWAY_DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
 DEFAULT_WEBAPP_URL = f"https://{RAILWAY_DOMAIN}/webapp" if RAILWAY_DOMAIN else ""
-WEBAPP_URL = os.getenv("WEBAPP_URL", DEFAULT_WEBAPP_URL)
+WEBAPP_URL = os.getenv("WEBAPP_URL", DEFAULT_WEBAPP_URL).strip()
 
 logging.basicConfig(level=logging.INFO)
 
@@ -90,7 +90,6 @@ def init_db():
             UNIQUE(user_id, title)
         )
     """)
-    # Безпечне додавання колонки recipe_data для старих баз
     try:
         cursor.execute("ALTER TABLE favorites ADD COLUMN recipe_data TEXT DEFAULT ''")
     except Exception:
@@ -718,7 +717,6 @@ async def search_real_food_image_bytes(dish_query: str) -> bytes | None:
 def resolve_city_stores(city: str):
     """Повертає список мереж магазинів з прямими посиланнями пошуку, які реально працюють у вказаному місті."""
     c = (city or "").strip().lower()
-    # Відомі мережі та їхня присутність по великих містах України
     stores_catalog = [
         {
             "name": "Сільпо",
@@ -781,7 +779,6 @@ def resolve_city_stores(city: str):
 
 
 async def generate_structured_recipe(user_id: int, user_text: str, selected_airfryer: str = "") -> dict:
-    """Генерує структурований JSON-рецепт з інгредієнтами (числовою кількістю для масштабування) та магазинами міста."""
     url_match = re.search(r"(https?://\S+)", user_text)
     source_url = url_match.group(1) if url_match else ""
     extra_text = user_text.replace(source_url, "").strip() if source_url else user_text
@@ -851,7 +848,6 @@ async def generate_structured_recipe(user_id: int, user_text: str, selected_airf
     try:
         recipe_obj = json.loads(cleaned_json)
     except Exception:
-        # Запасний парсер, якщо модель додала текст навколо JSON
         m = re.search(r"\{[\s\S]*\}", cleaned_json)
         if m:
             recipe_obj = json.loads(m.group(0))
@@ -862,7 +858,6 @@ async def generate_structured_recipe(user_id: int, user_text: str, selected_airf
     if not page_image or not page_image.startswith("http"):
         page_image = await find_real_food_image_url(title)
 
-    # Прив'язуємо прямі посилання на сайти магазинів міста до кожного інгредієнта
     store_map = {s["name"].lower(): s for s in city_stores}
     default_store = city_stores[0] if city_stores else {"name": "Сільпо", "search_url": "https://silpo.ua/search?find={q}"}
 
@@ -951,22 +946,31 @@ async def send_welcome_menu(message: types.Message, user_id: int):
     user_city = profile["city"] if profile and profile.get("city") else "не вказано"
 
     inline_kb = InlineKeyboardBuilder()
-    if WEBAPP_URL and WEBAPP_URL.startswith("https://"):
+    has_webapp = bool(WEBAPP_URL and WEBAPP_URL.startswith("https://"))
+    if has_webapp:
         inline_kb.button(text="📱 Відкрити додаток ЇжLab App", web_app=WebAppInfo(url=WEBAPP_URL))
         inline_kb.adjust(1)
 
-    await message.answer(
-        f"Привіт, **{user_name}**! Я 🥙 **ЇжLab** 🔎\n\n"
-        f"📍 Твоє місто: **{user_city}**\n\n"
+    welcome_text = (
+        f"Привіт, {user_name}! Я 🥙 ЇжLab 🔎\n\n"
+        f"📍 Твоє місто: {user_city}\n\n"
         "Твій персональний AI-шеф для найкращих рецептів та аерогрилів!\n\n"
-        "🔥 **Що є всередині бота та Mini App:**\n"
-        "• 📱 **Внутрішній додаток ЇжLab** — зручний каталог, редактор кількості інгредієнтів та вибіркове керування рецептами.\n"
-        "• 🛍️ **Список покупок (Преміум)** — перехід на сайти магазинів саме вашого міста (Сільпо, АТБ, VARUS тощо).\n"
-        "• 🍟 **Мульти-аерогриль** — вибір конкретного пристрою для точного налаштування температури.\n"
-        "• 📁 **Колекції рецептів** — перенесення зі «Загальних» у власні папки.",
-        reply_markup=inline_kb.as_markup() if (WEBAPP_URL and WEBAPP_URL.startswith("https://")) else None,
-        parse_mode="Markdown"
+        "🔥 Що є всередині бота та Mini App:\n"
+        "• 📱 Внутрішній додаток ЇжLab — зручний каталог, редактор кількості інгредієнтів та вибіркове керування рецептами.\n"
+        "• 🛍️ Список покупок (Преміум) — перехід на сайти магазинів саме вашого міста (Сільпо, АТБ, VARUS тощо).\n"
+        "• 🍟 Мульти-аерогриль — вибір конкретного пристрою для точного налаштування температури.\n"
+        "• 📁 Колекції рецептів — перенесення зі «Загальних» у власні папки."
     )
+
+    try:
+        await message.answer(
+            welcome_text,
+            reply_markup=inline_kb.as_markup() if has_webapp else None
+        )
+    except Exception as e:
+        logging.error("Помилка відправки інлайн-кнопки WebApp: %s", e)
+        await message.answer(welcome_text)
+
     await message.answer("Оберіть дію в меню нижче 👇", reply_markup=get_main_keyboard(is_prem))
 
 
@@ -983,11 +987,11 @@ async def cmd_start(message: types.Message):
     profile = get_user_profile(user_id)
     if not profile or not profile.get("name"):
         WAITING_FOR_ONBOARDING_NAME.add(user_id)
-        await message.answer("👋 Вітаю у **ЇжLab**! Давайте познайомимось.\n\n**Як вас звати?**", parse_mode="Markdown")
+        await message.answer("👋 Вітаю у ЇжLab! Давайте познайомимось.\n\nЯк вас звати?")
         return
     if not profile.get("city"):
         WAITING_FOR_ONBOARDING_CITY.add(user_id)
-        await message.answer(f"Радий знайомству, **{profile['name']}**! 😊\n\n**З якого ви міста?** (Це допоможе підказувати магазини саме вашого міста у списку покупок)", parse_mode="Markdown")
+        await message.answer(f"Радий знайомству, {profile['name']}! 😊\n\nЗ якого ви міста? (Це допоможе підказувати магазини саме вашого міста у списку покупок)")
         return
 
     await send_welcome_menu(message, user_id)
@@ -1029,7 +1033,7 @@ async def cb_edit_profile_name(callback: types.CallbackQuery):
 @dp.callback_query(lambda c: c.data == "edit_profile_city")
 async def cb_edit_profile_city(callback: types.CallbackQuery):
     WAITING_FOR_CITY_UPDATE.add(callback.from_user.id)
-    await callback.message.answer("🏙 Введіть назву вашого міста (наприклад: *Запоріжжя*, *Київ*, *Львів*, *Дніпро*):", parse_mode="Markdown")
+    await callback.message.answer("🏙 Введіть назву вашого міста (наприклад: Запоріжжя, Київ, Львів, Дніпро):")
     await callback.answer()
 
 
@@ -1539,7 +1543,7 @@ async def handle_message(message: types.Message):
             profile = get_user_profile(user_id)
             if not profile or not profile.get("name"):
                 WAITING_FOR_ONBOARDING_NAME.add(user_id)
-                await message.answer("✅ Пароль вірний! Доступ відкрито 🎉\n\n**Як вас звати?**", parse_mode="Markdown")
+                await message.answer("✅ Пароль вірний! Доступ відкрито 🎉\n\nЯк вас звати?")
                 return
             await send_welcome_menu(message, user_id)
         else:
@@ -1553,13 +1557,12 @@ async def handle_message(message: types.Message):
         if not profile or not profile.get("city"):
             WAITING_FOR_ONBOARDING_CITY.add(user_id)
             await message.answer(
-                f"Приємно познайомитись, **{user_text}**! 😊\n\n"
-                "**З якого ви міста?** (Це потрібно для підбору магазинів саме вашого міста у списку покупок)",
-                parse_mode="Markdown"
+                f"Приємно познайомитись, {user_text}! 😊\n\n"
+                "З якого ви міста? (Це потрібно для підбору магазинів саме вашого міста у списку покупок)"
             )
         else:
             is_prem = is_user_premium(user_id)
-            await message.answer(f"✅ Ім'я оновлено на **{user_text}**!", reply_markup=get_main_keyboard(is_prem), parse_mode="Markdown")
+            await message.answer(f"✅ Ім'я оновлено на {user_text}!", reply_markup=get_main_keyboard(is_prem))
         return
 
     if user_id in WAITING_FOR_ONBOARDING_CITY:
@@ -1573,9 +1576,8 @@ async def handle_message(message: types.Message):
         set_user_city(user_id, user_text)
         is_prem = is_user_premium(user_id)
         await message.answer(
-            f"✅ Місто оновлено на **{user_text}**! 🏙",
-            reply_markup=get_main_keyboard(is_prem),
-            parse_mode="Markdown"
+            f"✅ Місто оновлено на {user_text}! 🏙",
+            reply_markup=get_main_keyboard(is_prem)
         )
         return
 
@@ -1586,8 +1588,7 @@ async def handle_message(message: types.Message):
         fryers_count = len(db_get_airfryers(user_id))
         await message.answer(
             f"✅ Аерогриль успішно додано! (Всього збережено: {fryers_count}) 🍟",
-            reply_markup=get_main_keyboard(is_prem),
-            parse_mode="Markdown"
+            reply_markup=get_main_keyboard(is_prem)
         )
         return
 
@@ -1597,9 +1598,8 @@ async def handle_message(message: types.Message):
         is_prem = is_user_premium(user_id)
         if col_id:
             await message.answer(
-                f"✅ Колекцію **«{user_text}»** створено! 📁",
-                reply_markup=get_main_keyboard(is_prem),
-                parse_mode="Markdown"
+                f"✅ Колекцію «{user_text}» створено! 📁",
+                reply_markup=get_main_keyboard(is_prem)
             )
         else:
             builder = InlineKeyboardBuilder()
@@ -1607,8 +1607,7 @@ async def handle_message(message: types.Message):
             builder.adjust(1)
             await message.answer(
                 "⚠️ Не вдалося створити колекцію. Можливо, ви досягли ліміту у 3 колекції для безкоштовного тарифу. Оформіть Преміум для безліміту!",
-                reply_markup=builder.as_markup(),
-                parse_mode="Markdown"
+                reply_markup=builder.as_markup()
             )
         return
 

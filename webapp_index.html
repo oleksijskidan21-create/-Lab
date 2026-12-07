@@ -1,0 +1,909 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>🥙 ЇжLab App</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: var(--tg-theme-bg-color, #111318);
+      --secondary-bg: var(--tg-theme-secondary-bg-color, #1c1f26);
+      --text: var(--tg-theme-text-color, #f4f5f7);
+      --hint: var(--tg-theme-hint-color, #9aa0a6);
+      --accent: var(--tg-theme-button-color, #ff6b35);
+      --accent-text: var(--tg-theme-button-text-color, #ffffff);
+      --border: rgba(255, 255, 255, 0.08);
+      --success: #2ecc71;
+      --danger: #e74c3c;
+      --gold: #f1c40f;
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      padding: 0 0 84px 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    .header {
+      padding: 14px 16px;
+      background: var(--secondary-bg);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .header-title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+    .badge-prem {
+      background: linear-gradient(135deg, #f39c12, #e67e22);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 8px;
+      border-radius: 12px;
+    }
+    .badge-free {
+      background: rgba(255,255,255,0.1);
+      color: var(--hint);
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 12px;
+    }
+
+    .container { padding: 14px 16px; }
+    .tab-view { display: none; }
+    .tab-view.active { display: block; }
+
+    .card {
+      background: var(--secondary-bg);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }
+    .card-title { font-size: 16px; font-weight: 700; margin: 0 0 10px 0; }
+
+    input[type="text"], select {
+      width: 100%;
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 15px;
+      margin-bottom: 10px;
+      outline: none;
+    }
+
+    .btn {
+      width: 100%;
+      padding: 12px 16px;
+      border: none;
+      border-radius: 12px;
+      background: var(--accent);
+      color: var(--accent-text);
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-secondary {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text);
+    }
+    .btn-danger {
+      background: rgba(231, 76, 60, 0.18);
+      color: #ff6b6b;
+    }
+    .btn-sm {
+      padding: 7px 11px;
+      font-size: 13px;
+      border-radius: 10px;
+      width: auto;
+    }
+
+    .recipe-img {
+      width: 100%;
+      height: 190px;
+      object-fit: cover;
+      border-radius: 12px;
+      margin-bottom: 12px;
+      background: #232730;
+    }
+
+    .servings-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--bg);
+      padding: 10px 12px;
+      border-radius: 12px;
+      margin-bottom: 12px;
+    }
+    .servings-controls { display: flex; align-items: center; gap: 10px; }
+    .circle-btn {
+      width: 30px; height: 30px;
+      border-radius: 50%;
+      border: none;
+      background: var(--accent);
+      color: #fff;
+      font-size: 18px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+
+    .ing-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .ing-row:last-child { border-bottom: none; }
+    .ing-name { font-size: 14px; font-weight: 500; flex: 1; }
+    .ing-amount-input {
+      width: 72px !important;
+      padding: 6px 8px !important;
+      margin-bottom: 0 !important;
+      text-align: right;
+      font-size: 14px !important;
+    }
+    .ing-unit { font-size: 13px; color: var(--hint); min-width: 36px; }
+
+    .store-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 6px 10px;
+      border-radius: 10px;
+      background: rgba(255, 107, 53, 0.16);
+      color: #ff8c5a;
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 600;
+      margin: 4px 4px 0 0;
+    }
+
+    .chips-scroll {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 8px;
+      margin-bottom: 12px;
+    }
+    .chip {
+      padding: 8px 13px;
+      border-radius: 20px;
+      background: var(--secondary-bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 13px;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .chip.active {
+      background: var(--accent);
+      color: var(--accent-text);
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+
+    .fav-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 12px;
+      background: var(--secondary-bg);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      margin-bottom: 10px;
+    }
+    .fav-checkbox {
+      width: 20px;
+      height: 20px;
+      margin-top: 3px;
+      accent-color: var(--accent);
+    }
+
+    .bottom-nav {
+      position: fixed;
+      bottom: 0; left: 0; right: 0;
+      background: var(--secondary-bg);
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-around;
+      padding: 8px 4px 12px 4px;
+      z-index: 30;
+    }
+    .nav-btn {
+      background: none;
+      border: none;
+      color: var(--hint);
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      cursor: pointer;
+      flex: 1;
+    }
+    .nav-btn span.ico { font-size: 20px; }
+    .nav-btn.active { color: var(--accent); font-weight: 700; }
+
+    .loader {
+      text-align: center;
+      padding: 20px;
+      color: var(--hint);
+      font-size: 14px;
+    }
+    .muted { color: var(--hint); font-size: 13px; }
+    .row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  </style>
+</head>
+<body>
+
+  <div class="header">
+    <div class="header-title">🥙 ЇжLab <span id="cityLabel" class="muted" style="font-weight:400;"></span></div>
+    <div id="statusBadge" class="badge-free">Завантаження...</div>
+  </div>
+
+  <div class="container">
+    <!-- TAB 1: ПОШУК / ГЕНЕРАЦІЯ РЕЦЕПТА -->
+    <div id="tab-recipe" class="tab-view active">
+      <div class="card">
+        <div class="card-title">🍳 Новий рецепт або посилання</div>
+        <input type="text" id="recipeQuery" placeholder="Назва страви або посилання Instagram/TikTok/YT..." />
+        <select id="airfryerSelect">
+          <option value="">🍟 Без аерогриля / стандартне приготування</option>
+        </select>
+        <button class="btn" id="btnGenerate" onclick="generateRecipe()">✨ Створити рецепт</button>
+      </div>
+
+      <div id="recipeLoader" class="loader" style="display:none;">
+        ⏳ AI-шеф готує рецепт, рахує інгредієнти та шукає магазини твого міста...
+      </div>
+
+      <div id="activeRecipeCard" style="display:none;"></div>
+    </div>
+
+    <!-- TAB 2: УЛЮБЛЕНІ ТА КОЛЕКЦІЇ -->
+    <div id="tab-collections" class="tab-view">
+      <div class="row-between" style="margin-bottom: 10px;">
+        <h3 style="margin:0;">📁 Колекції та Рецепти</h3>
+        <button class="btn btn-sm" onclick="promptNewCollection()">➕ Папка</button>
+      </div>
+
+      <div id="collectionChips" class="chips-scroll"></div>
+
+      <div id="bulkActionsBar" class="card" style="display:none; padding: 10px 12px;">
+        <div class="row-between">
+          <span id="selectedCountText" style="font-size:13px; font-weight:600;">Обрано: 0</span>
+          <div style="display:flex; gap:6px;">
+            <button class="btn btn-sm btn-secondary" onclick="selectAllFavorites()">Обрати всі</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteSelectedFavorites()">🗑 Видалити обрані</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="favoritesList"></div>
+    </div>
+
+    <!-- TAB 3: СПИСОК ПОКУПОК ТА МАГАЗИНИ МІСТА -->
+    <div id="tab-shopping" class="tab-view">
+      <div class="card">
+        <div class="card-title">🛍️ Список покупок та магазини</div>
+        <p class="muted" id="shoppingCityHint">Оберіть або згенеруйте рецепт, щоб побачити продукти та прямі переходи на сайти супермаркетів вашого міста.</p>
+        <div id="cityStoresContainer" style="margin-top:8px;"></div>
+      </div>
+
+      <div id="shoppingListContent"></div>
+    </div>
+
+    <!-- TAB 4: ПРОФІЛЬ, АЕРОГРИЛІ ТА ПРЕМІУМ -->
+    <div id="tab-profile" class="tab-view">
+      <div class="card">
+        <div class="card-title">👤 Профіль та Місто</div>
+        <label class="muted">Ваше ім'я:</label>
+        <input type="text" id="profName" placeholder="Введіть ім'я" />
+        <label class="muted">Ваше місто (для підбору місцевих магазинів):</label>
+        <input type="text" id="profCity" placeholder="Наприклад: Запоріжжя, Київ, Львів..." />
+        <button class="btn" onclick="saveProfile()">💾 Зберегти профіль</button>
+      </div>
+
+      <div class="card">
+        <div class="row-between" style="margin-bottom:10px;">
+          <div class="card-title" style="margin:0;">🍟 Мої аерогрилі</div>
+          <button class="btn btn-sm" onclick="promptAddAirfryer()">➕ Додати</button>
+        </div>
+        <div id="airfryersList"></div>
+      </div>
+
+      <div class="card" id="premiumCard">
+        <div class="card-title">💎 ЇжLab Преміум</div>
+        <p class="muted" id="premiumDesc">Отримайте безліміт рецептів, безліміт колекцій та розумний список покупок із прямим переходом на сайти супермаркетів вашого міста!</p>
+        <div style="display:flex; flex-direction:column; gap:8px; margin-top:10px;">
+          <button class="btn" onclick="buyPremium('150')">⭐ 1 місяць — 150 Stars</button>
+          <button class="btn btn-secondary" onclick="buyPremium('1500')">🔥 1 рік — 1500 Stars</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="bottom-nav">
+    <button class="nav-btn active" onclick="switchTab('recipe', this)"><span class="ico">🍳</span>Рецепт</button>
+    <button class="nav-btn" onclick="switchTab('collections', this)"><span class="ico">📁</span>Колекції</button>
+    <button class="nav-btn" onclick="switchTab('shopping', this)"><span class="ico">🛍️</span>Покупки</button>
+    <button class="nav-btn" onclick="switchTab('profile', this)"><span class="ico">👤</span>Профіль</button>
+  </div>
+
+<script>
+  const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) {
+    tg.ready();
+    tg.expand();
+  }
+
+  const urlParams = new URLSearchParams(window.location.search);
+  const USER_ID = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id)
+    ? tg.initDataUnsafe.user.id
+    : parseInt(urlParams.get("user_id") || "0", 10);
+
+  let state = {
+    profile: { name: "", city: "" },
+    is_premium: false,
+    airfryers: [],
+    collections: [],
+    favorites: [],
+    city_stores: [],
+    activeCollectionId: "all",
+    selectedFavIds: new Set(),
+    currentRecipe: null
+  };
+
+  function switchTab(tabName, btnEl) {
+    document.querySelectorAll(".tab-view").forEach(el => el.classList.remove("active"));
+    document.querySelectorAll(".nav-btn").forEach(el => el.classList.remove("active"));
+    document.getElementById("tab-" + tabName).classList.add("active");
+    if (btnEl) btnEl.classList.add("active");
+  }
+
+  async function bootstrap() {
+    if (!USER_ID) {
+      document.getElementById("statusBadge").innerText = "Гість";
+      return;
+    }
+    try {
+      const resp = await fetch(`/api/bootstrap?user_id=${USER_ID}`);
+      const data = await resp.json();
+      state.profile = data.profile || { name: "", city: "" };
+      state.is_premium = !!data.is_premium;
+      state.airfryers = data.airfryers || [];
+      state.collections = data.collections || [];
+      state.favorites = data.favorites || [];
+      state.city_stores = data.city_stores || [];
+
+      renderAll();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  function renderAll() {
+    // Header & status
+    const badge = document.getElementById("statusBadge");
+    if (state.is_premium) {
+      badge.className = "badge-prem";
+      badge.innerText = "👑 Преміум";
+    } else {
+      badge.className = "badge-free";
+      badge.innerText = "Free (10/тиж)";
+    }
+    document.getElementById("cityLabel").innerText = state.profile.city ? `• ${state.profile.city}` : "";
+
+    // Profile inputs
+    document.getElementById("profName").value = state.profile.name || "";
+    document.getElementById("profCity").value = state.profile.city || "";
+
+    // Airfryer select & list
+    const afSelect = document.getElementById("airfryerSelect");
+    afSelect.innerHTML = `<option value="">🍟 Без аерогриля / стандартне приготування</option>`;
+    state.airfryers.forEach(af => {
+      afSelect.innerHTML += `<option value="${escapeHtml(af.model)}">🍟 ${escapeHtml(af.model)}</option>`;
+    });
+
+    const afList = document.getElementById("airfryersList");
+    if (!state.airfryers.length) {
+      afList.innerHTML = `<div class="muted">Немає збережених аерогрилів.</div>`;
+    } else {
+      afList.innerHTML = state.airfryers.map(af => `
+        <div class="ing-row">
+          <span class="ing-name">🍟 ${escapeHtml(af.model)}</span>
+          <button class="btn btn-sm btn-danger" onclick="deleteAirfryer(${af.id})">🗑</button>
+        </div>
+      `).join("");
+    }
+
+    // City stores preview
+    const storesDiv = document.getElementById("cityStoresContainer");
+    if (state.city_stores.length) {
+      storesDiv.innerHTML = `<div class="muted" style="margin-bottom:6px;">Магазини у місті <b>${escapeHtml(state.profile.city || "вашому")}</b>:</div>` +
+        state.city_stores.map(s => `<a class="store-chip" href="${s.search_url.replace('{q}', '')}" target="_blank">🛒 ${escapeHtml(s.name)} ↗</a>`).join("");
+    }
+
+    // Premium block
+    if (state.is_premium) {
+      document.getElementById("premiumDesc").innerHTML = "👑 <b>У вас активна підписка ЇжLab Преміум!</b> Безліміт рецептів, колекцій та розумний список покупок по магазинах вашого міста активовано.";
+    }
+
+    renderCollectionsAndFavorites();
+    renderShoppingList();
+  }
+
+  function renderCollectionsAndFavorites() {
+    const chipsDiv = document.getElementById("collectionChips");
+    let chipsHtml = `<div class="chip ${state.activeCollectionId === 'all' ? 'active' : ''}" onclick="setCollectionFilter('all')">Усі (${state.favorites.length})</div>`;
+    const generalCount = state.favorites.filter(f => !f.collection_id || f.collection_id === 0).length;
+    chipsHtml += `<div class="chip ${state.activeCollectionId === 0 ? 'active' : ''}" onclick="setCollectionFilter(0)">⭐ Загальні (${generalCount})</div>`;
+
+    state.collections.forEach(c => {
+      const cnt = state.favorites.filter(f => f.collection_id === c.id).length;
+      chipsHtml += `<div class="chip ${state.activeCollectionId === c.id ? 'active' : ''}" onclick="setCollectionFilter(${c.id})">📁 ${escapeHtml(c.name)} (${cnt})</div>`;
+    });
+    chipsDiv.innerHTML = chipsHtml;
+
+    const filtered = state.favorites.filter(f => {
+      if (state.activeCollectionId === "all") return true;
+      return (f.collection_id || 0) === state.activeCollectionId;
+    });
+
+    const bulkBar = document.getElementById("bulkActionsBar");
+    bulkBar.style.display = filtered.length > 0 ? "block" : "none";
+    document.getElementById("selectedCountText").innerText = `Обрано для видалення: ${state.selectedFavIds.size}`;
+
+    const listDiv = document.getElementById("favoritesList");
+    if (!filtered.length) {
+      listDiv.innerHTML = `<div class="card muted" style="text-align:center;">У цій категорії поки немає рецептів.</div>`;
+      return;
+    }
+
+    listDiv.innerHTML = filtered.map(fav => {
+      const checked = state.selectedFavIds.has(fav.id) ? "checked" : "";
+      let moveOptions = `<option value="0" ${fav.collection_id === 0 ? "selected" : ""}>⭐ Загальні</option>`;
+      state.collections.forEach(c => {
+        moveOptions += `<option value="${c.id}" ${fav.collection_id === c.id ? "selected" : ""}>📁 ${escapeHtml(c.name)}</option>`;
+      });
+
+      return `
+        <div class="fav-item">
+          <input type="checkbox" class="fav-checkbox" ${checked} onchange="toggleFavSelection(${fav.id}, this.checked)" />
+          <div style="flex:1;">
+            <div style="font-weight:700; font-size:15px; margin-bottom:6px;">${escapeHtml(fav.title)}</div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+              <button class="btn btn-sm" onclick="openSavedRecipe(${fav.id})">📖 Відкрити / Редагувати</button>
+              <select style="width:auto; padding:6px 10px; margin:0; font-size:12px;" onchange="moveFavorite(${fav.id}, this.value)">
+                ${moveOptions}
+              </select>
+              <button class="btn btn-sm btn-danger" onclick="deleteSingleFavorite(${fav.id})">🗑</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function setCollectionFilter(cid) {
+    state.activeCollectionId = cid;
+    state.selectedFavIds.clear();
+    renderCollectionsAndFavorites();
+  }
+
+  function toggleFavSelection(favId, isChecked) {
+    if (isChecked) state.selectedFavIds.add(favId);
+    else state.selectedFavIds.delete(favId);
+    document.getElementById("selectedCountText").innerText = `Обрано для видалення: ${state.selectedFavIds.size}`;
+  }
+
+  function selectAllFavorites() {
+    const filtered = state.favorites.filter(f => {
+      if (state.activeCollectionId === "all") return true;
+      return (f.collection_id || 0) === state.activeCollectionId;
+    });
+    if (state.selectedFavIds.size === filtered.length) {
+      state.selectedFavIds.clear();
+    } else {
+      filtered.forEach(f => state.selectedFavIds.add(f.id));
+    }
+    renderCollectionsAndFavorites();
+  }
+
+  async function deleteSelectedFavorites() {
+    if (!state.selectedFavIds.size) {
+      alert("Оберіть галочками рецепти, які бажаєте видалити.");
+      return;
+    }
+    const ids = Array.from(state.selectedFavIds);
+    const resp = await fetch("/api/favorites/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: USER_ID, fav_ids: ids })
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      state.favorites = data.favorites || [];
+      state.selectedFavIds.clear();
+      renderCollectionsAndFavorites();
+    }
+  }
+
+  async function deleteSingleFavorite(favId) {
+    const resp = await fetch("/api/favorites/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: USER_ID, fav_ids: [favId] })
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      state.favorites = data.favorites || [];
+      state.selectedFavIds.delete(favId);
+      renderCollectionsAndFavorites();
+    }
+  }
+
+  async function moveFavorite(favId, targetColId) {
+    const resp = await fetch("/api/favorites/move", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: USER_ID, fav_id: favId, collection_id: parseInt(targetColId, 10) })
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      state.favorites = data.favorites || [];
+      renderCollectionsAndFavorites();
+    }
+  }
+
+  async function promptNewCollection() {
+    const name = prompt("Введіть назву нової колекції (наприклад: Сніданки):");
+    if (!name || !name.trim()) return;
+    const resp = await fetch("/api/collections", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: USER_ID, action: "add", name: name.trim() })
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      state.collections = data.collections || [];
+      renderCollectionsAndFavorites();
+    } else {
+      alert(data.error || "Помилка створення колекції");
+    }
+  }
+
+  async function generateRecipe() {
+    const query = document.getElementById("recipeQuery").value.trim();
+    const airfryer = document.getElementById("airfryerSelect").value;
+    if (!query) {
+      alert("Введіть назву страви або посилання на рецепт!");
+      return;
+    }
+
+    const btn = document.getElementById("btnGenerate");
+    const loader = document.getElementById("recipeLoader");
+    btn.disabled = true;
+    loader.style.display = "block";
+
+    try {
+      const resp = await fetch("/api/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id: USER_ID, query, airfryer })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        alert(data.message || data.error || "Помилка генерації");
+        return;
+      }
+      state.currentRecipe = data.recipe;
+      renderActiveRecipe();
+      renderShoppingList();
+    } catch (e) {
+      alert("Помилка з'єднання з сервером");
+    } finally {
+      btn.disabled = false;
+      loader.style.display = "none";
+    }
+  }
+
+  function openSavedRecipe(favId) {
+    const found = state.favorites.find(f => f.id === favId);
+    if (!found) return;
+    if (found.data && found.data.title) {
+      state.currentRecipe = JSON.parse(JSON.stringify(found.data));
+    } else {
+      state.currentRecipe = {
+        title: found.title,
+        servings: 2,
+        chef_tip: "Збережений рецепт",
+        airfryer_mode: "",
+        ingredients: [],
+        steps: ["Відкрийте оригінал рецепта за посиланням нижче."],
+        image_url: "",
+        source_url: found.url || "",
+        is_premium: state.is_premium,
+        city: state.profile.city || ""
+      };
+    }
+    renderActiveRecipe();
+    renderShoppingList();
+    switchTab("recipe", document.querySelectorAll(".nav-btn")[0]);
+  }
+
+  function renderActiveRecipe() {
+    const card = document.getElementById("activeRecipeCard");
+    const r = state.currentRecipe;
+    if (!r) {
+      card.style.display = "none";
+      return;
+    }
+    card.style.display = "block";
+
+    const imgHtml = r.image_url ? `<img class="recipe-img" src="${escapeHtml(r.image_url)}" onerror="this.style.display='none'" />` : "";
+    const tipHtml = r.chef_tip ? `<div class="muted" style="margin-bottom:10px;">📝 <b>Порада шефа:</b> ${escapeHtml(r.chef_tip)}</div>` : "";
+    const afHtml = r.airfryer_mode ? `<div style="background:rgba(255,107,53,0.14); padding:10px; border-radius:10px; margin-bottom:12px; font-size:13px;">🍟 <b>Аерогриль:</b> ${escapeHtml(r.airfryer_mode)}</div>` : "";
+
+    const ingsHtml = (r.ingredients || []).map((ing, idx) => `
+      <div class="ing-row">
+        <span class="ing-name">${escapeHtml(ing.name)}</span>
+        <input type="number" step="any" class="ing-amount-input" value="${ing.amount}" onchange="updateIngredientAmount(${idx}, this.value)" />
+        <span class="ing-unit">${escapeHtml(ing.unit)}</span>
+        <button class="btn btn-sm btn-danger" onclick="removeIngredient(${idx})">✕</button>
+      </div>
+    `).join("");
+
+    const stepsHtml = (r.steps || []).map((st, idx) => `<div style="margin-bottom:8px; font-size:14px;"><b>${idx + 1}.</b> ${escapeHtml(st)}</div>`).join("");
+
+    let colOptions = `<option value="0">⭐ Загальні улюблені</option>`;
+    state.collections.forEach(c => {
+      colOptions += `<option value="${c.id}">📁 ${escapeHtml(c.name)}</option>`;
+    });
+
+    card.innerHTML = `
+      <div class="card">
+        ${imgHtml}
+        <div class="card-title" style="font-size:18px;">🍽️ ${escapeHtml(r.title)}</div>
+        ${tipHtml}
+        ${afHtml}
+
+        <div class="servings-bar">
+          <span style="font-size:14px; font-weight:600;">Кількість порцій:</span>
+          <div class="servings-controls">
+            <button class="circle-btn" onclick="scaleServings(-1)">−</button>
+            <span style="font-weight:700; min-width:24px; text-align:center;">${r.servings || 2}</span>
+            <button class="circle-btn" onclick="scaleServings(1)">+</button>
+          </div>
+        </div>
+
+        <div class="row-between" style="margin-bottom:6px;">
+          <span style="font-weight:700; font-size:15px;">🛒 Інгредієнти (можна змінювати):</span>
+          <button class="btn btn-sm btn-secondary" onclick="addCustomIngredient()">➕ Продукт</button>
+        </div>
+        <div style="margin-bottom:14px;">${ingsHtml || '<div class="muted">Список продуктів порожній</div>'}</div>
+
+        <div style="font-weight:700; font-size:15px; margin-bottom:8px;">👩‍🍳 Приготування:</div>
+        <div style="margin-bottom:14px;">${stepsHtml}</div>
+
+        <div style="display:flex; gap:8px; margin-bottom:8px;">
+          <select id="saveTargetCol" style="margin-bottom:0;">${colOptions}</select>
+          <button class="btn" style="width:auto; white-space:nowrap;" onclick="saveCurrentRecipe()">⭐ Зберегти</button>
+        </div>
+        <button class="btn btn-secondary" onclick="switchTab('shopping', document.querySelectorAll('.nav-btn')[2])">🛍️ Перейти до списку покупок</button>
+      </div>
+    `;
+  }
+
+  function scaleServings(delta) {
+    const r = state.currentRecipe;
+    if (!r) return;
+    const oldServings = r.servings || 2;
+    const newServings = Math.max(1, oldServings + delta);
+    const ratio = newServings / oldServings;
+    r.servings = newServings;
+    (r.ingredients || []).forEach(ing => {
+      const scaled = ing.amount * ratio;
+      ing.amount = Math.round(scaled * 10) / 10;
+    });
+    renderActiveRecipe();
+    renderShoppingList();
+  }
+
+  function updateIngredientAmount(idx, val) {
+    const num = parseFloat(val);
+    if (!isNaN(num) && num >= 0 && state.currentRecipe && state.currentRecipe.ingredients[idx]) {
+      state.currentRecipe.ingredients[idx].amount = num;
+      renderShoppingList();
+    }
+  }
+
+  function removeIngredient(idx) {
+    if (state.currentRecipe && state.currentRecipe.ingredients) {
+      state.currentRecipe.ingredients.splice(idx, 1);
+      renderActiveRecipe();
+      renderShoppingList();
+    }
+  }
+
+  function addCustomIngredient() {
+    if (!state.currentRecipe) return;
+    const name = prompt("Назва продукту:");
+    if (!name || !name.trim()) return;
+    const amount = parseFloat(prompt("Кількість (число):", "100") || "1") || 1;
+    const unit = prompt("Одиниця виміру (г, мл, шт.):", "г") || "г";
+    const defaultStore = state.city_stores.length ? state.city_stores[0] : { name: "Сільпо", search_url: "https://silpo.ua/search?find={q}" };
+    state.currentRecipe.ingredients.push({
+      name: name.trim(),
+      amount,
+      unit,
+      store: defaultStore.name,
+      store_url: defaultStore.search_url.replace("{q}", encodeURIComponent(name.trim())),
+      checked: false
+    });
+    renderActiveRecipe();
+    renderShoppingList();
+  }
+
+  async function saveCurrentRecipe() {
+    const r = state.currentRecipe;
+    if (!r) return;
+    const colId = parseInt(document.getElementById("saveTargetCol").value || "0", 10);
+    const resp = await fetch("/api/favorites/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user_id: USER_ID,
+        title: r.title,
+        url: r.source_url || "",
+        collection_id: colId,
+        recipe_data: r
+      })
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      state.favorites = data.favorites || [];
+      renderCollectionsAndFavorites();
+      alert("✅ Рецепт збережено!");
+    }
+  }
+
+  function renderShoppingList() {
+    const container = document.getElementById("shoppingListContent");
+    const r = state.currentRecipe;
+    if (!state.is_premium) {
+      container.innerHTML = `
+        <div class="card">
+          <div class="card-title">🔒 Функція ЇжLab Преміум</div>
+          <p class="muted">Розумний список покупок із прямим переходом на сайти супермаркетів вашого міста (${escapeHtml(state.profile.city || "Сільпо, АТБ, VARUS")}) доступний у Преміум-версії.</p>
+          <button class="btn" onclick="switchTab('profile', document.querySelectorAll('.nav-btn')[3])">💎 Відкрити Преміум</button>
+        </div>
+      `;
+      return;
+    }
+
+    if (!r || !r.ingredients || !r.ingredients.length) {
+      container.innerHTML = `<div class="card muted">Створіть або відкрийте рецепт у вкладці «🍳 Рецепт», щоб сформувати список покупок.</div>`;
+      return;
+    }
+
+    const rows = r.ingredients.map((ing, idx) => {
+      // Генеруємо кнопки переходу на сайти всіх доступних магазинів саме цього міста
+      const storeButtons = state.city_stores.map(st => {
+        const link = st.search_url.replace("{q}", encodeURIComponent(ing.name));
+        return `<a class="store-chip" href="${link}" target="_blank">🛒 ${escapeHtml(st.name)} ↗</a>`;
+      }).join("");
+
+      return `
+        <div class="card" style="padding:12px; margin-bottom:10px;">
+          <div class="row-between">
+            <label style="display:flex; align-items:center; gap:8px; font-weight:600; font-size:15px;">
+              <input type="checkbox" class="fav-checkbox" ${ing.checked ? "checked" : ""} onchange="toggleShoppingItem(${idx}, this.checked)" />
+              <span style="${ing.checked ? 'text-decoration:line-through; opacity:0.6;' : ''}">${escapeHtml(ing.name)} — ${ing.amount} ${escapeHtml(ing.unit)}</span>
+            </label>
+          </div>
+          <div style="margin-top:8px;">${storeButtons}</div>
+        </div>
+      `;
+    }).join("");
+
+    container.innerHTML = `
+      <div style="font-weight:700; margin-bottom:10px;">Продукти для: ${escapeHtml(r.title)}</div>
+      ${rows}
+    `;
+  }
+
+  function toggleShoppingItem(idx, checked) {
+    if (state.currentRecipe && state.currentRecipe.ingredients[idx]) {
+      state.currentRecipe.ingredients[idx].checked = checked;
+      renderShoppingList();
+    }
+  }
+
+  async function saveProfile() {
+    const name = document.getElementById("profName").value.trim();
+    const city = document.getElementById("profCity").value.trim();
+    const resp = await fetch("/api/profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: USER_ID, name, city })
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      state.profile = data.profile;
+      state.city_stores = data.city_stores || [];
+      renderAll();
+      alert("✅ Профіль та магазини вашого міста оновлено!");
+    }
+  }
+
+  async function promptAddAirfryer() {
+    const model = prompt("Введіть назву та модель аерогриля (наприклад: Philips NA221/00):");
+    if (!model || !model.trim()) return;
+    const resp = await fetch("/api/airfryers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: USER_ID, action: "add", model: model.trim() })
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      state.airfryers = data.airfryers || [];
+      renderAll();
+    }
+  }
+
+  async function deleteAirfryer(id) {
+    const resp = await fetch("/api/airfryers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: USER_ID, action: "delete", id })
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      state.airfryers = data.airfryers || [];
+      renderAll();
+    }
+  }
+
+  async function buyPremium(plan) {
+    const resp = await fetch("/api/premium/invoice", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: USER_ID, plan })
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      alert("💎 Рахунок на оплату Telegram Stars надіслано вам у чат бота!");
+      if (tg) tg.close();
+    }
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  bootstrap();
+</script>
+</body>
+</html>

@@ -272,6 +272,8 @@ def activate_user_premium(user_id: int, days: int = 30):
 
 
 def db_add_airfryer(user_id: int, model_name: str):
+    if not is_user_premium(user_id):
+        return None
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute("INSERT INTO user_appliances (user_id, airfryer_model) VALUES (?, ?)", (user_id, model_name.strip()))
@@ -750,28 +752,28 @@ def resolve_city_stores(city: str):
             "cities": ["київ", "запоріжжя", "дніпро", "кривий ріг", "кам'янське", "нікополь", "павлоград", "бровари", "вишгород"]
         },
         {
-            "name": "Ашан",
-            "search_url": "https://auchan.ua/ua/catalogsearch/result/?q={q}",
+            "name": "Ашан (Zakaz)",
+            "search_url": "https://auchan.zakaz.ua/uk/search/?q={q}",
             "cities": ["київ", "запоріжжя", "дніпро", "львів", "одеса", "харків", "кривий ріг", "житомир", "чернівці"]
         },
         {
-            "name": "NOVUS",
-            "search_url": "https://novus.online/search?text={q}",
+            "name": "NOVUS (Zakaz)",
+            "search_url": "https://novus.zakaz.ua/uk/search/?q={q}",
             "cities": ["київ", "бровари", "ірпінь", "буча", "вишневе", "бориспіль", "рівне", "тернопіль", "житомир", "миколаїв"]
         },
         {
-            "name": "METRO",
+            "name": "METRO (Zakaz)",
             "search_url": "https://metro.zakaz.ua/uk/search/?q={q}",
             "cities": ["київ", "запоріжжя", "дніпро", "львів", "одеса", "харків", "вінниця", "полтава", "житомир", "рівне", "івано-франківськ", "чернівці", "кривий ріг", "миколаїв"]
         },
         {
             "name": "Рукавичка",
-            "search_url": "https://rukavychka.ua/?s={q}",
+            "search_url": "https://rukavychka.ua/?s={q}&post_type=product",
             "cities": ["львів", "івано-франківськ", "тернопіль", "луцьк", "рівне", "хмельницький", "ужгород"]
         },
         {
-            "name": "Таврія В",
-            "search_url": "https://www.tavriav.ua/catalog/search/?query={q}",
+            "name": "Таврія В (Zakaz)",
+            "search_url": "https://tavriav.zakaz.ua/uk/search/?q={q}",
             "cities": ["одеса", "миколаїв", "херсон", "харків", "хмельницький", "чорноморськ", "ізмаїл"]
         },
         {
@@ -786,11 +788,11 @@ def resolve_city_stores(city: str):
         }
     ]
     if not c:
-        return [s for s in stores_catalog if s["name"] in ("Сільпо", "АТБ-Маркет")]
+        return [s for s in stores_catalog if s["name"] in ("Сільпо", "АТБ-Маркет", "VARUS")]
 
     matched = [s for s in stores_catalog if any(city_item in c or c in city_item for city_item in s["cities"])]
     if not matched:
-        return [s for s in stores_catalog if s["name"] in ("Сільпо", "АТБ-Маркет")]
+        return [s for s in stores_catalog if s["name"] in ("Сільпо", "АТБ-Маркет", "VARUS")]
     return matched
 
 
@@ -864,18 +866,20 @@ async def generate_structured_recipe(user_id: int, user_text: str, selected_airf
         '  "servings": 2,\n'
         '  "chef_tip": "Коротка порада від шефа (1 речення)",\n'
         '  "airfryer_mode": "",\n'
-        '  "kbzhu": "265 ккал (Б: 24г, Ж: 9г, В: 22г)",\n'
+        '  "kbzhu_portion": {"kcal": 265, "p": 24, "f": 9, "c": 22},\n'
+        '  "kbzhu_100g": {"kcal": 145, "p": 13, "f": 5, "c": 12},\n'
         '  "ingredients": [\n'
-        '    {"name": "Назва продукту", "amount": 400, "unit": "г", "store": "Назва магазину з доступних у місті"}\n'
+        '    {"name": "Назва продукту", "emoji": "🥩", "amount": 400, "unit": "г", "kcal_100g": 165, "p_100g": 31, "f_100g": 3.6, "c_100g": 0, "store": "Назва магазину"}\n'
         "  ],\n"
         '  "steps": [\n'
         '    "Крок 1...",\n'
         '    "Крок 2..."\n'
         "  ]\n"
         "}\n"
-        "У полі kbzhu обов'язково розрахуй орієнтовне КБЖВ на 1 порцію у форматі 'XXX ккал (Б: XXг, Ж: XXг, В: XXг)'. "
-        "У полі amount вказуй числове значення (наприклад 400, 2, 0.5), у полі unit — одиницю виміру ('г', 'мл', 'шт.', 'ст. л.', 'ч. л.'). "
-        f"У полі store обирай ТІЛЬКИ магазини зі списку доступних у місті ({store_names_str})."
+        "Правила для JSON:\n"
+        "- kbzhu_portion та kbzhu_100g — об'єкти з числами (калорії kcal, білки p, жири f, вуглеводи c) на 1 порцію та на 100 г готової страви.\n"
+        "- Для кожного інгредієнта вкажи релевантне емодзі (emoji, наприклад 🥕, 🍗, 🍚, 🧅, 🧀, 🥚), базову назву продукту українською (без зайвих слів, щоб легко шукалось у супермаркеті), числове amount, unit ('г', 'мл', 'шт.', 'ст. л.', 'ч. л.'), а також точні КБЖВ цього продукту на 100 г (kcal_100g, p_100g, f_100g, c_100g).\n"
+        f"- У полі store обирай ТІЛЬКИ магазини зі списку доступних у місті ({store_names_str}), надаючи перевагу Сільпо, АТБ-Маркет та VARUS."
     )
 
     raw_resp = await asyncio.to_thread(generate_with_fallback, prompt, wants_airfryer)
@@ -900,6 +904,7 @@ async def generate_structured_recipe(user_id: int, user_text: str, selected_airf
     enriched_ingredients = []
     for ing in recipe_obj.get("ingredients", []):
         ing_name = str(ing.get("name", "")).strip()
+        ing_emoji = str(ing.get("emoji", "🥗") or "🥗").strip()
         try:
             ing_amount = float(ing.get("amount", 1))
         except Exception:
@@ -916,22 +921,42 @@ async def generate_structured_recipe(user_id: int, user_text: str, selected_airf
         store_url = matched_store["search_url"].format(q=quote(ing_name))
         enriched_ingredients.append({
             "name": ing_name,
+            "emoji": ing_emoji,
             "amount": ing_amount,
             "unit": ing_unit,
+            "kcal_100g": round(float(ing.get("kcal_100g", 0) or 0), 1),
+            "p_100g": round(float(ing.get("p_100g", 0) or 0), 1),
+            "f_100g": round(float(ing.get("f_100g", 0) or 0), 1),
+            "c_100g": round(float(ing.get("c_100g", 0) or 0), 1),
             "store": matched_store["name"],
             "store_url": store_url,
             "checked": False
         })
 
     af_mode_val = str(recipe_obj.get("airfryer_mode", "") or "").strip() if wants_airfryer else ""
-    kbzhu_val = str(recipe_obj.get("kbzhu", "") or "").strip()
+
+    kp = recipe_obj.get("kbzhu_portion") or {}
+    k100 = recipe_obj.get("kbzhu_100g") or {}
+    kbzhu_portion = {
+        "kcal": round(float(kp.get("kcal", 0) or 0)),
+        "p": round(float(kp.get("p", 0) or 0), 1),
+        "f": round(float(kp.get("f", 0) or 0), 1),
+        "c": round(float(kp.get("c", 0) or 0), 1),
+    }
+    kbzhu_100g = {
+        "kcal": round(float(k100.get("kcal", 0) or 0)),
+        "p": round(float(k100.get("p", 0) or 0), 1),
+        "f": round(float(k100.get("f", 0) or 0), 1),
+        "c": round(float(k100.get("c", 0) or 0), 1),
+    }
 
     return {
         "title": title,
         "servings": int(recipe_obj.get("servings", 2) or 2),
         "chef_tip": recipe_obj.get("chef_tip", ""),
         "airfryer_mode": af_mode_val,
-        "kbzhu": kbzhu_val,
+        "kbzhu_portion": kbzhu_portion,
+        "kbzhu_100g": kbzhu_100g,
         "ingredients": enriched_ingredients,
         "steps": recipe_obj.get("steps", []),
         "image_url": page_image,
@@ -959,15 +984,24 @@ def format_recipe_markdown(recipe_data: dict) -> str:
     lines.append("🛒 **Інгредієнти:**")
     for ing in recipe_data.get("ingredients", []):
         amt = int(ing["amount"]) if float(ing["amount"]).is_integer() else ing["amount"]
-        lines.append(f"• {ing['name']} — {amt} {ing['unit']}")
+        em = ing.get("emoji", "•")
+        lines.append(f"{em} {ing['name']} — {amt} {ing['unit']}")
     lines.append("")
 
     lines.append("👩‍🍳 **Приготування:**")
     for idx, step in enumerate(recipe_data.get("steps", []), 1):
         lines.append(f"{idx}. {step}")
 
-    if recipe_data.get("kbzhu"):
-        lines.append(f"\n🔥 **КБЖВ порції (орієнтовно):** {recipe_data['kbzhu']}")
+    kp = recipe_data.get("kbzhu_portion") or {}
+    k100 = recipe_data.get("kbzhu_100g") or {}
+    if kp.get("kcal"):
+        lines.append(
+            f"\n🔥 **КБЖВ на порцію:** {kp['kcal']} ккал (🥩 Б: {kp['p']}г, 🥑 Ж: {kp['f']}г, 🌾 В: {kp['c']}г)"
+        )
+    if k100.get("kcal"):
+        lines.append(
+            f"⚖️ **КБЖВ на 100 г:** {k100['kcal']} ккал (🥩 Б: {k100['p']}г, 🥑 Ж: {k100['f']}г, 🌾 В: {k100['c']}г)"
+        )
 
     return "\n".join(lines)
 
@@ -980,7 +1014,8 @@ def format_shopping_list_markdown(recipe_data: dict) -> str:
     ]
     for ing in recipe_data.get("ingredients", []):
         amt = int(ing["amount"]) if float(ing["amount"]).is_integer() else ing["amount"]
-        lines.append(f"• [{ing['name']} ({amt} {ing['unit']}) — {ing['store']}]({ing['store_url']})")
+        em = ing.get("emoji", "•")
+        lines.append(f"{em} [{ing['name']} ({amt} {ing['unit']}) — {ing['store']}]({ing['store_url']})")
 
     stores = recipe_data.get("city_stores", [])
     if stores:
@@ -1007,9 +1042,9 @@ async def send_welcome_menu(message: types.Message, user_id: int):
         f"📍 Твоє місто: {user_city}\n\n"
         "Твій персональний AI-шеф для найкращих рецептів та аерогрилів!\n\n"
         "🔥 Що є всередині бота та Mini App:\n"
-        "• 📱 Внутрішній додаток ЇжLab — зручний каталог, редактор кількості інгредієнтів та вибіркове керування рецептами.\n"
-        "• 🛍️ Список покупок (окремою кнопкою під рецептом) — перехід на сайти магазинів саме вашого міста (Сільпо, АТБ, VARUS тощо).\n"
-        "• 🍟 Мульти-аерогриль — вмикається лише для страв в аерогрилі або за вашим запитом.\n"
+        "• 📱 Внутрішній додаток ЇжLab — створення рецептів вручну або через AI, автоматичний перерахунок КБЖВ (на порцію та 100 г) і список покупок.\n"
+        "• 🛍️ Список покупок (окремою кнопкою під рецептом) — перехід на сайти магазинів вашого міста (Сільпо, АТБ, VARUS тощо).\n"
+        "• 🍟 Мульти-аерогриль (Преміум) — збереження моделей ваших мультипечей і точний підбір температур.\n"
         "• 📁 Колекції рецептів — перенесення зі «Загальних» у власні папки."
     )
 
@@ -1132,10 +1167,10 @@ async def cmd_help(message: types.Message):
     is_prem = is_user_premium(user_id)
     await message.answer(
         "📖 **Довідка по роботі з ЇжLab:**\n\n"
-        "1️⃣ **Mini App («📱 Відкрити ЇжLab App»):** Повноцінний додаток всередині Telegram, де можна змінювати кількість порцій/продуктів, вибірково видаляти й додавати рецепти та переходити на сайти магазинів вашого міста.\n"
+        "1️⃣ **Mini App («📱 Відкрити ЇжLab App»):** Додаток всередині Telegram, де можна створювати рецепти через AI або додавати власні вручну, змінювати вагу продуктів із миттєвим перерахунком КБЖВ та купувати інгредієнти в магазинах вашого міста.\n"
         "2️⃣ **Рецепти в чаті:** Надішліть посилання на соцмережу (Instagram, TikTok, YouTube) або назву страви.\n"
         "3️⃣ **Список покупок:** Натисніть кнопку «🛍️ Список покупок» під рецептом, щоб отримати прямі посилання на товари у магазинах вашого міста.\n"
-        "4️⃣ **Аерогриль:** Якщо хочете приготувати звичайну страву в аерогрилі — вкажіть це в запиті або натисніть «🍟 Адаптувати під аерогриль» під рецептом.",
+        "4️⃣ **Мої аерогрилі (Преміум):** Додавайте моделі своїх мультипечей у вкладці «🍟 Мої аерогрилі» для точного підбору режимів.",
         reply_markup=get_main_keyboard(is_prem),
         parse_mode="Markdown"
     )
@@ -1160,7 +1195,7 @@ async def cmd_premium(message: types.Message):
         await message.answer(
             f"👑 **У вас активна підписка ЇжLab Преміум!**\n\n"
             f"⏳ Термін дії до: **{exp_str}**\n\n"
-            "Вам доступні безліміт рецептів, безліміт колекцій, окремий список покупок із переходом на сайти магазинів вашого міста та підбір режимів аерогрилів!",
+            "Вам доступні безліміт рецептів, безліміт колекцій, окремий список покупок із переходом на сайти магазинів вашого міста та додавання власних моделей аерогрилів!",
             reply_markup=get_main_keyboard(True),
             parse_mode="Markdown"
         )
@@ -1176,8 +1211,8 @@ async def cmd_premium(message: types.Message):
         "Отримайте максимум можливостей:\n"
         "• ♾️ **Безліміт рецептів** (без ліміту в 10 рецептів на тиждень)\n"
         "• 🛍️ **Розумний список покупок** із прямим переходом на сайти супермаркетів вашого міста\n"
-        "• 📁 **Безліміт колекцій** (більше ніж 3 папки)\n"
-        "• 🍟 **Мульти-аерогриль** та розширені рекомендації\n\n"
+        "• 🍟 **Мої аерогрилі** — збереження моделей ваших мультипечей та адаптація під них\n"
+        "• 📁 **Безліміт колекцій** (більше ніж 3 папки)\n\n"
         "Оберіть зручний тариф:",
         reply_markup=builder.as_markup(),
         parse_mode="Markdown"
@@ -1190,7 +1225,7 @@ async def cb_buy_prem(callback: types.CallbackQuery):
     if callback.data == "buy_prem_150":
         prices = [LabeledPrice(label="ЇжLab Преміум (1 місяць)", amount=150)]
         payload = "premium_monthly_150"
-        desc = "Підписка на 1 місяць: безліміт рецептів, колекцій та список покупок"
+        desc = "Підписка на 1 місяць: безліміт рецептів, колекцій, аерогрилів та список покупок"
     else:
         prices = [LabeledPrice(label="ЇжLab Преміум (1 рік)", amount=1500)]
         payload = "premium_yearly_1500"
@@ -1223,7 +1258,7 @@ async def successful_payment_handler(message: types.Message):
     await message.answer(
         "🎉 **Вітаємо! Оплата пройшла успішно!**\n\n"
         "Ваша підписка **ЇжLab Преміум** активована! 👑\n"
-        "Тепер вам доступний безліміт рецептів, колекцій та список покупок із переходом у магазини.",
+        "Тепер вам доступний безліміт рецептів, колекцій, збереження аерогрилів та список покупок із переходом у магазини.",
         reply_markup=get_main_keyboard(is_prem=True),
         parse_mode="Markdown"
     )
@@ -1236,6 +1271,19 @@ async def cmd_airfryers(message: types.Message):
     clear_all_waiting_states(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
+        return
+
+    if not is_user_premium(user_id):
+        builder = InlineKeyboardBuilder()
+        builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
+        builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
+        builder.adjust(1)
+        await message.answer(
+            "💎 **Додавання власних моделей аерогрилів доступне лише у ЇжLab Преміум!**\n\n"
+            "Підключіть Преміум, щоб зберігати моделі ваших мультипечей та отримувати точні режими температури й часу під кожну з них:",
+            reply_markup=builder.as_markup(),
+            parse_mode="Markdown"
+        )
         return
 
     fryers = db_get_airfryers(user_id)
@@ -1257,6 +1305,19 @@ async def cmd_airfryers(message: types.Message):
 async def cb_add_airfryer_prompt(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     clear_all_waiting_states(user_id)
+    if not is_user_premium(user_id):
+        builder = InlineKeyboardBuilder()
+        builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
+        builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
+        builder.adjust(1)
+        await callback.message.answer(
+            "💎 **Додавання аерогрилів доступне лише у ЇжLab Преміум!**",
+            reply_markup=builder.as_markup(),
+            parse_mode="Markdown"
+        )
+        await callback.answer()
+        return
+
     WAITING_FOR_AIRFRYER.add(user_id)
     builder = InlineKeyboardBuilder()
     builder.button(text="❌ Скасувати", callback_data="cancel_af_input")
@@ -1420,7 +1481,7 @@ async def cb_buy_prem_prompt(callback: types.CallbackQuery):
     builder.adjust(1)
     await callback.message.answer(
         "💎 **Функція доступна у ЇжLab Преміум!**\n\n"
-        "Хочете підключити Преміум, щоб отримати розумний список покупок по магазинах вашого міста, безліміт рецептів та колекцій?",
+        "Хочете підключити Преміум, щоб отримати розумний список покупок по магазинах вашого міста, безліміт рецептів, аерогрилів та колекцій?",
         reply_markup=builder.as_markup(),
         parse_mode="Markdown"
     )
@@ -1471,7 +1532,7 @@ async def cb_adapt_airfryer(callback: types.CallbackQuery):
         return
 
     title = recipe_info["title"]
-    fryers = db_get_airfryers(user_id)
+    fryers = db_get_airfryers(user_id) if is_user_premium(user_id) else []
     if len(fryers) > 1:
         PENDING_RECIPE_REQUESTS[user_id] = f"{title} в аерогрилі"
         builder = InlineKeyboardBuilder()
@@ -1726,12 +1787,14 @@ async def handle_message(message: types.Message):
 
     if user_id in WAITING_FOR_AIRFRYER:
         WAITING_FOR_AIRFRYER.discard(user_id)
+        if not is_user_premium(user_id):
+            await message.answer("💎 Додавання аерогрилів доступне лише у ЇжLab Преміум!", reply_markup=get_main_keyboard(False))
+            return
         db_add_airfryer(user_id, user_text)
-        is_prem = is_user_premium(user_id)
         fryers_count = len(db_get_airfryers(user_id))
         await message.answer(
             f"✅ Аерогриль успішно додано! (Всього збережено: {fryers_count}) 🍟",
-            reply_markup=get_main_keyboard(is_prem)
+            reply_markup=get_main_keyboard(True)
         )
         return
 
@@ -1767,7 +1830,7 @@ async def handle_message(message: types.Message):
         )
         return
 
-    airfryers = db_get_airfryers(user_id)
+    airfryers = db_get_airfryers(user_id) if is_user_premium(user_id) else []
     needs_airfryer_check = has_airfryer_mention(user_text)
 
     if needs_airfryer_check and len(airfryers) > 1:
@@ -1820,7 +1883,7 @@ async def api_bootstrap(request):
 
     profile = get_user_profile(user_id)
     is_prem = is_user_premium(user_id)
-    airfryers = db_get_airfryers(user_id)
+    airfryers = db_get_airfryers(user_id) if is_prem else []
     collections = db_get_collections(user_id)
     favorites = db_get_favorites(user_id, collection_id=None)
     weekly_used = get_weekly_usage(user_id)
@@ -1845,7 +1908,9 @@ async def api_generate_recipe(request):
     query = str(body.get("query", "")).strip()
     airfryer = str(body.get("airfryer", "")).strip()
 
-    if not user_id or not query:
+    if not user_id:
+        return web.json_response({"error": "Відкрийте додаток безпосередньо через кнопку в Telegram боті"}, status=400)
+    if not query:
         return web.json_response({"error": "Вкажіть запит або посилання"}, status=400)
 
     if not check_and_increment_recipe_limit(user_id):
@@ -1858,13 +1923,110 @@ async def api_generate_recipe(request):
         recipe_data = await generate_structured_recipe(
             user_id,
             query,
-            selected_airfryer=airfryer,
+            selected_airfryer=airfryer if is_user_premium(user_id) else "",
             force_airfryer=bool(airfryer) or has_airfryer_mention(query)
         )
         return web.json_response({"recipe": recipe_data})
     except Exception as e:
         logging.error("API generate error: %s", e)
         return web.json_response({"error": str(e)}, status=500)
+
+
+async def api_calculate_manual_recipe(request):
+    body = await request.json()
+    user_id = int(body.get("user_id", 0))
+    title = str(body.get("title", "")).strip()
+    servings = max(1, int(body.get("servings", 2) or 2))
+    raw_ingredients = body.get("ingredients", [])
+    steps = [str(s).strip() for s in body.get("steps", []) if str(s).strip()]
+
+    if not user_id or not title or not raw_ingredients:
+        return web.json_response({"error": "Заповніть назву страви та хоча б один продукт"}, status=400)
+
+    profile = get_user_profile(user_id)
+    user_city = profile.get("city", "").strip()
+    city_stores = resolve_city_stores(user_city)
+    default_store = city_stores[0] if city_stores else {"name": "Сільпо", "search_url": "https://silpo.ua/search?find={q}"}
+
+    ing_lines = "\n".join([f"- {i.get('name')} ({i.get('amount')} {i.get('unit')})" for i in raw_ingredients])
+    prompt = (
+        f"Користувач вручну ввів рецепт страви '{title}' на {servings} порц. з такими інгредієнтами:\n"
+        f"{ing_lines}\n"
+        "Поверни ВИКЛЮЧНО валідний JSON (без ```json) українською мовою:\n"
+        "{\n"
+        '  "kbzhu_portion": {"kcal": 0, "p": 0, "f": 0, "c": 0},\n'
+        '  "kbzhu_100g": {"kcal": 0, "p": 0, "f": 0, "c": 0},\n'
+        '  "ingredients": [\n'
+        '    {"name": "Назва продукту", "emoji": "🥕", "kcal_100g": 0, "p_100g": 0, "f_100g": 0, "c_100g": 0}\n'
+        "  ]\n"
+        "}\n"
+        "Розрахуй точні КБЖВ кожного продукту на 100 г (kcal_100g, p_100g, f_100g, c_100g), підбери релевантне емодзі (emoji) до кожного продукту, "
+        "а також порахуй сумарні КБЖВ на 1 порцію (kbzhu_portion) та на 100 г готової страви (kbzhu_100g)."
+    )
+
+    ai_meta = {}
+    try:
+        raw_resp = await asyncio.to_thread(generate_with_fallback, prompt, False)
+        cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_resp.strip(), flags=re.I)
+        ai_meta = json.loads(cleaned_json)
+    except Exception as e:
+        logging.warning("Помилка AI-розрахунку ручного рецепта: %s", e)
+
+    ai_ings = ai_meta.get("ingredients", [])
+    enriched_ingredients = []
+    for idx, ing in enumerate(raw_ingredients):
+        ing_name = str(ing.get("name", "")).strip()
+        try:
+            ing_amount = float(ing.get("amount", 100))
+        except Exception:
+            ing_amount = 100.0
+        ing_unit = str(ing.get("unit", "г")).strip()
+        meta_item = ai_ings[idx] if idx < len(ai_ings) else {}
+        store_obj = city_stores[idx % len(city_stores)] if city_stores else default_store
+
+        enriched_ingredients.append({
+            "name": ing_name,
+            "emoji": str(meta_item.get("emoji", "🥗") or "🥗").strip(),
+            "amount": ing_amount,
+            "unit": ing_unit,
+            "kcal_100g": round(float(meta_item.get("kcal_100g", 0) or 0), 1),
+            "p_100g": round(float(meta_item.get("p_100g", 0) or 0), 1),
+            "f_100g": round(float(meta_item.get("f_100g", 0) or 0), 1),
+            "c_100g": round(float(meta_item.get("c_100g", 0) or 0), 1),
+            "store": store_obj["name"],
+            "store_url": store_obj["search_url"].format(q=quote(ing_name)),
+            "checked": False
+        })
+
+    kp = ai_meta.get("kbzhu_portion") or {}
+    k100 = ai_meta.get("kbzhu_100g") or {}
+    recipe_data = {
+        "title": title,
+        "servings": servings,
+        "chef_tip": "Авторський домашній рецепт",
+        "airfryer_mode": "",
+        "kbzhu_portion": {
+            "kcal": round(float(kp.get("kcal", 0) or 0)),
+            "p": round(float(kp.get("p", 0) or 0), 1),
+            "f": round(float(kp.get("f", 0) or 0), 1),
+            "c": round(float(kp.get("c", 0) or 0), 1),
+        },
+        "kbzhu_100g": {
+            "kcal": round(float(k100.get("kcal", 0) or 0)),
+            "p": round(float(k100.get("p", 0) or 0), 1),
+            "f": round(float(k100.get("f", 0) or 0), 1),
+            "c": round(float(k100.get("c", 0) or 0), 1),
+        },
+        "ingredients": enriched_ingredients,
+        "steps": steps or ["Підготувати інгредієнти та приготувати за власним смаком."],
+        "image_url": "",
+        "source_url": "",
+        "is_fallback": False,
+        "city": user_city,
+        "city_stores": [{"name": s["name"], "url": s["search_url"].format(q=quote(title))} for s in city_stores],
+        "is_premium": is_user_premium(user_id)
+    }
+    return web.json_response({"recipe": recipe_data})
 
 
 async def api_save_favorite(request):
@@ -1924,6 +2086,8 @@ async def api_collections(request):
 async def api_airfryers(request):
     body = await request.json()
     user_id = int(body.get("user_id", 0))
+    if not is_user_premium(user_id):
+        return web.json_response({"error": "Додавання аерогрилів доступне лише у ЇжLab Преміум!"}, status=403)
     action = body.get("action", "add")
     if action == "add":
         model = str(body.get("model", "")).strip()
@@ -1966,7 +2130,7 @@ async def api_send_prem_invoice(request):
     else:
         prices = [LabeledPrice(label="ЇжLab Преміум (1 місяць)", amount=150)]
         payload = "premium_monthly_150"
-        desc = "Підписка на 1 місяць: безліміт рецептів, колекцій та список покупок"
+        desc = "Підписка на 1 місяць: безліміт рецептів, колекцій, аерогрилів та список покупок"
 
     await bot.send_invoice(
         chat_id=user_id,
@@ -1985,6 +2149,7 @@ async def start_web_server():
     app.router.add_get("/webapp", serve_webapp)
     app.router.add_get("/api/bootstrap", api_bootstrap)
     app.router.add_post("/api/generate", api_generate_recipe)
+    app.router.add_post("/api/manual_recipe", api_calculate_manual_recipe)
     app.router.add_post("/api/favorites/save", api_save_favorite)
     app.router.add_post("/api/favorites/delete", api_delete_favorites)
     app.router.add_post("/api/favorites/move", api_move_favorite)

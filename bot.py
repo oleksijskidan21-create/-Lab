@@ -22,12 +22,11 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from google import genai
 from google.genai import types as genai_types
 
-TOKEN = os.getenv("TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-SECRET_PASSWORD = os.getenv("SECRET_PASSWORD")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+TOKEN = os.getenv("TOKEN", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+SECRET_PASSWORD = os.getenv("SECRET_PASSWORD", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or "0")
 
-# Автоматичне визначення домену Railway та очищення від випадкових пробілів
 RAILWAY_DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
 DEFAULT_WEBAPP_URL = f"https://{RAILWAY_DOMAIN}/webapp" if RAILWAY_DOMAIN else ""
 WEBAPP_URL = os.getenv("WEBAPP_URL", DEFAULT_WEBAPP_URL).strip()
@@ -75,6 +74,21 @@ def get_main_keyboard(is_prem: bool = False):
         resize_keyboard=True,
         input_field_placeholder="Надішли посилання на рецепт або назву страви..."
     )
+
+
+def get_cancel_keyboard(callback_data: str = "cancel_any_input"):
+    builder = InlineKeyboardBuilder()
+    builder.button(text="❌ Скасувати", callback_data=callback_data)
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def clear_all_waiting_states(user_id: int):
+    WAITING_FOR_AIRFRYER.discard(user_id)
+    WAITING_FOR_COLLECTION_NAME.discard(user_id)
+    WAITING_FOR_ONBOARDING_NAME.discard(user_id)
+    WAITING_FOR_ONBOARDING_CITY.discard(user_id)
+    WAITING_FOR_CITY_UPDATE.discard(user_id)
 
 
 def init_db():
@@ -497,11 +511,13 @@ def extract_slug_hint(url: str) -> str:
 
 
 def generate_with_fallback(contents, use_search: bool = False) -> str:
+    if not ai_client:
+        raise RuntimeError("Не вказано GEMINI_API_KEY у змінних середовища Railway.")
+
     preferred_models = [
-        "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite-preview",
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
+        "gemini-3-flash-preview",
         "gemini-2.5-pro",
     ]
     last_error = None
@@ -526,6 +542,7 @@ def generate_with_fallback(contents, use_search: bool = False) -> str:
             if response and response.text:
                 return response.text
         except Exception as e:
+            last_error = e
             if config:
                 try:
                     response = ai_client.models.generate_content(model=model_name, contents=contents)
@@ -533,8 +550,6 @@ def generate_with_fallback(contents, use_search: bool = False) -> str:
                         return response.text
                 except Exception as e2:
                     last_error = e2
-            else:
-                last_error = e
 
     try:
         for m in ai_client.models.list():
@@ -715,7 +730,6 @@ async def search_real_food_image_bytes(dish_query: str) -> bytes | None:
 
 
 def resolve_city_stores(city: str):
-    """Повертає список мереж магазинів з прямими посиланнями пошуку, які реально працюють у вказаному місті."""
     c = (city or "").strip().lower()
     stores_catalog = [
         {
@@ -977,9 +991,7 @@ async def send_welcome_menu(message: types.Message, user_id: int):
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
-    WAITING_FOR_AIRFRYER.discard(user_id)
-    WAITING_FOR_COLLECTION_NAME.discard(user_id)
-    WAITING_FOR_CITY_UPDATE.discard(user_id)
+    clear_all_waiting_states(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Привіт! Цей бот захищений паролем.\n\nБудь ласка, введіть секретний пароль доступу:")
         return
@@ -1001,8 +1013,7 @@ async def cmd_start(message: types.Message):
 @dp.message(F.text == "👤 Профіль / Місто")
 async def cmd_profile(message: types.Message):
     user_id = message.from_user.id
-    WAITING_FOR_AIRFRYER.discard(user_id)
-    WAITING_FOR_COLLECTION_NAME.discard(user_id)
+    clear_all_waiting_states(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
@@ -1025,21 +1036,39 @@ async def cmd_profile(message: types.Message):
 
 @dp.callback_query(lambda c: c.data == "edit_profile_name")
 async def cb_edit_profile_name(callback: types.CallbackQuery):
-    WAITING_FOR_ONBOARDING_NAME.add(callback.from_user.id)
-    await callback.message.answer("✏️ Введіть ваше нове ім'я:")
+    user_id = callback.from_user.id
+    clear_all_waiting_states(user_id)
+    WAITING_FOR_ONBOARDING_NAME.add(user_id)
+    await callback.message.answer("✏️ Введіть ваше нове ім'я:", reply_markup=get_cancel_keyboard())
     await callback.answer()
 
 
 @dp.callback_query(lambda c: c.data == "edit_profile_city")
 async def cb_edit_profile_city(callback: types.CallbackQuery):
-    WAITING_FOR_CITY_UPDATE.add(callback.from_user.id)
-    await callback.message.answer("🏙 Введіть назву вашого міста (наприклад: Запоріжжя, Київ, Львів, Дніпро):")
+    user_id = callback.from_user.id
+    clear_all_waiting_states(user_id)
+    WAITING_FOR_CITY_UPDATE.add(user_id)
+    await callback.message.answer(
+        "🏙 Введіть назву вашого міста (наприклад: Запоріжжя, Київ, Львів, Дніпро):",
+        reply_markup=get_cancel_keyboard()
+    )
     await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "cancel_any_input")
+async def cb_cancel_any_input(callback: types.CallbackQuery):
+    clear_all_waiting_states(callback.from_user.id)
+    await callback.answer("Скасовано")
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
 
 
 @dp.message(Command("grant_prem"))
 async def cmd_grant_prem(message: types.Message):
     user_id = message.from_user.id
+    clear_all_waiting_states(user_id)
     if user_id != ADMIN_ID or ADMIN_ID == 0:
         return
     parts = message.text.split()
@@ -1058,17 +1087,18 @@ async def cmd_grant_prem(message: types.Message):
 @dp.message(F.text == "📖 Допомога")
 async def cmd_help(message: types.Message):
     user_id = message.from_user.id
-    WAITING_FOR_AIRFRYER.discard(user_id)
-    WAITING_FOR_COLLECTION_NAME.discard(user_id)
+    clear_all_waiting_states(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
 
+    is_prem = is_user_premium(user_id)
     await message.answer(
         "📖 **Довідка по роботі з ЇжLab:**\n\n"
         "1️⃣ **Mini App («📱 Відкрити ЇжLab App»):** Повноцінний додаток всередині Telegram, де можна змінювати кількість порцій/продуктів, вибірково видаляти й додавати рецепти та переходити на сайти магазинів вашого міста.\n"
         "2️⃣ **Рецепти в чаті:** Надішліть посилання на соцмережу (Instagram, TikTok, YouTube) або назву страви.\n"
         "3️⃣ **Аерогрилі та Колекції:** Керуйте технікою та папками як у чаті, так і в додатку.",
+        reply_markup=get_main_keyboard(is_prem),
         parse_mode="Markdown"
     )
 
@@ -1077,8 +1107,7 @@ async def cmd_help(message: types.Message):
 @dp.message(F.text.in_({"💎 ЇжLab Преміум", "👑 Преміум Активно"}))
 async def cmd_premium(message: types.Message):
     user_id = message.from_user.id
-    WAITING_FOR_AIRFRYER.discard(user_id)
-    WAITING_FOR_COLLECTION_NAME.discard(user_id)
+    clear_all_waiting_states(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
@@ -1094,6 +1123,7 @@ async def cmd_premium(message: types.Message):
             f"👑 **У вас активна підписка ЇжLab Преміум!**\n\n"
             f"⏳ Термін дії до: **{exp_str}**\n\n"
             "Вам доступні безліміт рецептів, безліміт колекцій, список покупок із переходом на сайти магазинів вашого міста та підбір аерогрилів!",
+            reply_markup=get_main_keyboard(True),
             parse_mode="Markdown"
         )
         return
@@ -1165,8 +1195,7 @@ async def successful_payment_handler(message: types.Message):
 @dp.message(F.text == "🍟 Мої аерогрилі")
 async def cmd_airfryers(message: types.Message):
     user_id = message.from_user.id
-    WAITING_FOR_AIRFRYER.discard(user_id)
-    WAITING_FOR_COLLECTION_NAME.discard(user_id)
+    clear_all_waiting_states(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
@@ -1189,6 +1218,7 @@ async def cmd_airfryers(message: types.Message):
 @dp.callback_query(lambda c: c.data == "add_airfryer_prompt")
 async def cb_add_airfryer_prompt(callback: types.CallbackQuery):
     user_id = callback.from_user.id
+    clear_all_waiting_states(user_id)
     WAITING_FOR_AIRFRYER.add(user_id)
     builder = InlineKeyboardBuilder()
     builder.button(text="❌ Скасувати", callback_data="cancel_af_input")
@@ -1238,8 +1268,7 @@ async def cb_delete_airfryer(callback: types.CallbackQuery):
 @dp.message(F.text == "📁 Колекції")
 async def cmd_collections(message: types.Message):
     user_id = message.from_user.id
-    WAITING_FOR_AIRFRYER.discard(user_id)
-    WAITING_FOR_COLLECTION_NAME.discard(user_id)
+    clear_all_waiting_states(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
@@ -1318,6 +1347,7 @@ async def cb_do_move_fav(callback: types.CallbackQuery):
 @dp.callback_query(lambda c: c.data == "new_collection_prompt")
 async def cb_new_collection_prompt(callback: types.CallbackQuery):
     user_id = callback.from_user.id
+    clear_all_waiting_states(user_id)
     cols = db_get_collections(user_id)
     if not is_user_premium(user_id) and len(cols) >= 3:
         builder = InlineKeyboardBuilder()
@@ -1350,7 +1380,12 @@ async def cb_buy_prem_prompt(callback: types.CallbackQuery):
     builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
     builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
     builder.adjust(1)
-    await callback.message.answer("💎 Оберіть тариф підписки **ЇжLab Преміум**:", reply_markup=builder.as_markup(), parse_mode="Markdown")
+    await callback.message.answer(
+        "💎 **Функція доступна у ЇжLab Преміум!**\n\n"
+        "Хочете підключити Преміум, щоб отримати розумний список покупок по магазинах вашого міста, безліміт рецептів та колекцій?",
+        reply_markup=builder.as_markup(),
+        parse_mode="Markdown"
+    )
     await callback.answer()
 
 
@@ -1391,8 +1426,7 @@ async def cb_delete_favorite(callback: types.CallbackQuery):
 @dp.message(F.text == "⭐ Улюблені рецепти")
 async def cmd_favorites(message: types.Message):
     user_id = message.from_user.id
-    WAITING_FOR_AIRFRYER.discard(user_id)
-    WAITING_FOR_COLLECTION_NAME.discard(user_id)
+    clear_all_waiting_states(user_id)
     if not is_user_authorized(user_id):
         await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
         return
@@ -1494,7 +1528,7 @@ async def process_recipe_generation(message: types.Message, user_id: int, user_t
         if source_url:
             keyboard.button(text="🔗 Дивитися оригінал", url=source_url)
         if not is_prem:
-            keyboard.button(text="🛍️ Відкрити список покупок (Преміум)", callback_data="buy_prem_prompt")
+            keyboard.button(text="🛍️ Список покупок (Преміум)", callback_data="buy_prem_prompt")
         keyboard.adjust(1)
 
         if photo_bytes:

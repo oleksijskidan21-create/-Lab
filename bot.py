@@ -234,8 +234,7 @@ ALLOWED_THEMES = {
 def get_main_keyboard(is_prem: bool = False):
     prem_badge = "👑 Преміум Активно" if is_prem else "💎 ЇжLab Преміум"
     rows = []
-    if WEBAPP_URL and WEBAPP_URL.startswith("https://"):
-        rows.append([KeyboardButton(text="📱 Відкрити ЇжLab App", web_app=WebAppInfo(url=WEBAPP_URL))])
+
     rows.extend([
         [
             KeyboardButton(text="⭐ Улюблені рецепти"),
@@ -273,7 +272,9 @@ def clear_all_waiting_states(user_id: int):
 
 
 def init_db():
-    conn = sqlite3.connect(DB_FILE)
+    conn = sqlite3.connect(DB_FILE, timeout=15.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     cursor = conn.cursor()
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS favorites (
@@ -778,11 +779,7 @@ def build_recipe_action_keyboard(token: str, source_url: str = ""):
     builder.button(text="⭐ Зберегти в колекцію", callback_data=f"rec_save:{token}")
     builder.button(text="🛍 Список покупок (магазини)", callback_data=f"rec_shop:{token}")
     builder.button(text="🍟 Адаптувати під аерогриль", callback_data=f"rec_af:{token}")
-    if WEBAPP_URL and WEBAPP_URL.startswith("https://"):
-        builder.button(
-            text="📱 Змінити кількість продуктів в App",
-            web_app=WebAppInfo(url=f"{WEBAPP_URL}?recipe={quote(token)}")
-        )
+
     if source_url and source_url.startswith(("http://", "https://")):
         builder.button(text="🔗 Дивитися оригінал", url=source_url)
     builder.adjust(1)
@@ -2106,7 +2103,13 @@ WEBAPP_HTML = """<!DOCTYPE html>
     renderThemeList();
     renderRecipeSelector();
     renderRecipe();
-    loadUserState();
+    (async () => {
+      for (let i = 0; i < 6; i++) {
+        if (tg && tg.initData) break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      await loadUserState();
+    })();
   </script>
 </body>
 </html>

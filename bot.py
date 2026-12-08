@@ -946,10 +946,6 @@ def format_bright_recipe_message(recipe: dict, airfryers: list[dict], source_url
         f"(🥩 Б: *{recipe.get('protein_per_100g', 0)} г*, 🧈 Ж: *{recipe.get('fat_per_100g', 0)} г*, 🌾 В: *{recipe.get('carbs_per_100g', 0)} г*)"
     )
 
-    if source_url:
-        lines.append("")
-        lines.append(f"🔗 Джерело: {source_url}")
-
     return "\n".join(lines)
 
 
@@ -1240,6 +1236,11 @@ WEBAPP_HTML = """<!DOCTYPE html>
 
   <div id="viewRecipes">
     <div class="card">
+      <div class="section-label" style="margin-top:0;">Згенерувати рецепт за посиланням або пошуком</div>
+      <input id="recipeQueryInput" class="text-input" type="text" placeholder="Вставте посилання (Instagram/YouTube/сайт) або назву страви..." />
+      <button type="button" id="genRecipeBtn" class="primary" style="margin-top:0; margin-bottom:12px;" onclick="generateRecipeInApp()">✨ Знайти / згенерувати рецепт</button>
+      <div id="genRecipeStatus" class="muted" style="margin-bottom:10px;"></div>
+
       <div class="section-label" style="margin-top:0;">Оберіть рецепт</div>
       <select id="recipeSelect" class="recipe-select" onchange="selectRecipe(this.value)"></select>
 
@@ -1592,6 +1593,38 @@ WEBAPP_HTML = """<!DOCTYPE html>
       renderRecipe();
     }
 
+    async function generateRecipeInApp() {
+      const inp = document.getElementById("recipeQueryInput");
+      const statusEl = document.getElementById("genRecipeStatus");
+      const btn = document.getElementById("genRecipeBtn");
+      const query = (inp.value || "").trim();
+      if (!query) {
+        statusEl.textContent = "Введіть назву страви або вставте посилання.";
+        return;
+      }
+      btn.disabled = true;
+      statusEl.textContent = "⏳ Готую рецепт із КБЖВ та інгредієнтами...";
+      try {
+        const res = await apiRequest("/api/generate-recipe", {
+          method: "POST",
+          body: JSON.stringify({ query })
+        });
+        if (res && res.recipe) {
+          allRecipes = [res.recipe, ...allRecipes.filter((r) => String(r.id) !== String(res.recipe.id))];
+          renderRecipeSelector();
+          selectRecipe(res.recipe.id);
+          const sel = document.getElementById("recipeSelect");
+          if (sel) sel.value = res.recipe.id;
+          inp.value = "";
+          statusEl.textContent = "✅ Рецепт готовий і збережений у ваші улюблені!";
+        }
+      } catch (e) {
+        statusEl.textContent = "❌ " + (e.message || "Помилка генерації рецепта");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
     function sendShoppingListToBot() {
       if (!tg || !currentRecipe) return;
       const ratio = currentServings / (currentRecipe.baseServings || 1);
@@ -1902,6 +1935,62 @@ async def api_me(request: web.Request) -> web.Response:
     )
 
 
+async def api_generate_recipe(request: web.Request) -> web.Response:
+    tg_user = get_verified_user_from_request(request)
+    if not tg_user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+
+    user_id = int(tg_user["id"])
+    body = await request.json()
+    query = str(body.get("query", "")).strip()
+    if not query:
+        return web.json_response({"error": "Вкажіть назву страви або посилання"}, status=400)
+
+    if not check_and_increment_recipe_limit(user_id):
+        return web.json_response(
+            {"error": "Вичерпано тижневий ліміт (10 рецептів). Оформіть ЇжLab Преміум для безліміту."},
+            status=403,
+        )
+
+    try:
+        recipe_dict, _, source_url = await generate_recipe_payload(query, user_id)
+        fav_id = db_add_favorite(
+            user_id=user_id,
+            title=recipe_dict["title"],
+            url=source_url,
+            collection_id=0,
+            recipe_data=json.dumps(recipe_dict, ensure_ascii=False),
+        )
+        token = f"{user_id}_{abs(hash(recipe_dict['title'] + str(asyncio.get_event_loop().time()))) % 100000000}"
+        PENDING_RECIPE_BY_TOKEN[token] = {"recipe": recipe_dict, "url": source_url}
+        rec_id = f"fav_{fav_id}" if fav_id else f"tok_{token}"
+        return web.json_response({
+            "recipe": {
+                "id": rec_id,
+                "title": recipe_dict["title"],
+                "collectionId": 0,
+                "baseServings": int(recipe_dict.get("servings") or 2),
+                "kcalPerServing": recipe_dict.get("kcal_per_serving") or 0,
+                "proteinG": recipe_dict.get("protein_g") or 0,
+                "fatG": recipe_dict.get("fat_g") or 0,
+                "carbsG": recipe_dict.get("carbs_g") or 0,
+                "gramsPerServing": recipe_dict.get("grams_per_serving") or 250,
+                "kcalPer100g": recipe_dict.get("kcal_per_100g") or 0,
+                "proteinPer100g": recipe_dict.get("protein_per_100g") or 0,
+                "fatPer100g": recipe_dict.get("fat_per_100g") or 0,
+                "carbsPer100g": recipe_dict.get("carbs_per_100g") or 0,
+                "saturatedFatG": recipe_dict.get("saturated_fat_g") or 0,
+                "sugarsG": recipe_dict.get("sugars_g") or 0,
+                "fiberG": recipe_dict.get("fiber_g") or 0,
+                "sodiumMg": recipe_dict.get("sodium_mg") or 0,
+                "ingredients": recipe_dict.get("ingredients") or [],
+            }
+        })
+    except Exception as e:
+        logging.error("WebApp помилка генерації рецепта: %s", e, exc_info=True)
+        return web.json_response({"error": f"Не вдалося згенерувати рецепт: {str(e)[:140]}"}, status=500)
+
+
 async def api_theme(request: web.Request) -> web.Response:
     tg_user = get_verified_user_from_request(request)
     if not tg_user:
@@ -2005,17 +2094,36 @@ async def cb_recipe_save(callback: types.CallbackQuery):
     await callback.answer("Збережено!")
 
 
-def _city_stores_hint(user_id: int) -> str:
+def _city_stores_hint(user_id: int, ingredients: list[dict] | None = None) -> str:
     profile = get_user_profile(user_id)
     city = _strip_md_for_plain(profile.get("city", "")).strip()
+    sample_query = ""
+    if ingredients:
+        first_items = [_strip_md_for_plain(i.get("name", "")).strip() for i in ingredients[:2] if i.get("name")]
+        sample_query = " ".join(first_items).strip()
+    q_item = quote(sample_query) if sample_query else quote("продукти")
+
+    silpo_url = f"https://silpo.ua/search?find={q_item}"
+    atb_url = f"https://www.atbmarket.com/sch?query={q_item}"
+    varus_url = f"https://varus.ua/search?q={q_item}"
+    zakaz_url = f"https://zakaz.ua/uk/search/?q={q_item}"
+
     if city:
+        maps_url = f"https://www.google.com/maps/search/{quote('супермаркет продукти ' + city)}"
         return (
             f"\n\n🏪 *Де купити у місті {city}:*\n"
-            f"• Супермаркети та ринки у *{city}* (АТБ, Сільпо, Varus, місцеві ринки та фермерські точки)\n"
-            f"• Спеціалізовані відділи (морепродукти, спеції, свіжа зелень) у вашому районі"
+            f"• [Сільпо (онлайн / доставка)]({silpo_url})\n"
+            f"• [АТБ-Маркет]({atb_url})\n"
+            f"• [Varus]({varus_url})\n"
+            f"• [Zakaz.ua (Ашан / METRO / МегаМаркет)]({zakaz_url})\n"
+            f"• [Магазини та ринки {city} на Google Картах]({maps_url})"
         )
+    maps_url = f"https://www.google.com/maps/search/{quote('супермаркет продукти поруч')}"
     return (
-        "\n\n🏪 *Магазини вашого міста:* вкажіть місто в розділі *«👤 Профіль / Місто»*, щоб підказки магазинів підлаштовувались під ваше місто."
+        f"\n\n🏪 *Онлайн-замовлення та магазини:*\n"
+        f"• [Сільпо]({silpo_url}) | [АТБ]({atb_url}) | [Varus]({varus_url}) | [Zakaz.ua]({zakaz_url})\n"
+        f"• [Супермаркети поруч на Картах]({maps_url})\n"
+        f"💡 Вкажіть місто в розділі *«👤 Профіль / Місто»*, щоб прив'язати карту до вашого міста."
     )
 
 
@@ -2035,8 +2143,8 @@ async def cb_recipe_shopping_list(callback: types.CallbackQuery):
         unit = _strip_md_for_plain(ing.get("unit", ""))
         qty = f" — {amt} {unit}".strip() if amt is not None and amt != "" else ""
         lines.append(f"☐ {name}{qty}")
-    msg_out = "\n".join(lines) + _city_stores_hint(user_id)
-    await callback.message.answer(msg_out, parse_mode="Markdown")
+    msg_out = "\n".join(lines) + _city_stores_hint(user_id, recipe.get("ingredients"))
+    await callback.message.answer(msg_out, parse_mode="Markdown", disable_web_page_preview=True)
     await callback.answer()
 
 
@@ -2319,7 +2427,7 @@ async def handle_webapp_data(message: types.Message):
         servings = payload.get("servings", 2)
         items = payload.get("items") or []
         text = f"🛍 *Список покупок — {title}* ({servings} порц.):\n\n" + "\n".join(items) + _city_stores_hint(user_id)
-        await message.answer(text, parse_mode="Markdown", reply_markup=get_main_keyboard(is_prem=is_prem))
+        await message.answer(text, parse_mode="Markdown", disable_web_page_preview=True, reply_markup=get_main_keyboard(is_prem=is_prem))
 
 
 @dp.message(F.text)
@@ -2404,6 +2512,7 @@ async def start_web_server():
     app.router.add_get("/webapp", webapp_index)
     app.router.add_get("/api/me", api_me)
     app.router.add_get("/api/recipe-token/{token}", api_recipe_token)
+    app.router.add_post("/api/generate-recipe", api_generate_recipe)
     app.router.add_post("/api/theme", api_theme)
     app.router.add_post("/api/collections", api_collections)
     app.router.add_post("/api/airfryers", api_add_airfryer)

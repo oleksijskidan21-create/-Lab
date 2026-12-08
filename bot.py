@@ -25,12 +25,12 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from google import genai
 from google.genai import types as genai_types
 
-TOKEN = os.getenv("TOKEN", "").strip()
+TOKEN = (os.getenv("TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 SECRET_PASSWORD = os.getenv("SECRET_PASSWORD", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or "0")
 
-RAILWAY_DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+RAILWAY_DOMAIN = (os.getenv("RAILWAY_PUBLIC_DOMAIN") or os.getenv("RAILWAY_STATIC_URL") or "").strip()
 DEFAULT_WEBAPP_URL = f"https://{RAILWAY_DOMAIN}/webapp" if RAILWAY_DOMAIN else ""
 WEBAPP_URL = os.getenv("WEBAPP_URL", DEFAULT_WEBAPP_URL).strip()
 PORT = int(os.getenv("PORT", "8080") or "8080")
@@ -2879,7 +2879,9 @@ async def handle_text_message(message: types.Message):
 
 async def start_web_server():
     app = web.Application()
+    app.router.add_get("/", webapp_index)
     app.router.add_get("/webapp", webapp_index)
+    app.router.add_get("/health", lambda request: web.json_response({"ok": True}))
     app.router.add_get("/api/me", api_me)
     app.router.add_get("/api/recipe-token/{token}", api_recipe_token)
     app.router.add_post("/api/generate-recipe", api_generate_recipe)

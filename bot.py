@@ -50,6 +50,18 @@ WAITING_FOR_CITY_UPDATE = set()
 LAST_RECIPES_BY_USER = {}
 PENDING_RECIPE_BY_TOKEN = {}
 
+CULINARY_FACTS_AND_HISTORY = [
+    "📜 *Історичний факт:* У 1810 році Ніколя Аппер отримав премію від уряду Наполеона за винахід консервування їжі в скляних банках — це врятувало армію та мореплавців від цинги.",
+    "🫒 *Кулінарна історія:* Перші згадки про оливкову олію датуються понад 4500 років тому на території сучасної Сирії та Леванту — її використовували не лише в їжі, а й для освітлення та косметики.",
+    "🌶️ *Цікавий факт:* Коли чилі вперше потрапив до Європи після експедицій Колумба, його оцінили швидше як екзотичну приправу й ліки, а гостроту вимірюють за шкалою Сковілла (1912 рік).",
+    "🍞 *Історія кухні:* Дріжджовий хліб з'явився ще в Стародавньому Єгипті — випадкове бродіння тіста біля теплої печі подарувало світові м'яку пористу випічку.",
+    "🧂 *Факт про смак:* У 1908 році японський хімік Кікунае Ікеда виділив глутамат натрію з водоростей комбу й описав п'ятий базовий смак — *умамі* («приємний м'ясний/насичений смак»).",
+    "🍝 *Кулінарна подія:* Томатний соус став класикою італійської пасти лише у XVIII столітті — до цього помідори довго вважали декоративними рослинами.",
+    "🧊 *Цікаво знати:* Сучасний холодильник із компресорним циклом з'явився лише наприкінці XIX — початку XX століття, а до цього головними помічниками були льодовні, сіль і маринування.",
+    "🍫 *Історична деталь:* У цивілізаціях мая та ацтеків какао пили переважно як гіркуватий пряний напій, а твердий шоколад у плитках з'явився вже у XIX столітті.",
+]
+
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_DIR = "/data" if os.path.isdir("/data") else str(BASE_DIR)
 DB_FILE = os.path.join(DB_DIR, "recipes_lab.db")
@@ -890,12 +902,12 @@ def parse_structured_recipe_json(raw_text: str, fallback_title: str) -> dict:
     }
 
 
-def format_bright_recipe_message(recipe: dict, airfryers: list[dict], source_url: str = "") -> str:
+def format_bright_recipe_message(recipe: dict, airfryers: list[dict], source_url: str = "", show_airfryer: bool = False) -> str:
     safe_title = _strip_md_for_plain(recipe["title"])
     lines = [
         f"🍽️ *{safe_title}* (на *{recipe['servings']}* порц.)",
     ]
-    if airfryers:
+    if show_airfryer and airfryers:
         af_names = ", ".join(_strip_md_for_plain(a["model"]) for a in airfryers)
         lines.append(f"🍟 Аерогриль: _{af_names}_")
 
@@ -950,8 +962,6 @@ async def generate_recipe_payload(query_text: str, user_id: int) -> tuple[dict, 
 
     airfryers = db_get_airfryers(user_id)
     af_hint = ""
-    if airfryers:
-        af_hint = "У користувача є аерогрилі: " + ", ".join(a["model"] for a in airfryers) + "."
 
     context_block = f"Запит користувача: {query_text}"
     if link_meta:
@@ -993,7 +1003,7 @@ async def generate_recipe_payload(query_text: str, user_id: int) -> tuple[dict, 
     raw_response = await asyncio.to_thread(generate_with_fallback, prompt, bool(source_url))
     fallback_title = (link_meta.get("title") if link_meta else "") or "Рецепт за запитом"
     recipe_dict = parse_structured_recipe_json(raw_response, fallback_title)
-    formatted_msg = format_bright_recipe_message(recipe_dict, airfryers, source_url=source_url)
+    formatted_msg = format_bright_recipe_message(recipe_dict, airfryers, source_url=source_url, show_airfryer=False)
     return recipe_dict, formatted_msg, source_url
 
 
@@ -1995,8 +2005,23 @@ async def cb_recipe_save(callback: types.CallbackQuery):
     await callback.answer("Збережено!")
 
 
+def _city_stores_hint(user_id: int) -> str:
+    profile = get_user_profile(user_id)
+    city = _strip_md_for_plain(profile.get("city", "")).strip()
+    if city:
+        return (
+            f"\n\n🏪 *Де купити у місті {city}:*\n"
+            f"• Супермаркети та ринки у *{city}* (АТБ, Сільпо, Varus, місцеві ринки та фермерські точки)\n"
+            f"• Спеціалізовані відділи (морепродукти, спеції, свіжа зелень) у вашому районі"
+        )
+    return (
+        "\n\n🏪 *Магазини вашого міста:* вкажіть місто в розділі *«👤 Профіль / Місто»*, щоб підказки магазинів підлаштовувались під ваше місто."
+    )
+
+
 @dp.callback_query(F.data.startswith("rec_shop:"))
 async def cb_recipe_shopping_list(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
     token = callback.data.split(":", 1)[1]
     entry = PENDING_RECIPE_BY_TOKEN.get(token)
     if not entry:
@@ -2010,7 +2035,8 @@ async def cb_recipe_shopping_list(callback: types.CallbackQuery):
         unit = _strip_md_for_plain(ing.get("unit", ""))
         qty = f" — {amt} {unit}".strip() if amt is not None and amt != "" else ""
         lines.append(f"☐ {name}{qty}")
-    await callback.message.answer("\n".join(lines), parse_mode="Markdown")
+    msg_out = "\n".join(lines) + _city_stores_hint(user_id)
+    await callback.message.answer(msg_out, parse_mode="Markdown")
     await callback.answer()
 
 
@@ -2028,7 +2054,7 @@ async def cb_recipe_airfryer(callback: types.CallbackQuery):
         adapted = await adapt_recipe_for_airfryer(entry["recipe"], afs)
         new_token = f"{user_id}_{abs(hash(adapted['title'] + str(asyncio.get_event_loop().time()))) % 100000000}"
         PENDING_RECIPE_BY_TOKEN[new_token] = {"recipe": adapted, "url": entry.get("url", "")}
-        msg = format_bright_recipe_message(adapted, db_get_airfryers(user_id), source_url=entry.get("url", ""))
+        msg = format_bright_recipe_message(adapted, db_get_airfryers(user_id), source_url=entry.get("url", ""), show_airfryer=True)
         kb = build_recipe_action_keyboard(new_token, source_url=entry.get("url", ""))
         try:
             await wait_msg.edit_text(msg[:4090], parse_mode="Markdown", reply_markup=kb)
@@ -2108,7 +2134,8 @@ async def cb_open_favorite(callback: types.CallbackQuery):
     airfryers = db_get_airfryers(user_id)
     token = f"{user_id}_{fav_id}"
     PENDING_RECIPE_BY_TOKEN[token] = {"recipe": found["data"], "url": found.get("url", "")}
-    msg = format_bright_recipe_message(found["data"], airfryers, source_url=found.get("url", ""))
+    is_af_rec = ("аерогриль" in str(found["data"].get("title", "")).lower()) or ("мультипіч" in str(found["data"].get("title", "")).lower())
+    msg = format_bright_recipe_message(found["data"], airfryers, source_url=found.get("url", ""), show_airfryer=is_af_rec)
     kb = build_recipe_action_keyboard(token, source_url=found.get("url", ""))
     try:
         await callback.message.answer(msg[:4090], parse_mode="Markdown", reply_markup=kb)
@@ -2291,7 +2318,7 @@ async def handle_webapp_data(message: types.Message):
         title = _strip_md_for_plain(payload.get("title", "Рецепт"))
         servings = payload.get("servings", 2)
         items = payload.get("items") or []
-        text = f"🛍 *Список покупок — {title}* ({servings} порц.):\n\n" + "\n".join(items)
+        text = f"🛍 *Список покупок — {title}* ({servings} порц.):\n\n" + "\n".join(items) + _city_stores_hint(user_id)
         await message.answer(text, parse_mode="Markdown", reply_markup=get_main_keyboard(is_prem=is_prem))
 
 
@@ -2342,7 +2369,12 @@ async def handle_text_message(message: types.Message):
         )
         return
 
-    wait_msg = await message.answer("⏳ Готую яскравий рецепт із КБЖВ...")
+    fact_idx = (user_id + len(text) + int(asyncio.get_event_loop().time())) % len(CULINARY_FACTS_AND_HISTORY)
+    fact_line = CULINARY_FACTS_AND_HISTORY[fact_idx]
+    wait_msg = await message.answer(
+        f"⏳ Готую яскравий рецепт із КБЖВ...\n\n{fact_line}",
+        parse_mode="Markdown"
+    )
     try:
         recipe_dict, formatted_msg, source_url = await generate_recipe_payload(text, user_id)
         LAST_RECIPES_BY_USER[user_id] = recipe_dict

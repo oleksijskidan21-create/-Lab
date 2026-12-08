@@ -8,7 +8,7 @@ import logging
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timedelta
-from urllib.parse import quote, urlparse, unquote, parse_qsl
+from urllib.parse import quote, urlparse, unquote, parse_qsl, urlencode
 from aiohttp import web
 import aiohttp
 from aiogram import Bot, Dispatcher, types, F
@@ -17,7 +17,6 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
     KeyboardButton,
     LabeledPrice,
-    BufferedInputFile,
     WebAppInfo,
     MenuButtonWebApp,
     PreCheckoutQuery,
@@ -49,6 +48,7 @@ WAITING_FOR_ONBOARDING_NAME = set()
 WAITING_FOR_ONBOARDING_CITY = set()
 WAITING_FOR_CITY_UPDATE = set()
 LAST_RECIPES_BY_USER = {}
+PENDING_RECIPE_BY_TOKEN = {}
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_DIR = "/data" if os.path.isdir("/data") else str(BASE_DIR)
@@ -296,27 +296,6 @@ def set_user_theme_prefs(user_id: int, theme: str, auto_season: bool):
     conn.close()
 
 
-def is_user_authorized(user_id: int) -> bool:
-    if user_id == ADMIN_ID and ADMIN_ID != 0:
-        return True
-    if not SECRET_PASSWORD:
-        return True
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("SELECT user_id FROM authorized_users WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-    conn.close()
-    return row is not None
-
-
-def authorize_user_in_db(user_id: int):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("INSERT OR IGNORE INTO authorized_users (user_id) VALUES (?)", (user_id,))
-    conn.commit()
-    conn.close()
-
-
 def is_user_premium(user_id: int) -> bool:
     if not user_id or int(user_id) <= 0:
         return False
@@ -416,14 +395,6 @@ def db_get_airfryers(user_id: int):
     return [{"id": r[0], "model": r[1]} for r in rows]
 
 
-def db_delete_airfryer(user_id: int, airfryer_id: int):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM user_appliances WHERE user_id = ? AND id = ?", (user_id, airfryer_id))
-    conn.commit()
-    conn.close()
-
-
 def get_weekly_usage(user_id: int) -> int:
     week_str = datetime.now().strftime("%Y-%W")
     conn = sqlite3.connect(DB_FILE)
@@ -459,25 +430,28 @@ def check_and_increment_recipe_limit(user_id: int) -> bool:
 def db_add_favorite(user_id: int, title: str, url: str = "", collection_id: int = 0, recipe_data: str = ""):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
+    fav_id = None
     try:
         cursor.execute(
             """
             INSERT INTO favorites (user_id, title, url, collection_id, recipe_data)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(user_id, title) DO UPDATE SET
-                url=excluded.url,
-                collection_id=excluded.collection_id,
+                url=CASE WHEN excluded.url != '' THEN excluded.url ELSE favorites.url END,
+                collection_id=CASE WHEN excluded.collection_id != 0 THEN excluded.collection_id ELSE favorites.collection_id END,
                 recipe_data=CASE WHEN excluded.recipe_data != '' THEN excluded.recipe_data ELSE favorites.recipe_data END
             """,
             (user_id, title.strip(), url, collection_id, recipe_data)
         )
         conn.commit()
-        added = cursor.rowcount > 0
+        cursor.execute("SELECT rowid FROM favorites WHERE user_id = ? AND title = ?", (user_id, title.strip()))
+        r = cursor.fetchone()
+        if r:
+            fav_id = r[0]
     except Exception as e:
         logging.error("Помилка БД: %s", e)
-        added = False
     conn.close()
-    return added
+    return fav_id
 
 
 def db_move_favorite(user_id: int, fav_id: int, target_collection_id: int) -> bool:
@@ -565,15 +539,6 @@ def db_add_collection(user_id: int, name: str):
     return col_id
 
 
-def db_delete_collection(user_id: int, col_id: int):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("UPDATE favorites SET collection_id = 0 WHERE user_id = ? AND collection_id = ?", (user_id, col_id))
-    cursor.execute("DELETE FROM user_collections WHERE user_id = ? AND id = ?", (user_id, col_id))
-    conn.commit()
-    conn.close()
-
-
 def _strip_md_for_plain(text: str) -> str:
     return re.sub(r"[*_`]", "", str(text or ""))
 
@@ -600,7 +565,7 @@ def build_favorites_message(user_id: int, collection_id: int = 0):
         title = _strip_md_for_plain(item["title"])
         url = item["url"]
         text += f"{idx}. *{title}*\n"
-        if url:
+        if url and url.startswith(("http://", "https://")):
             builder.button(text=f"▶️ {idx}. {title[:16]}...", url=url)
             row_sizes.append(1)
         elif item.get("data"):
@@ -631,6 +596,22 @@ def build_favorites_message(user_id: int, collection_id: int = 0):
     return text, builder.as_markup()
 
 
+def build_recipe_action_keyboard(token: str, source_url: str = ""):
+    builder = InlineKeyboardBuilder()
+    builder.button(text="⭐ Зберегти в колекцію", callback_data=f"rec_save:{token}")
+    builder.button(text="🛍 Список покупок (магазини)", callback_data=f"rec_shop:{token}")
+    builder.button(text="🍟 Адаптувати під аерогриль", callback_data=f"rec_af:{token}")
+    if WEBAPP_URL and WEBAPP_URL.startswith("https://"):
+        builder.button(
+            text="📱 Змінити кількість продуктів в App",
+            web_app=WebAppInfo(url=f"{WEBAPP_URL}?recipe={quote(token)}")
+        )
+    if source_url and source_url.startswith(("http://", "https://")):
+        builder.button(text="🔗 Дивитися оригінал", url=source_url)
+    builder.adjust(1)
+    return builder.as_markup()
+
+
 def extract_slug_hint(url: str) -> str:
     try:
         parsed = urlparse(url)
@@ -646,32 +627,63 @@ def extract_slug_hint(url: str) -> str:
 
 
 async def fetch_link_context(url: str) -> dict:
-    """Безпечно збирає метадані сторінки (OG/title/description) без скачування важких відеофайлів."""
+    """Збирає метадані сторінки, опис/підпис та підказки зі сторінки або oEmbed."""
     headers = {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
         "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
     }
     meta = {
         "url": url,
         "title": extract_slug_hint(url),
         "description": "",
+        "author": "",
     }
+    timeout = aiohttp.ClientTimeout(total=8)
     try:
-        timeout = aiohttp.ClientTimeout(total=8)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+            lower_u = url.lower()
+            oembed_url = ""
+            if "instagram.com" in lower_u:
+                oembed_url = f"https://api.instagram.com/oembed/?url={quote(url, safe='')}"
+            elif "youtube.com" in lower_u or "youtu.be" in lower_u:
+                oembed_url = f"https://www.youtube.com/oembed?url={quote(url, safe='')}&format=json"
+
+            if oembed_url:
+                try:
+                    async with session.get(oembed_url) as oresp:
+                        if oresp.status == 200:
+                            odata = await oresp.json(content_type=None)
+                            if isinstance(odata, dict):
+                                if odata.get("title"):
+                                    meta["title"] = str(odata["title"]).strip()
+                                if odata.get("author_name"):
+                                    meta["author"] = str(odata["author_name"]).strip()
+                except Exception:
+                    pass
+
             async with session.get(url, allow_redirects=True) as resp:
                 ct = resp.headers.get("Content-Type", "").lower()
                 if resp.status == 200 and ("text/html" in ct or "application/xhtml" in ct):
                     raw = await resp.text(errors="ignore")
                     og_title = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', raw, re.I)
                     og_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', raw, re.I)
+                    name_desc = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']', raw, re.I)
                     title_tag = re.search(r'<title[^>]*>([^<]+)</title>', raw, re.I)
-                    if og_title:
+
+                    if og_title and not meta["title"]:
                         meta["title"] = og_title.group(1).strip()
                     elif title_tag and not meta["title"]:
-                        meta["title"] = title_tag.group(1).strip()
+                        t_clean = title_tag.group(1).strip()
+                        if t_clean.lower() not in ("instagram", "login • instagram"):
+                            meta["title"] = t_clean
+
+                    desc_cand = ""
                     if og_desc:
-                        meta["description"] = og_desc.group(1).strip()
+                        desc_cand = og_desc.group(1).strip()
+                    elif name_desc:
+                        desc_cand = name_desc.group(1).strip()
+                    if desc_cand:
+                        meta["description"] = desc_cand
     except Exception as e:
         logging.warning("Не вдалося прочитати метадані посилання %s: %s", url, e)
     return meta
@@ -711,7 +723,7 @@ def generate_with_fallback(contents, use_search: bool = False) -> str:
         try:
             cfg = genai_types.GenerateContentConfig(
                 response_mime_type="application/json",
-                temperature=0.4,
+                temperature=0.35,
             )
             response = ai_client.models.generate_content(
                 model=model_name,
@@ -735,7 +747,6 @@ def generate_with_fallback(contents, use_search: bool = False) -> str:
         except Exception as e2:
             errors.append(f"{model_name}(plain): {e2}")
 
-    # Динамічний резерв: якщо жодна фіксована модель не відповіла, беремо доступні моделі з API
     try:
         for m in ai_client.models.list():
             m_name = (getattr(m, "name", "") or "").replace("models/", "")
@@ -810,11 +821,23 @@ def parse_structured_recipe_json(raw_text: str, fallback_title: str) -> dict:
 
     title = str(data.get("title") or fallback_title or "Смачний рецепт").strip()
     servings = max(1, min(50, _safe_int(data.get("servings"), 2) or 2))
-    kcal = _safe_int(data.get("kcal_per_serving"), 0)
-    protein = round(_safe_float(data.get("protein_g"), 0.0), 1)
-    fat = round(_safe_float(data.get("fat_g"), 0.0), 1)
-    carbs = round(_safe_float(data.get("carbs_g"), 0.0), 1)
-    grams = _safe_int(data.get("grams_per_serving"), 0)
+    kcal = _safe_int(data.get("kcal_per_serving"), 320)
+    protein = round(_safe_float(data.get("protein_g"), 20.0), 1)
+    fat = round(_safe_float(data.get("fat_g"), 12.0), 1)
+    carbs = round(_safe_float(data.get("carbs_g"), 25.0), 1)
+    grams = _safe_int(data.get("grams_per_serving"), 250) or 250
+
+    kcal_100g = _safe_int(data.get("kcal_per_100g"), round(kcal * 100 / max(grams, 1)))
+    protein_100g = round(_safe_float(data.get("protein_per_100g"), protein * 100 / max(grams, 1)), 1)
+    fat_100g = round(_safe_float(data.get("fat_per_100g"), fat * 100 / max(grams, 1)), 1)
+    carbs_100g = round(_safe_float(data.get("carbs_per_100g"), carbs * 100 / max(grams, 1)), 1)
+
+    saturated_fat_g = round(_safe_float(data.get("saturated_fat_g"), round(fat * 0.25, 1)), 1)
+    sugars_g = round(_safe_float(data.get("sugars_g"), round(carbs * 0.15, 1)), 1)
+    fiber_g = round(_safe_float(data.get("fiber_g"), round(carbs * 0.12, 1)), 1)
+    sodium_mg = _safe_int(data.get("sodium_mg"), 450)
+
+    chef_tip = str(data.get("chef_tip") or "Готуйте на помірному вогні та дайте страві настоятися кілька хвилин перед подачею.").strip()
 
     ingredients = []
     for item in (data.get("ingredients") or []):
@@ -853,6 +876,15 @@ def parse_structured_recipe_json(raw_text: str, fallback_title: str) -> dict:
         "fat_g": fat,
         "carbs_g": carbs,
         "grams_per_serving": grams,
+        "kcal_per_100g": kcal_100g,
+        "protein_per_100g": protein_100g,
+        "fat_per_100g": fat_100g,
+        "carbs_per_100g": carbs_100g,
+        "saturated_fat_g": saturated_fat_g,
+        "sugars_g": sugars_g,
+        "fiber_g": fiber_g,
+        "sodium_mg": sodium_mg,
+        "chef_tip": chef_tip,
         "ingredients": ingredients,
         "steps": steps,
     }
@@ -861,22 +893,15 @@ def parse_structured_recipe_json(raw_text: str, fallback_title: str) -> dict:
 def format_bright_recipe_message(recipe: dict, airfryers: list[dict], source_url: str = "") -> str:
     safe_title = _strip_md_for_plain(recipe["title"])
     lines = [
-        f"🍽️ *{safe_title}*",
-        f"👥 Порцій: *{recipe['servings']}*",
+        f"🍽️ *{safe_title}* (на *{recipe['servings']}* порц.)",
     ]
     if airfryers:
         af_names = ", ".join(_strip_md_for_plain(a["model"]) for a in airfryers)
         lines.append(f"🍟 Аерогриль: _{af_names}_")
 
-    lines.append("")
-    lines.append("📊 *Харчова цінність (на 1 порцію):*")
-    kcal_str = f"🔥 *{recipe['kcal_per_serving']} ккал*" if recipe["kcal_per_serving"] else "🔥 Ккал: за розрахунком"
-    grams_str = f" (~{recipe['grams_per_serving']} г)" if recipe["grams_per_serving"] else ""
-    lines.append(f"{kcal_str}{grams_str}")
-    if recipe["protein_g"] or recipe["fat_g"] or recipe["carbs_g"]:
-        lines.append(
-            f"🥩 Б: *{recipe['protein_g']} г* | 🧈 Ж: *{recipe['fat_g']} г* | 🌾 В: *{recipe['carbs_g']} г*"
-        )
+    if recipe.get("chef_tip"):
+        lines.append("")
+        lines.append(f"💡 *Порада від шефа:* {_strip_md_for_plain(recipe['chef_tip'])}")
 
     lines.append("")
     lines.append("🛒 *Інгредієнти:*")
@@ -897,7 +922,17 @@ def format_bright_recipe_message(recipe: dict, airfryers: list[dict], source_url
         lines.append("👨‍🍳 *Приготування:*")
         for idx, step in enumerate(recipe["steps"], 1):
             clean_step = _strip_md_for_plain(step)
-            lines.append(f"{idx}️⃣ {clean_step}")
+            lines.append(f"{idx}. {clean_step}")
+
+    lines.append("")
+    lines.append(
+        f"🔥 *КБЖВ на порцію:* *{recipe['kcal_per_serving']} ккал* (~{recipe['grams_per_serving']} г) "
+        f"(🥩 Б: *{recipe['protein_g']} г*, 🧈 Ж: *{recipe['fat_g']} г*, 🌾 В: *{recipe['carbs_g']} г*)"
+    )
+    lines.append(
+        f"⚖️ *КБЖВ на 100 г:* *{recipe.get('kcal_per_100g', 0)} ккал* "
+        f"(🥩 Б: *{recipe.get('protein_per_100g', 0)} г*, 🧈 Ж: *{recipe.get('fat_per_100g', 0)} г*, 🌾 В: *{recipe.get('carbs_per_100g', 0)} г*)"
+    )
 
     if source_url:
         lines.append("")
@@ -916,13 +951,14 @@ async def generate_recipe_payload(query_text: str, user_id: int) -> tuple[dict, 
     airfryers = db_get_airfryers(user_id)
     af_hint = ""
     if airfryers:
-        af_hint = "У користувача є аерогрилі: " + ", ".join(a["model"] for a in airfryers) + ". Якщо страва підходить для аерогриля, адаптуй кроки під нього."
+        af_hint = "У користувача є аерогрилі: " + ", ".join(a["model"] for a in airfryers) + "."
 
     context_block = f"Запит користувача: {query_text}"
     if link_meta:
         context_block += (
             f"\nПосилання: {source_url}"
-            f"\nЗаголовок/підказка: {link_meta.get('title', '')}"
+            f"\nЗаголовок/підпис: {link_meta.get('title', '')}"
+            f"\nАвтор: {link_meta.get('author', '')}"
             f"\nОпис сторінки: {link_meta.get('description', '')}"
         )
 
@@ -930,26 +966,48 @@ async def generate_recipe_payload(query_text: str, user_id: int) -> tuple[dict, 
         f"{context_block}\n{af_hint}\n"
         "Поверни ВИКЛЮЧНО валідний JSON (без зайвого тексту до чи після JSON) такої структури:\n"
         "{\n"
-        '  "title": "Назва страви українською",\n'
+        '  "title": "Точна назва страви українською (якщо вказано в описі/заголовку — використай саме її)",\n'
+        '  "chef_tip": "Коротка практична порада від шефа",\n'
         '  "servings": 2,\n'
         '  "kcal_per_serving": 320,\n'
         '  "protein_g": 22.5,\n'
         '  "fat_g": 12.0,\n'
         '  "carbs_g": 28.0,\n'
         '  "grams_per_serving": 250,\n'
+        '  "kcal_per_100g": 128,\n'
+        '  "protein_per_100g": 9.0,\n'
+        '  "fat_per_100g": 4.8,\n'
+        '  "carbs_per_100g": 11.2,\n'
+        '  "saturated_fat_g": 3.1,\n'
+        '  "sugars_g": 4.0,\n'
+        '  "fiber_g": 3.5,\n'
+        '  "sodium_mg": 520,\n'
         '  "ingredients": [\n'
         '    {"name": "Назва інгредієнта", "amount": 200, "unit": "г"}\n'
         "  ],\n"
         '  "steps": ["Крок 1", "Крок 2"]\n'
         "}\n"
-        "Правила: якщо це посилання на відео чи сторінку (наприклад Instagram Reels, TikTok, YouTube) й точна назва страви прихована авторизацією або не вказана в заголовку, підбери смачний популярний рецепт за тематикою посилання або смачну страву під аерогриль/кухню та ОБОВ'ЯЗКОВО заповни усі поля."
+        "Правила: якщо в заголовку або описі посилання вказана конкретна страва (наприклад Том Ям, паста, салат, випічка) — згенеруй рецепт САМЕ цієї страви з її автентичними інгредієнтами та кроками приготування. Не підміняй іншу страву на курячі стегна чи картоплю без підстав. Усі поля заповни українською."
     )
 
     raw_response = await asyncio.to_thread(generate_with_fallback, prompt, bool(source_url))
-    fallback_title = (link_meta.get("title") if link_meta else "") or "Смачний рецепт"
+    fallback_title = (link_meta.get("title") if link_meta else "") or "Рецепт за запитом"
     recipe_dict = parse_structured_recipe_json(raw_response, fallback_title)
     formatted_msg = format_bright_recipe_message(recipe_dict, airfryers, source_url=source_url)
     return recipe_dict, formatted_msg, source_url
+
+
+async def adapt_recipe_for_airfryer(recipe: dict, airfryer_models: list[str]) -> dict:
+    af_str = ", ".join(airfryer_models) if airfryer_models else "аерогриль (мультипіч)"
+    prompt = (
+        f"Адаптуй цей рецепт під {af_str}. Поверни ВИКЛЮЧНО валідний JSON у тій самій структурі, що й вхідний рецепт, "
+        f"із зазначенням температури та часу приготування в аерогрилі в кроках:\n{json.dumps(recipe, ensure_ascii=False)}"
+    )
+    raw = await asyncio.to_thread(generate_with_fallback, prompt, False)
+    adapted = parse_structured_recipe_json(raw, f"{recipe['title']} в аерогрилі")
+    if "аерогриль" not in adapted["title"].lower() and "мультипіч" not in adapted["title"].lower():
+        adapted["title"] = f"{adapted['title']} в аерогрилі"
+    return adapted
 
 
 # ===================== MINI APP (WEBAPP) API ТА ІЗОЛЯЦІЯ АКАУНТІВ =====================
@@ -1039,6 +1097,11 @@ WEBAPP_HTML = """<!DOCTYPE html>
       font-size: 15px; font-weight: 600; cursor: pointer;
       background: var(--accent); color: var(--accent-text); margin-top: 10px;
     }
+    button.outline-btn {
+      width: 100%; padding: 11px; border-radius: 12px;
+      border: 1px solid var(--accent); background: transparent;
+      color: var(--accent); font-size: 14px; font-weight: 600; cursor: pointer; margin-top: 10px;
+    }
     .tabs { display: flex; gap: 6px; margin-bottom: 14px; flex-wrap: wrap; }
     .tab-btn {
       flex: 1; min-width: 72px; padding: 9px 8px; border-radius: 12px; border: 1px solid var(--border);
@@ -1112,14 +1175,44 @@ WEBAPP_HTML = """<!DOCTYPE html>
     .list-chip.active {
       background: var(--accent); color: var(--accent-text); border-color: var(--accent);
     }
-    .kbju-grid {
-      display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 8px;
+
+    .nutrition-header-btn {
+      width: 100%; background: transparent; border: none; padding: 6px 0;
+      color: var(--text); display: flex; align-items: center; justify-content: space-between;
+      cursor: pointer; text-align: left;
     }
-    .kbju-box {
-      background: var(--card-soft); border-radius: 12px; padding: 8px; text-align: center;
+    .nutrition-summary-top {
+      display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin: 4px 0 8px;
     }
-    .kbju-val { font-weight: 700; font-size: 15px; }
-    .kbju-lbl { font-size: 11px; color: var(--muted); }
+    .kcal-big { font-size: 24px; font-weight: 800; }
+    .macro-bar {
+      display: flex; height: 6px; border-radius: 999px; overflow: hidden; gap: 2px; margin-bottom: 10px;
+      background: var(--card-soft);
+    }
+    .macro-bar-p { background: #2d8a68; }
+    .macro-bar-f { background: #d49b27; }
+    .macro-bar-c { background: var(--accent); }
+    .macro-legend {
+      display: flex; flex-wrap: wrap; gap: 12px; font-size: 13px; margin-bottom: 8px;
+    }
+    .nutrition-breakdown {
+      margin-top: 8px; border-top: 1px solid var(--border); padding-top: 8px;
+    }
+    .nutr-cols-head {
+      display: grid; grid-template-columns: 1.5fr 0.8fr 0.8fr;
+      font-size: 12px; color: var(--muted); padding: 4px 0 8px; border-bottom: 1px solid var(--border);
+    }
+    .nutr-cols-head span:not(:first-child) { text-align: right; }
+    .nutr-table-row {
+      display: grid; grid-template-columns: 1.5fr 0.8fr 0.8fr;
+      padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 14px; align-items: center;
+    }
+    .nutr-table-row:last-child { border-bottom: none; }
+    .nutr-table-row span:not(:first-child) { text-align: right; font-weight: 600; }
+    .nutr-sub-row {
+      color: var(--muted); font-size: 13px; padding: 6px 0 6px 12px;
+    }
+    .nutr-sub-row span:not(:first-child) { font-weight: 500; }
   </style>
 </head>
 <body data-theme="terracotta">
@@ -1135,7 +1228,6 @@ WEBAPP_HTML = """<!DOCTYPE html>
     <button id="tabBtnProfile" class="tab-btn" onclick="switchTab('profile')">👤 Акаунт</button>
   </div>
 
-  <!-- ВКЛАДКА 1: РЕЦЕПТИ ТА ПОРЦІЇ -->
   <div id="viewRecipes">
     <div class="card">
       <div class="section-label" style="margin-top:0;">Оберіть рецепт</div>
@@ -1156,13 +1248,42 @@ WEBAPP_HTML = """<!DOCTYPE html>
       <div class="section-label">Інгредієнти (<span id="ingCount">0</span>)</div>
       <div id="ingredientsList"></div>
 
-      <div class="section-label">Харчова цінність (на 1 порцію)</div>
-      <div id="nutritionBox" style="font-weight:700; font-size:16px;">—</div>
-      <div id="kbjuGrid" class="kbju-grid"></div>
+      <button type="button" class="outline-btn" onclick="sendShoppingListToBot()">🛒 Додати до списку покупок</button>
+    </div>
+
+    <div class="card">
+      <button type="button" class="nutrition-header-btn" onclick="toggleNutritionBreakdown()">
+        <strong style="font-size:17px;">Харчова цінність</strong>
+        <span id="nutritionChevron" style="font-size:16px; font-weight:700;">⌃</span>
+      </button>
+
+      <div class="nutrition-summary-top">
+        <div>
+          <span id="kcalServingBig" class="kcal-big">340</span>
+          <span class="muted">ккал на порцію</span>
+        </div>
+        <span id="gramsServingHint" class="muted">~260 г</span>
+      </div>
+
+      <div class="macro-bar">
+        <div id="barProtein" class="macro-bar-p" style="width:33%;"></div>
+        <div id="barFat" class="macro-bar-f" style="width:33%;"></div>
+        <div id="barCarbs" class="macro-bar-c" style="width:34%;"></div>
+      </div>
+
+      <div id="macroLegend" class="macro-legend"></div>
+
+      <div id="nutritionBreakdown" class="nutrition-breakdown">
+        <div class="nutr-cols-head">
+          <span>Показник</span>
+          <span>На 100 г</span>
+          <span>Порція</span>
+        </div>
+        <div id="nutritionBreakdownRows"></div>
+      </div>
     </div>
   </div>
 
-  <!-- ВКЛАДКА 2: КОЛЕКЦІЇ -->
   <div id="viewCollections" class="hidden">
     <div class="card">
       <h3 style="margin-top:0;">📁 Мої колекції</h3>
@@ -1174,7 +1295,6 @@ WEBAPP_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- ВКЛАДКА 3: АЕРОГРИЛІ -->
   <div id="viewAirfryers" class="hidden">
     <div class="card">
       <h3 style="margin-top:0;">🍟 Мої аерогрилі</h3>
@@ -1185,7 +1305,6 @@ WEBAPP_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- ВКЛАДКА 4: КАСТОМІЗАЦІЯ ТЕМИ -->
   <div id="viewThemes" class="hidden">
     <div class="section-label">Теми</div>
     <div class="theme-list" id="themeList"></div>
@@ -1204,7 +1323,6 @@ WEBAPP_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- ВКЛАДКА 5: ПРОФІЛЬ ТА ПРЕМІУМ -->
   <div id="viewProfile" class="hidden">
     <div class="card">
       <h2 id="userTitle" style="margin-top:0;">Завантаження профілю...</h2>
@@ -1245,6 +1363,14 @@ WEBAPP_HTML = """<!DOCTYPE html>
         fatG: 14.5,
         carbsG: 29.0,
         gramsPerServing: 260,
+        kcalPer100g: 131,
+        proteinPer100g: 8.1,
+        fatPer100g: 5.6,
+        carbsPer100g: 11.2,
+        saturatedFatG: 3.8,
+        sugarsG: 4.2,
+        fiberG: 3.6,
+        sodiumMg: 480,
         ingredients: [
           { name: "Капуста білокачанна", amount: 600, unit: "г" },
           { name: "Фарш свинячо-яловичий", amount: 300, unit: "г" },
@@ -1262,6 +1388,15 @@ WEBAPP_HTML = """<!DOCTYPE html>
     let autoSeasonEnabled = false;
     let userCollections = [];
     let selectedCollectionId = 0;
+    let nutritionExpanded = true;
+
+    function toggleNutritionBreakdown() {
+      nutritionExpanded = !nutritionExpanded;
+      const box = document.getElementById("nutritionBreakdown");
+      const chev = document.getElementById("nutritionChevron");
+      if (box) box.classList.toggle("hidden", !nutritionExpanded);
+      if (chev) chev.textContent = nutritionExpanded ? "⌃" : "⌄";
+    }
 
     function getSeasonalThemeId(date = new Date()) {
       const m = date.getMonth() + 1;
@@ -1346,6 +1481,56 @@ WEBAPP_HTML = """<!DOCTYPE html>
       return unit ? `${formatted} ${unit}` : `${formatted}`;
     }
 
+    function renderNutritionCard(recipe, servingsCount) {
+      const baseServings = recipe.baseServings || 2;
+      const mult = servingsCount / baseServings;
+      const gramsPerServing = recipe.gramsPerServing || 250;
+
+      const kcalServing = Math.round((recipe.kcalPerServing || 0) * mult);
+      const proteinServing = Math.round((recipe.proteinG || 0) * mult * 10) / 10;
+      const fatServing = Math.round((recipe.fatG || 0) * mult * 10) / 10;
+      const carbsServing = Math.round((recipe.carbsG || 0) * mult * 10) / 10;
+      const satFatServing = Math.round((recipe.saturatedFatG || 0) * mult * 10) / 10;
+      const sugarsServing = Math.round((recipe.sugarsG || 0) * mult * 10) / 10;
+      const fiberServing = Math.round((recipe.fiberG || 0) * mult * 10) / 10;
+      const sodiumServing = Math.round((recipe.sodiumMg || 0) * mult);
+
+      const kcal100 = recipe.kcalPer100g || Math.round((recipe.kcalPerServing || 0) * 100 / Math.max(gramsPerServing, 1));
+      const p100 = recipe.proteinPer100g || Math.round((recipe.proteinG || 0) * 100 / Math.max(gramsPerServing, 1) * 10) / 10;
+      const f100 = recipe.fatPer100g || Math.round((recipe.fatG || 0) * 100 / Math.max(gramsPerServing, 1) * 10) / 10;
+      const c100 = recipe.carbsPer100g || Math.round((recipe.carbsG || 0) * 100 / Math.max(gramsPerServing, 1) * 10) / 10;
+      const sat100 = Math.round((recipe.saturatedFatG || 0) * 100 / Math.max(gramsPerServing, 1) * 10) / 10;
+      const sug100 = Math.round((recipe.sugarsG || 0) * 100 / Math.max(gramsPerServing, 1) * 10) / 10;
+      const fib100 = Math.round((recipe.fiberG || 0) * 100 / Math.max(gramsPerServing, 1) * 10) / 10;
+      const sod100 = Math.round((recipe.sodiumMg || 0) * 100 / Math.max(gramsPerServing, 1));
+
+      document.getElementById("kcalServingBig").textContent = kcalServing;
+      document.getElementById("gramsServingHint").textContent = `~${Math.round(gramsPerServing * mult)} г (${servingsCount} порц.)`;
+
+      const totalMacros = Math.max(proteinServing + fatServing + carbsServing, 1);
+      document.getElementById("barProtein").style.width = `${(proteinServing / totalMacros) * 100}%`;
+      document.getElementById("barFat").style.width = `${(fatServing / totalMacros) * 100}%`;
+      document.getElementById("barCarbs").style.width = `${(carbsServing / totalMacros) * 100}%`;
+
+      document.getElementById("macroLegend").innerHTML = `
+        <span>🟢 Білки <b>${proteinServing} г</b></span>
+        <span>🟡 Жири <b>${fatServing} г</b></span>
+        <span>🟠 Вуглеводи <b>${carbsServing} г</b></span>
+      `;
+
+      const rowsEl = document.getElementById("nutritionBreakdownRows");
+      rowsEl.innerHTML = `
+        <div class="nutr-table-row"><span>Енергія</span><span>${kcal100} ккал</span><span>${kcalServing} ккал</span></div>
+        <div class="nutr-table-row"><span>Жири</span><span>${f100} г</span><span>${fatServing} г</span></div>
+        <div class="nutr-table-row nutr-sub-row"><span>з них насичені</span><span>${sat100} г</span><span>${satFatServing} г</span></div>
+        <div class="nutr-table-row"><span>Вуглеводи</span><span>${c100} г</span><span>${carbsServing} г</span></div>
+        <div class="nutr-table-row nutr-sub-row"><span>з них цукри</span><span>${sug100} г</span><span>${sugarsServing} г</span></div>
+        <div class="nutr-table-row"><span>Клітковина</span><span>${fib100} г</span><span>${fiberServing} г</span></div>
+        <div class="nutr-table-row"><span>Білки</span><span>${p100} г</span><span>${proteinServing} г</span></div>
+        <div class="nutr-table-row"><span>Натрій</span><span>${sod100} мг</span><span>${sodiumServing} мг</span></div>
+      `;
+    }
+
     function renderRecipe() {
       if (!currentRecipe) return;
       document.getElementById("servingsCount").textContent = currentServings;
@@ -1368,17 +1553,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
         list.appendChild(row);
       });
 
-      const kcal = currentRecipe.kcalPerServing ? `🔥 ${currentRecipe.kcalPerServing} ккал на порцію` : "🔥 КБЖВ на порцію";
-      const grams = currentRecipe.gramsPerServing ? ` (~${currentRecipe.gramsPerServing} г)` : "";
-      document.getElementById("nutritionBox").textContent = kcal + grams;
-
-      const grid = document.getElementById("kbjuGrid");
-      grid.innerHTML = `
-        <div class="kbju-box"><div class="kbju-val">${currentRecipe.kcalPerServing || 0}</div><div class="kbju-lbl">Ккал</div></div>
-        <div class="kbju-box"><div class="kbju-val">${currentRecipe.proteinG || 0} г</div><div class="kbju-lbl">Білки</div></div>
-        <div class="kbju-box"><div class="kbju-val">${currentRecipe.fatG || 0} г</div><div class="kbju-lbl">Жири</div></div>
-        <div class="kbju-box"><div class="kbju-val">${currentRecipe.carbsG || 0} г</div><div class="kbju-lbl">Вуглеводи</div></div>
-      `;
+      renderNutritionCard(currentRecipe, currentServings);
     }
 
     function changeServings(delta) {
@@ -1405,6 +1580,21 @@ WEBAPP_HTML = """<!DOCTYPE html>
       currentRecipe = found;
       currentServings = found.baseServings || 2;
       renderRecipe();
+    }
+
+    function sendShoppingListToBot() {
+      if (!tg || !currentRecipe) return;
+      const ratio = currentServings / (currentRecipe.baseServings || 1);
+      const lines = (currentRecipe.ingredients || []).map((ing) => {
+        const amt = formatScaledAmount(ing.amount, ing.unit || "", ratio);
+        return `• ${ing.name}${amt ? ` — ${amt}` : ""}`;
+      });
+      tg.sendData(JSON.stringify({
+        action: "shopping_list",
+        title: currentRecipe.title,
+        servings: currentServings,
+        items: lines
+      }));
     }
 
     function renderCollectionsView() {
@@ -1531,11 +1721,23 @@ WEBAPP_HTML = """<!DOCTYPE html>
         autoSeasonEnabled = Boolean(data.auto_season);
         applyThemeToDocument();
 
-        if (Array.isArray(data.saved_recipes) && data.saved_recipes.length > 0) {
-          allRecipes = [...data.saved_recipes, ...SAMPLE_RECIPES];
-          renderRecipeSelector();
-          selectRecipe(allRecipes[0].id);
+        const params = new URLSearchParams(window.location.search);
+        const targetToken = params.get("recipe") || "";
+        let activeRecipeObj = null;
+
+        if (targetToken) {
+          try {
+            const recResp = await apiRequest(`/api/recipe-token/${encodeURIComponent(targetToken)}`);
+            if (recResp && recResp.recipe) {
+              activeRecipeObj = recResp.recipe;
+            }
+          } catch (_) {}
         }
+
+        const saved = Array.isArray(data.saved_recipes) ? data.saved_recipes : [];
+        allRecipes = activeRecipeObj ? [activeRecipeObj, ...saved, ...SAMPLE_RECIPES] : [...saved, ...SAMPLE_RECIPES];
+        renderRecipeSelector();
+        selectRecipe(allRecipes[0].id);
 
         userCollections = Array.isArray(data.collections) ? data.collections : [];
         renderCollectionsView();
@@ -1599,6 +1801,39 @@ async def webapp_index(request: web.Request) -> web.Response:
     )
 
 
+async def api_recipe_token(request: web.Request) -> web.Response:
+    tg_user = get_verified_user_from_request(request)
+    if not tg_user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    token = request.match_info.get("token", "")
+    entry = PENDING_RECIPE_BY_TOKEN.get(token)
+    if not entry:
+        return web.json_response({"error": "Рецепт не знайдено"}, status=404)
+    r = entry["recipe"]
+    return web.json_response({
+        "recipe": {
+            "id": f"tok_{token}",
+            "title": r["title"],
+            "collectionId": 0,
+            "baseServings": int(r.get("servings") or 2),
+            "kcalPerServing": r.get("kcal_per_serving") or 0,
+            "proteinG": r.get("protein_g") or 0,
+            "fatG": r.get("fat_g") or 0,
+            "carbsG": r.get("carbs_g") or 0,
+            "gramsPerServing": r.get("grams_per_serving") or 250,
+            "kcalPer100g": r.get("kcal_per_100g") or 0,
+            "proteinPer100g": r.get("protein_per_100g") or 0,
+            "fatPer100g": r.get("fat_per_100g") or 0,
+            "carbsPer100g": r.get("carbs_per_100g") or 0,
+            "saturatedFatG": r.get("saturated_fat_g") or 0,
+            "sugarsG": r.get("sugars_g") or 0,
+            "fiberG": r.get("fiber_g") or 0,
+            "sodiumMg": r.get("sodium_mg") or 0,
+            "ingredients": r.get("ingredients") or [],
+        }
+    })
+
+
 async def api_me(request: web.Request) -> web.Response:
     tg_user = get_verified_user_from_request(request)
     if not tg_user:
@@ -1624,7 +1859,15 @@ async def api_me(request: web.Request) -> web.Response:
                 "proteinG": d.get("protein_g") or 0,
                 "fatG": d.get("fat_g") or 0,
                 "carbsG": d.get("carbs_g") or 0,
-                "gramsPerServing": d.get("grams_per_serving") or 0,
+                "gramsPerServing": d.get("grams_per_serving") or 250,
+                "kcalPer100g": d.get("kcal_per_100g") or 0,
+                "proteinPer100g": d.get("protein_per_100g") or 0,
+                "fatPer100g": d.get("fat_per_100g") or 0,
+                "carbsPer100g": d.get("carbs_per_100g") or 0,
+                "saturatedFatG": d.get("saturated_fat_g") or 0,
+                "sugarsG": d.get("sugars_g") or 0,
+                "fiberG": d.get("fiber_g") or 0,
+                "sodiumMg": d.get("sodium_mg") or 0,
                 "ingredients": d["ingredients"],
             })
 
@@ -1723,6 +1966,79 @@ async def cb_cancel_any_input(callback: types.CallbackQuery):
     await callback.answer()
 
 
+@dp.callback_query(F.data.startswith("rec_save:"))
+async def cb_recipe_save(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    token = callback.data.split(":", 1)[1]
+    entry = PENDING_RECIPE_BY_TOKEN.get(token)
+    if not entry:
+        await callback.answer("Рецепт не знайдено або сесія спливла.", show_alert=True)
+        return
+    recipe = entry["recipe"]
+    fav_id = db_add_favorite(
+        user_id=user_id,
+        title=recipe["title"],
+        url=entry.get("url", ""),
+        collection_id=0,
+        recipe_data=json.dumps(recipe, ensure_ascii=False),
+    )
+    cols = db_get_collections(user_id)
+    if cols and fav_id:
+        builder = InlineKeyboardBuilder()
+        builder.button(text="⭐ Загальні улюблені", callback_data=f"move_fav_to:{fav_id}:0:0")
+        for c in cols:
+            builder.button(text=f"📁 {c['name']}", callback_data=f"move_fav_to:{fav_id}:{c['id']}:0")
+        builder.adjust(1)
+        await callback.message.answer(f"⭐ Оберіть колекцію для *{_strip_md_for_plain(recipe['title'])}*:", parse_mode="Markdown", reply_markup=builder.as_markup())
+    else:
+        await callback.message.answer(f"⭐ Рецепт *{_strip_md_for_plain(recipe['title'])}* збережено в улюблені!", parse_mode="Markdown")
+    await callback.answer("Збережено!")
+
+
+@dp.callback_query(F.data.startswith("rec_shop:"))
+async def cb_recipe_shopping_list(callback: types.CallbackQuery):
+    token = callback.data.split(":", 1)[1]
+    entry = PENDING_RECIPE_BY_TOKEN.get(token)
+    if not entry:
+        await callback.answer("Рецепт не знайдено.", show_alert=True)
+        return
+    recipe = entry["recipe"]
+    lines = [f"🛍 *Список покупок — {_strip_md_for_plain(recipe['title'])}* ({recipe['servings']} порц.):\n"]
+    for ing in recipe.get("ingredients") or []:
+        name = _strip_md_for_plain(ing.get("name", ""))
+        amt = ing.get("amount")
+        unit = _strip_md_for_plain(ing.get("unit", ""))
+        qty = f" — {amt} {unit}".strip() if amt is not None and amt != "" else ""
+        lines.append(f"☐ {name}{qty}")
+    await callback.message.answer("\n".join(lines), parse_mode="Markdown")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("rec_af:"))
+async def cb_recipe_airfryer(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    token = callback.data.split(":", 1)[1]
+    entry = PENDING_RECIPE_BY_TOKEN.get(token)
+    if not entry:
+        await callback.answer("Рецепт не знайдено.", show_alert=True)
+        return
+    wait_msg = await callback.message.answer("🍟 Адаптую рецепт під аерогриль...")
+    try:
+        afs = [a["model"] for a in db_get_airfryers(user_id)]
+        adapted = await adapt_recipe_for_airfryer(entry["recipe"], afs)
+        new_token = f"{user_id}_{abs(hash(adapted['title'] + str(asyncio.get_event_loop().time()))) % 100000000}"
+        PENDING_RECIPE_BY_TOKEN[new_token] = {"recipe": adapted, "url": entry.get("url", "")}
+        msg = format_bright_recipe_message(adapted, db_get_airfryers(user_id), source_url=entry.get("url", ""))
+        kb = build_recipe_action_keyboard(new_token, source_url=entry.get("url", ""))
+        try:
+            await wait_msg.edit_text(msg[:4090], parse_mode="Markdown", reply_markup=kb)
+        except Exception:
+            await wait_msg.edit_text(_strip_md_for_plain(msg)[:4090], reply_markup=kb)
+    except Exception as e:
+        await wait_msg.edit_text(f"Не вдалося адаптувати під аерогриль: {str(e)[:150]}")
+    await callback.answer()
+
+
 @dp.callback_query(F.data.startswith("show_col:"))
 async def cb_show_collection(callback: types.CallbackQuery):
     user_id = callback.from_user.id
@@ -1790,11 +2106,14 @@ async def cb_open_favorite(callback: types.CallbackQuery):
         await callback.answer("Деталі рецепта не знайдено.", show_alert=True)
         return
     airfryers = db_get_airfryers(user_id)
+    token = f"{user_id}_{fav_id}"
+    PENDING_RECIPE_BY_TOKEN[token] = {"recipe": found["data"], "url": found.get("url", "")}
     msg = format_bright_recipe_message(found["data"], airfryers, source_url=found.get("url", ""))
+    kb = build_recipe_action_keyboard(token, source_url=found.get("url", ""))
     try:
-        await callback.message.answer(msg[:4090], parse_mode="Markdown")
+        await callback.message.answer(msg[:4090], parse_mode="Markdown", reply_markup=kb)
     except Exception:
-        await callback.message.answer(_strip_md_for_plain(msg)[:4090])
+        await callback.message.answer(_strip_md_for_plain(msg)[:4090], reply_markup=kb)
     await callback.answer()
 
 
@@ -1960,6 +2279,22 @@ async def handle_help(message: types.Message):
     )
 
 
+@dp.message(F.web_app_data)
+async def handle_webapp_data(message: types.Message):
+    user_id = message.from_user.id
+    is_prem = is_user_premium(user_id)
+    try:
+        payload = json.loads(message.web_app_data.data or "{}")
+    except Exception:
+        payload = {}
+    if payload.get("action") == "shopping_list":
+        title = _strip_md_for_plain(payload.get("title", "Рецепт"))
+        servings = payload.get("servings", 2)
+        items = payload.get("items") or []
+        text = f"🛍 *Список покупок — {title}* ({servings} порц.):\n\n" + "\n".join(items)
+        await message.answer(text, parse_mode="Markdown", reply_markup=get_main_keyboard(is_prem=is_prem))
+
+
 @dp.message(F.text)
 async def handle_text_message(message: types.Message):
     user_id = message.from_user.id
@@ -2018,11 +2353,14 @@ async def handle_text_message(message: types.Message):
             collection_id=0,
             recipe_data=json.dumps(recipe_dict, ensure_ascii=False),
         )
+        token = f"{user_id}_{abs(hash(recipe_dict['title'] + str(asyncio.get_event_loop().time()))) % 100000000}"
+        PENDING_RECIPE_BY_TOKEN[token] = {"recipe": recipe_dict, "url": source_url}
+        kb = build_recipe_action_keyboard(token, source_url=source_url)
         try:
-            await wait_msg.edit_text(formatted_msg[:4090], parse_mode="Markdown")
+            await wait_msg.edit_text(formatted_msg[:4090], parse_mode="Markdown", reply_markup=kb)
         except Exception as md_err:
             logging.warning("Markdown edit_text fallback: %s", md_err)
-            await wait_msg.edit_text(_strip_md_for_plain(formatted_msg)[:4090])
+            await wait_msg.edit_text(_strip_md_for_plain(formatted_msg)[:4090], reply_markup=kb)
     except Exception as e:
         logging.error("Помилка генерації рецепта: %s", e, exc_info=True)
         err_short = str(e)[:180]
@@ -2033,6 +2371,7 @@ async def start_web_server():
     app = web.Application()
     app.router.add_get("/webapp", webapp_index)
     app.router.add_get("/api/me", api_me)
+    app.router.add_get("/api/recipe-token/{token}", api_recipe_token)
     app.router.add_post("/api/theme", api_theme)
     app.router.add_post("/api/collections", api_collections)
     app.router.add_post("/api/airfryers", api_add_airfryer)

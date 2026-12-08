@@ -1855,19 +1855,30 @@ WEBAPP_HTML = """<!DOCTYPE html>
       renderRecipe();
     }
 
-    function sendShoppingListToBot() {
-      if (!tg || !currentRecipe) return;
+    async function sendShoppingListToBot() {
+      if (!currentRecipe) return;
       const ratio = currentServings / (currentRecipe.baseServings || 1);
       const lines = (currentRecipe.ingredients || []).map((ing) => {
         const amt = formatScaledAmount(ing.amount, ing.unit || "", ratio);
         return `• ${ing.name}${amt ? ` — ${amt}` : ""}`;
       });
-      tg.sendData(JSON.stringify({
-        action: "shopping_list",
-        title: currentRecipe.title,
-        servings: currentServings,
-        items: lines
-      }));
+      try {
+        await apiRequest("/api/shopping-list", {
+          method: "POST",
+          body: JSON.stringify({
+            title: currentRecipe.title,
+            servings: currentServings,
+            items: lines
+          })
+        });
+        if (tg && tg.close) {
+          tg.close();
+        }
+      } catch (e) {
+        if (tg && tg.showAlert) {
+          tg.showAlert("Помилка: " + (e.message || "не вдалося надіслати список"));
+        }
+      }
     }
 
     function renderCollectionsView() {
@@ -1897,29 +1908,39 @@ WEBAPP_HTML = """<!DOCTYPE html>
         `).join("");
       }
 
-    function openRecipeInBotChat(recipeId) {
-      if (!tg) return;
+    async function openRecipeInBotChat(recipeId) {
       const found = allRecipes.find((r) => String(r.id) === String(recipeId)) || currentRecipe;
       if (!found) return;
-      tg.sendData(JSON.stringify({
-        action: "open_recipe_chat",
-        recipe: {
-          title: found.title,
-          servings: found.baseServings || 2,
-          chef_tip: found.chefTip || "",
-          kcal_per_serving: found.kcalPerServing || 0,
-          protein_g: found.proteinG || 0,
-          fat_g: found.fatG || 0,
-          carbs_g: found.carbsG || 0,
-          grams_per_serving: found.gramsPerServing || 250,
-          kcal_per_100g: found.kcalPer100g || 0,
-          protein_per_100g: found.proteinPer100g || 0,
-          fat_per_100g: found.fatPer100g || 0,
-          carbs_per_100g: found.carbsPer100g || 0,
-          ingredients: found.ingredients || [],
-          steps: found.steps || []
+      try {
+        await apiRequest("/api/open-in-chat", {
+          method: "POST",
+          body: JSON.stringify({
+            recipe: {
+              title: found.title,
+              servings: found.baseServings || 2,
+              chef_tip: found.chefTip || "",
+              kcal_per_serving: found.kcalPerServing || 0,
+              protein_g: found.proteinG || 0,
+              fat_g: found.fatG || 0,
+              carbs_g: found.carbsG || 0,
+              grams_per_serving: found.gramsPerServing || 250,
+              kcal_per_100g: found.kcalPer100g || 0,
+              protein_per_100g: found.proteinPer100g || 0,
+              fat_per_100g: found.fatPer100g || 0,
+              carbs_per_100g: found.carbsPer100g || 0,
+              ingredients: found.ingredients || [],
+              steps: found.steps || []
+            }
+          })
+        });
+        if (tg && tg.close) {
+          tg.close();
         }
-      }));
+      } catch (e) {
+        if (tg && tg.showAlert) {
+          tg.showAlert("Помилка: " + (e.message || "не вдалося відкрити в чаті"));
+        }
+      }
     }
     }
 
@@ -2310,6 +2331,44 @@ async def api_adapt_airfryer(request: web.Request) -> web.Response:
         return web.json_response({"error": f"Не вдалося адаптувати: {str(e)[:140]}"}, status=500)
 
 
+async def api_shopping_list(request: web.Request) -> web.Response:
+    tg_user = get_verified_user_from_request(request)
+    if not tg_user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = int(tg_user["id"])
+    body = await request.json()
+    title = _strip_md_for_plain(body.get("title", "Рецепт"))
+    servings = body.get("servings", 2)
+    items = body.get("items") or []
+    clean_items = []
+    for it in items:
+        s = _strip_md_for_plain(str(it)).lstrip("•").strip()
+        if s:
+            clean_items.append(f"☐ {s}")
+    text = f"🛍 *Список покупок — {title}* ({servings} порц.):\n\n" + "\n".join(clean_items) + _city_stores_hint(user_id)
+    await bot.send_message(chat_id=user_id, text=text, parse_mode="Markdown")
+    return web.json_response({"ok": True})
+
+
+async def api_open_in_chat(request: web.Request) -> web.Response:
+    tg_user = get_verified_user_from_request(request)
+    if not tg_user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = int(tg_user["id"])
+    body = await request.json()
+    rec_raw = body.get("recipe") or {}
+    if not rec_raw or not rec_raw.get("title"):
+        return web.json_response({"error": "Немає даних рецепта"}, status=400)
+    norm = parse_structured_recipe_json(json.dumps(rec_raw, ensure_ascii=False), rec_raw.get("title"))
+    token = f"{user_id}_{abs(hash(norm['title'] + str(asyncio.get_event_loop().time()))) % 100000000}"
+    save_recipe_token(token, norm, source_url="", user_id=user_id)
+    is_af = ("аерогриль" in norm["title"].lower()) or ("мультипіч" in norm["title"].lower())
+    msg = format_bright_recipe_message(norm, db_get_airfryers(user_id), source_url="", show_airfryer=is_af)
+    kb = build_recipe_action_keyboard(token, source_url="")
+    await bot.send_message(chat_id=user_id, text=msg[:4090], parse_mode="Markdown", reply_markup=kb)
+    return web.json_response({"ok": True})
+
+
 async def api_theme(request: web.Request) -> web.Response:
     tg_user = get_verified_user_from_request(request)
     if not tg_user:
@@ -2416,14 +2475,13 @@ async def cb_recipe_save(callback: types.CallbackQuery):
 def _city_stores_hint(user_id: int) -> str:
     profile = get_user_profile(user_id)
     city = _strip_md_for_plain(profile.get("city", "")).strip()
-    if city:
-        return (
-            f"\n\n🏪 *Де купити у місті {city}:*\n"
-            f"• Супермаркети та ринки у *{city}* (АТБ, Сільпо, Varus, місцеві ринки та фермерські точки)\n"
-            f"• Спеціалізовані відділи (морепродукти, спеції, свіжа зелень) у вашому районі"
-        )
+    city_line = f" у місті *{city}*" if city else ""
     return (
-        "\n\n🏪 *Магазини вашого міста:* вкажіть місто в розділі *«👤 Профіль / Місто»*, щоб підказки магазинів підлаштовувались під ваше місто."
+        f"\n\n🏪 *Де купити{city_line} (сайти та додатки):*\n"
+        f"• [Сільпо](https://silpo.ua/) — [додаток Сільпо](https://silpo.ua/mobile-app)\n"
+        f"• [АТБ-Маркет](https://www.atbmarket.com/) — [додаток АТБ](https://www.atbmarket.com/app)\n"
+        f"• [VARUS](https://varus.ua/) — [додаток VARUS](https://varus.ua/uk/mobile-app)\n"
+        f"• [FOZZY / Доставка](https://fozzyshop.ua/) — онлайн-замовлення та доставка"
     )
 
 
@@ -2826,6 +2884,8 @@ async def start_web_server():
     app.router.add_get("/api/recipe-token/{token}", api_recipe_token)
     app.router.add_post("/api/generate-recipe", api_generate_recipe)
     app.router.add_post("/api/adapt-airfryer", api_adapt_airfryer)
+    app.router.add_post("/api/shopping-list", api_shopping_list)
+    app.router.add_post("/api/open-in-chat", api_open_in_chat)
     app.router.add_post("/api/theme", api_theme)
     app.router.add_post("/api/collections", api_collections)
     app.router.add_post("/api/airfryers", api_add_airfryer)

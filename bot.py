@@ -71,7 +71,78 @@ def save_recipe_token(token: str, recipe: dict, source_url: str = "", user_id: i
         logging.warning("Не вдалося зберегти токен рецепта в БД: %s", e)
 
 
-def get_recipe_token(token: str) -> dict | None:
+def _parse_recipe_from_message_text(msg_text: str) -> dict | None:
+    if not msg_text:
+        return None
+    lines = [ln.strip() for ln in msg_text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    first = re.sub(r"^🍽️\s*", "", lines[0]).strip()
+    title = re.sub(r"\s*\(на\s+\d+\s+порц\.?\)\s*$", "", first).strip()
+    if not title:
+        return None
+
+    ingredients = []
+    steps = []
+    chef_tip = ""
+    mode = ""
+    for ln in lines[1:]:
+        if ln.startswith("💡"):
+            chef_tip = re.sub(r"^💡\s*Порада від шефа:\s*", "", ln).strip()
+            continue
+        if "Інгредієнти:" in ln:
+            mode = "ing"
+            continue
+        if "Приготування:" in ln:
+            mode = "steps"
+            continue
+        if ln.startswith(("🔥", "⚖️", "🔗")):
+            mode = ""
+            continue
+        if mode == "ing" and ln.startswith("•"):
+            body = ln.lstrip("•").strip()
+            if "—" in body:
+                name_part, qty_part = [p.strip() for p in body.split("—", 1)]
+                m_qty = re.match(r"^(\d+(?:[.,]\d+)?)\s*(.*)$", qty_part)
+                if m_qty:
+                    num = float(m_qty.group(1).replace(",", "."))
+                    amt = int(num) if num.is_integer() else num
+                    ingredients.append({"name": name_part, "amount": amt, "unit": m_qty.group(2).strip()})
+                else:
+                    ingredients.append({"name": name_part, "amount": None, "unit": qty_part})
+            else:
+                ingredients.append({"name": body, "amount": None, "unit": ""})
+        elif mode == "steps":
+            step_clean = re.sub(r"^\d+\.\s*", "", ln).strip()
+            if step_clean:
+                steps.append(step_clean)
+
+    if not ingredients and not steps:
+        return None
+
+    return {
+        "title": title,
+        "servings": 2,
+        "kcal_per_serving": 320,
+        "protein_g": 20.0,
+        "fat_g": 12.0,
+        "carbs_g": 25.0,
+        "grams_per_serving": 250,
+        "kcal_per_100g": 128,
+        "protein_per_100g": 8.0,
+        "fat_per_100g": 4.8,
+        "carbs_per_100g": 10.0,
+        "saturated_fat_g": 3.0,
+        "sugars_g": 3.5,
+        "fiber_g": 3.0,
+        "sodium_mg": 450,
+        "chef_tip": chef_tip,
+        "ingredients": ingredients,
+        "steps": steps,
+    }
+
+
+def get_recipe_token(token: str, user_id: int = 0, fallback_msg_text: str = "") -> dict | None:
     if token in PENDING_RECIPE_BY_TOKEN:
         return PENDING_RECIPE_BY_TOKEN[token]
     try:
@@ -79,13 +150,56 @@ def get_recipe_token(token: str) -> dict | None:
         cursor = conn.cursor()
         cursor.execute("SELECT recipe_json, source_url FROM recipe_tokens WHERE token = ?", (token,))
         row = cursor.fetchone()
-        conn.close()
         if row and row[0]:
+            conn.close()
             entry = {"recipe": json.loads(row[0]), "url": row[1] or ""}
             PENDING_RECIPE_BY_TOKEN[token] = entry
             return entry
+
+        # Fallback 1: token formatted as "{user_id}_{fav_id}" from favorites
+        parts = token.split("_", 1)
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            uid_part, fav_part = int(parts[0]), int(parts[1])
+            cursor.execute(
+                "SELECT title, url, recipe_data FROM favorites WHERE user_id = ? AND rowid = ?",
+                (uid_part, fav_part)
+            )
+            frow = cursor.fetchone()
+            if frow and frow[2]:
+                conn.close()
+                entry = {"recipe": json.loads(frow[2]), "url": frow[1] or ""}
+                save_recipe_token(token, entry["recipe"], source_url=entry["url"], user_id=uid_part)
+                return entry
+
+        # Fallback 2: match recipe title from the Telegram message against user's saved favorites
+        uid_lookup = int(user_id or (int(parts[0]) if parts and parts[0].isdigit() else 0))
+        title_hint = ""
+        if fallback_msg_text:
+            first_ln = fallback_msg_text.splitlines()[0].strip()
+            first_ln = re.sub(r"^🍽️\s*", "", first_ln).strip()
+            title_hint = re.sub(r"\s*\(на\s+\d+\s+порц\.?\)\s*$", "", first_ln).strip()
+
+        if uid_lookup and title_hint:
+            cursor.execute(
+                "SELECT url, recipe_data FROM favorites WHERE user_id = ? AND lower(trim(title)) = lower(trim(?)) LIMIT 1",
+                (uid_lookup, title_hint)
+            )
+            trow = cursor.fetchone()
+            if trow and trow[1]:
+                conn.close()
+                entry = {"recipe": json.loads(trow[1]), "url": trow[0] or ""}
+                save_recipe_token(token, entry["recipe"], source_url=entry["url"], user_id=uid_lookup)
+                return entry
+        conn.close()
     except Exception as e:
         logging.warning("Не вдалося прочитати токен рецепта з БД: %s", e)
+
+    # Fallback 3: parse directly from the message text on old messages
+    parsed_from_msg = _parse_recipe_from_message_text(fallback_msg_text)
+    if parsed_from_msg:
+        entry = {"recipe": parsed_from_msg, "url": ""}
+        save_recipe_token(token, parsed_from_msg, source_url="", user_id=user_id)
+        return entry
     return None
 
 
@@ -1291,6 +1405,13 @@ WEBAPP_HTML = """<!DOCTYPE html>
 
   <div id="viewRecipes">
     <div class="card">
+      <div class="section-label" style="margin-top:0;">Згенерувати рецепт за посиланням або пошуком</div>
+      <input id="recipeSearchInput" class="text-input" type="text" placeholder="Вставте посилання (Instagram/YouTube/сайт) або назву страви..." />
+      <button type="button" id="generateRecipeBtn" class="primary" style="margin-top:0;" onclick="generateRecipeInApp()">✨ Знайти / згенерувати рецепт</button>
+      <div id="recipeSearchStatus" class="muted" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="card">
       <div class="section-label" style="margin-top:0;">Оберіть рецепт</div>
       <select id="recipeSelect" class="recipe-select" onchange="selectRecipe(this.value)"></select>
 
@@ -1648,6 +1769,38 @@ WEBAPP_HTML = """<!DOCTYPE html>
       renderNutritionCard(currentRecipe, currentServings);
     }
 
+    async function generateRecipeInApp() {
+      const inp = document.getElementById("recipeSearchInput");
+      const statusEl = document.getElementById("recipeSearchStatus");
+      const btn = document.getElementById("generateRecipeBtn");
+      const query = (inp ? inp.value : "").trim();
+      if (!query) {
+        if (statusEl) statusEl.textContent = "Введіть назву страви або вставте посилання.";
+        return;
+      }
+      if (btn) btn.disabled = true;
+      if (statusEl) statusEl.textContent = "⏳ Шукаю та генерую рецепт...";
+      try {
+        const res = await apiRequest("/api/generate-recipe", {
+          method: "POST",
+          body: JSON.stringify({ query })
+        });
+        if (res && res.recipe) {
+          allRecipes = [res.recipe, ...allRecipes.filter((r) => String(r.id) !== String(res.recipe.id))];
+          renderRecipeSelector();
+          const sel = document.getElementById("recipeSelect");
+          if (sel) sel.value = res.recipe.id;
+          selectRecipe(res.recipe.id);
+          if (inp) inp.value = "";
+          if (statusEl) statusEl.textContent = "✅ Рецепт готовий та збережений у колекцію!";
+        }
+      } catch (e) {
+        if (statusEl) statusEl.textContent = "❌ " + (e.message || "Не вдалося згенерувати рецепт");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     async function toggleAdaptAirfryer(checked) {
       const statusEl = document.getElementById("airfryerAdaptStatus");
       if (!checked || !currentRecipe) {
@@ -1822,9 +1975,18 @@ WEBAPP_HTML = """<!DOCTYPE html>
         "X-Telegram-Init-Data": initData
       });
       const response = await fetch(url, Object.assign({}, options, { headers, cache: "no-store" }));
-      const data = await response.json();
+      const rawText = await response.text();
+      let data = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch (_) {
+        if (!response.ok) {
+          throw new Error(`Помилка сервера (${response.status})`);
+        }
+        throw new Error("Некоректна відповідь сервера");
+      }
       if (!response.ok) {
-        throw new Error(data.error || "Помилка авторизації");
+        throw new Error(data.error || `Помилка запиту (${response.status})`);
       }
       return data;
     }
@@ -1950,8 +2112,9 @@ async def api_recipe_token(request: web.Request) -> web.Response:
     tg_user = get_verified_user_from_request(request)
     if not tg_user:
         return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = int(tg_user["id"])
     token = request.match_info.get("token", "")
-    entry = get_recipe_token(token)
+    entry = get_recipe_token(token, user_id=user_id)
     if not entry:
         return web.json_response({"error": "Рецепт не знайдено"}, status=404)
     r = entry["recipe"]
@@ -2039,6 +2202,57 @@ async def api_me(request: web.Request) -> web.Response:
         },
         headers={"Cache-Control": "no-store"},
     )
+
+
+async def api_generate_recipe(request: web.Request) -> web.Response:
+    tg_user = get_verified_user_from_request(request)
+    if not tg_user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = int(tg_user["id"])
+    body = await request.json()
+    query_text = str(body.get("query") or "").strip()
+    if not query_text:
+        return web.json_response({"error": "Вкажіть назву страви або посилання"}, status=400)
+    if not check_and_increment_recipe_limit(user_id):
+        return web.json_response({"error": "Вичерпано тижневий ліміт (10 рецептів). Потрібен Преміум."}, status=403)
+    try:
+        recipe_dict, _, source_url = await generate_recipe_payload(query_text, user_id)
+        fav_id = db_add_favorite(
+            user_id=user_id,
+            title=recipe_dict["title"],
+            url=source_url,
+            collection_id=0,
+            recipe_data=json.dumps(recipe_dict, ensure_ascii=False),
+        )
+        token = f"{user_id}_{abs(hash(recipe_dict['title'] + str(asyncio.get_event_loop().time()))) % 100000000}"
+        save_recipe_token(token, recipe_dict, source_url=source_url, user_id=user_id)
+        rec_id = f"fav_{fav_id}" if fav_id else f"tok_{token}"
+        return web.json_response({
+            "recipe": {
+                "id": rec_id,
+                "title": recipe_dict["title"],
+                "collectionId": 0,
+                "baseServings": int(recipe_dict.get("servings") or 2),
+                "kcalPerServing": recipe_dict.get("kcal_per_serving") or 0,
+                "proteinG": recipe_dict.get("protein_g") or 0,
+                "fatG": recipe_dict.get("fat_g") or 0,
+                "carbsG": recipe_dict.get("carbs_g") or 0,
+                "gramsPerServing": recipe_dict.get("grams_per_serving") or 250,
+                "kcalPer100g": recipe_dict.get("kcal_per_100g") or 0,
+                "proteinPer100g": recipe_dict.get("protein_per_100g") or 0,
+                "fatPer100g": recipe_dict.get("fat_per_100g") or 0,
+                "carbsPer100g": recipe_dict.get("carbs_per_100g") or 0,
+                "saturatedFatG": recipe_dict.get("saturated_fat_g") or 0,
+                "sugarsG": recipe_dict.get("sugars_g") or 0,
+                "fiberG": recipe_dict.get("fiber_g") or 0,
+                "sodiumMg": recipe_dict.get("sodium_mg") or 0,
+                "chefTip": recipe_dict.get("chef_tip") or "",
+                "steps": recipe_dict.get("steps") or [],
+                "ingredients": recipe_dict.get("ingredients") or [],
+            }
+        })
+    except Exception as e:
+        return web.json_response({"error": f"Не вдалося згенерувати: {str(e)[:140]}"}, status=500)
 
 
 async def api_adapt_airfryer(request: web.Request) -> web.Response:
@@ -2174,7 +2388,7 @@ async def cb_cancel_any_input(callback: types.CallbackQuery):
 async def cb_recipe_save(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     token = callback.data.split(":", 1)[1]
-    entry = get_recipe_token(token)
+    entry = get_recipe_token(token, user_id=user_id, fallback_msg_text=callback.message.text or "")
     if not entry:
         await callback.answer("Рецепт не знайдено або сесія спливла.", show_alert=True)
         return
@@ -2217,7 +2431,7 @@ def _city_stores_hint(user_id: int) -> str:
 async def cb_recipe_shopping_list(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     token = callback.data.split(":", 1)[1]
-    entry = get_recipe_token(token)
+    entry = get_recipe_token(token, user_id=user_id, fallback_msg_text=callback.message.text or "")
     if not entry:
         await callback.answer("Рецепт не знайдено.", show_alert=True)
         return
@@ -2238,7 +2452,7 @@ async def cb_recipe_shopping_list(callback: types.CallbackQuery):
 async def cb_recipe_airfryer(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     token = callback.data.split(":", 1)[1]
-    entry = get_recipe_token(token)
+    entry = get_recipe_token(token, user_id=user_id, fallback_msg_text=callback.message.text or "")
     if not entry:
         await callback.answer("Рецепт не знайдено.", show_alert=True)
         return
@@ -2610,6 +2824,8 @@ async def start_web_server():
     app.router.add_get("/webapp", webapp_index)
     app.router.add_get("/api/me", api_me)
     app.router.add_get("/api/recipe-token/{token}", api_recipe_token)
+    app.router.add_post("/api/generate-recipe", api_generate_recipe)
+    app.router.add_post("/api/adapt-airfryer", api_adapt_airfryer)
     app.router.add_post("/api/theme", api_theme)
     app.router.add_post("/api/collections", api_collections)
     app.router.add_post("/api/airfryers", api_add_airfryer)

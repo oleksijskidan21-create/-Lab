@@ -297,6 +297,10 @@ I18N = {
         "back_btn": "⬅️ Назад",
         "moved_toast": "✅ Переміщено!",
         "deleted_toast": "🗑 Видалено",
+        "start_explain_bot": "🤖 <b>Що робить ЇжLab:</b>\n• Генерує рецепти за назвою страви або посиланням (Instagram, YouTube, сайти)\n• Рахує КБЖВ на порцію та на 100 г\n• Масштабує інгредієнти під потрібну кількість порцій у Mini App та формує список покупок",
+        "start_explain_prem": "💎 <b>Навіщо потрібен ЇжLab Преміум:</b>\n• Безлімітна генерація рецептів (на базовому тарифі — 10 рецептів/тиждень)\n• Необмежена кількість колекцій рецептів (на базовому — до 3)\n• Додавання та адаптація рецептів під моделі ваших аерогрилів",
+        "quota_after_gen_free": "📊 <b>Ліміт базового тарифу:</b> використано <code>{used}/10</code> рецептів цього тижня. Залишилось завантажити: <b>{rem}</b>.\n⏳ Таймер ліміту скинеться: <b>{reset_str}</b>.",
+        "quota_after_gen_prem": "👑 <b>ЇжLab Преміум:</b> ліміт генерації безлімітний.",
     },
     "en": {
         "choose_lang": "🌐 Оберіть мову інтерфейсу / Choose language / Выберите язык:",
@@ -379,6 +383,10 @@ I18N = {
         "back_btn": "⬅️ Back",
         "moved_toast": "✅ Moved!",
         "deleted_toast": "🗑 Deleted",
+        "start_explain_bot": "🤖 <b>What ЇжLab does:</b>\n• Generates recipes from a dish name or link (Instagram, YouTube, websites)\n• Calculates macros (calories, protein, fat, carbs) per serving and per 100 g\n• Scales ingredients by servings in the Mini App and creates shopping lists",
+        "start_explain_prem": "💎 <b>Why get ЇжLab Premium:</b>\n• Unlimited recipe generation (Free tier: 10 recipes/week)\n• Unlimited recipe collections (Free tier: up to 3)\n• Air fryer profiles and tailored air fryer recipe adaptation",
+        "quota_after_gen_free": "📊 <b>Free tier limit:</b> <code>{used}/10</code> recipes used this week. Remaining: <b>{rem}</b>.\n⏳ Limit timer resets: <b>{reset_str}</b>.",
+        "quota_after_gen_prem": "👑 <b>ЇжLab Premium:</b> unlimited recipe generation.",
     },
     "ru": {
         "choose_lang": "🌐 Оберіть мову інтерфейсу / Choose language / Выберите язык:",
@@ -461,6 +469,10 @@ I18N = {
         "back_btn": "⬅️ Назад",
         "moved_toast": "✅ Перемещено!",
         "deleted_toast": "🗑 Удалено",
+        "start_explain_bot": "🤖 <b>Что умеет ЇжLab:</b>\n• Генерирует рецепты по названию блюда или ссылке (Instagram, YouTube, сайты)\n• Считает КБЖУ на порцию и на 100 г\n• Масштабирует ингредиенты под порции в Mini App и формирует список покупок",
+        "start_explain_prem": "💎 <b>Зачем нужен ЇжLab Премиум:</b>\n• Безлимитная генерация рецептов (на базовом тарифе — 10 рецептов/неделю)\n• Неограниченное количество коллекций (на базовом — до 3)\n• Профили аэрогрилей и адаптация рецептов под ваши модели",
+        "quota_after_gen_free": "📊 <b>Лимит базового тарифа:</b> использовано <code>{used}/10</code> рецептов на этой неделе. Осталось загрузить: <b>{rem}</b>.\n⏳ Таймер лимита сбросится: <b>{reset_str}</b>.",
+        "quota_after_gen_prem": "👑 <b>ЇжLab Премиум:</b> безлимитная генерация рецептов.",
     },
 }
 
@@ -640,6 +652,69 @@ def init_db():
 
 init_db()
 
+# Користувачі з підтвердженою оплатою / тестуванням після очистки бази:
+# Можна задати через env PREMIUM_RESTORE_IDS="123456789,987654321" (через кому)
+_RESTORE_IDS_RAW = os.getenv("PREMIUM_RESTORE_IDS", "").strip()
+RESTORED_PREMIUM_USER_IDS = {
+    int(x.strip()) for x in _RESTORE_IDS_RAW.split(",") if x.strip().isdigit()
+}
+
+
+def restore_premium_if_needed(user_id: int, days: int = 30) -> bool:
+    """Автоматично відновлює 30-денний Преміум для ID зі списку відновлення, якщо запис у БД відсутній або вичерпаний."""
+    if not user_id or int(user_id) not in RESTORED_PREMIUM_USER_IDS:
+        return False
+    uid = int(user_id)
+    try:
+        conn = sqlite3.connect(DB_FILE)
+        cursor = conn.cursor()
+        cursor.execute("SELECT expires_at, is_active FROM user_subscriptions WHERE user_id = ?", (uid,))
+        row = cursor.fetchone()
+        conn.close()
+        if row and row[1] and row[0]:
+            exp_date = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
+            if datetime.now() < exp_date:
+                return True
+        return activate_user_premium(
+            uid,
+            days=days,
+            charge_id=f"restore_{uid}_{datetime.now().strftime('%Y%m%d')}",
+            amount=150,
+            currency="XTR",
+        )
+    except Exception as e:
+        logging.warning("Помилка автовідновлення преміум для %s: %s", uid, e)
+        return False
+
+
+def get_weekly_reset_info(user_id: int, lang: str = "uk") -> dict:
+    used = get_weekly_usage(user_id)
+    limit_total = 10
+    rem = max(0, limit_total - used)
+    now = datetime.now()
+    days_until_monday = (7 - now.weekday()) % 7
+    if days_until_monday == 0:
+        days_until_monday = 7
+    next_reset = (now + timedelta(days=days_until_monday)).replace(hour=0, minute=0, second=0, microsecond=0)
+    delta = next_reset - now
+    total_hours = max(0, int(delta.total_seconds() // 3600))
+    days_left = total_hours // 24
+    hours_left = total_hours % 24
+    date_part = next_reset.strftime("%d.%m.%Y %H:%M")
+    if lang == "en":
+        reset_str = f"{date_part} (in {days_left}d {hours_left}h)"
+    elif lang == "ru":
+        reset_str = f"{date_part} (через {days_left}д {hours_left}ч)"
+    else:
+        reset_str = f"{date_part} (через {days_left}д {hours_left}год)"
+    return {
+        "used": used,
+        "limit": limit_total,
+        "remaining": rem,
+        "reset_at": next_reset.strftime("%Y-%m-%d %H:%M:%S"),
+        "reset_str": reset_str,
+    }
+
 
 def verify_and_extract_tg_user(init_data: str, bot_token: str, max_age_sec: int = 86400) -> dict | None:
     if not init_data or not bot_token:
@@ -783,14 +858,15 @@ def is_user_premium(user_id: int) -> bool:
     cursor.execute("SELECT expires_at, is_active FROM user_subscriptions WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
     conn.close()
-    if not row or not row[1]:
-        return False
-    try:
-        exp_date = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-        if datetime.now() < exp_date:
-            return True
-    except Exception:
-        pass
+    if row and row[1] and row[0]:
+        try:
+            exp_date = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
+            if datetime.now() < exp_date:
+                return True
+        except Exception:
+            pass
+    if user_id in RESTORED_PREMIUM_USER_IDS:
+        return restore_premium_if_needed(user_id, days=30)
     return False
 
 
@@ -2150,8 +2226,12 @@ WEBAPP_HTML = """<!DOCTYPE html>
 
     async function changeAppLang(newLang) {
       applyAppLanguage(newLang);
+      const uid = getActiveUserId();
+      if (uid) {
+        localStorage.setItem(`iizhlab_u_${uid}_lang`, newLang);
+      }
       try {
-        await apiRequest("/api/language", { method: "POST", body: JSON.stringify({ lang: newLang }) });
+        await apiRequest("/api/language", { method: "POST", body: JSON.stringify({ lang: newLang, language: newLang }) });
       } catch (_) {}
     }
 
@@ -2387,7 +2467,19 @@ WEBAPP_HTML = """<!DOCTYPE html>
           if (sel) sel.value = res.recipe.id;
           selectRecipe(res.recipe.id);
           if (inp) inp.value = "";
-          if (statusEl) statusEl.textContent = t("genSuccess");
+          if (lastUserData && res.quota) {
+            lastUserData.weekly_used = res.quota.used;
+            lastUserData.weekly_remaining = res.quota.remaining;
+            lastUserData.weekly_reset_str = res.quota.reset_str;
+            renderProfileAndAirfryers(lastUserData);
+          }
+          let extraQuota = "";
+          if (res.is_premium) {
+            extraQuota = " (👑 Unlimited)";
+          } else if (res.quota) {
+            extraQuota = ` | ${res.quota.remaining}/10 left (reset: ${res.quota.reset_str})`;
+          }
+          if (statusEl) statusEl.textContent = t("genSuccess") + extraQuota;
         }
       } catch (e) {
         if (statusEl) statusEl.textContent = "❌ " + (e.message || "Error");
@@ -2580,9 +2672,24 @@ WEBAPP_HTML = """<!DOCTYPE html>
       }
     }
 
+    function resolveTelegramInitData() {
+      if (tg && tg.initData) return tg.initData;
+      try {
+        const hashParams = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
+        if (hashParams.get("tgWebAppData")) return hashParams.get("tgWebAppData");
+        const searchParams = new URLSearchParams(window.location.search || "");
+        if (searchParams.get("tgWebAppData")) return searchParams.get("tgWebAppData");
+      } catch (_) {}
+      return "";
+    }
+
     async function apiRequest(url, options = {}) {
       enforceAccountIsolation();
-      const initData = tg ? (tg.initData || "") : "";
+      let initData = resolveTelegramInitData();
+      if (!initData) {
+        await new Promise((r) => setTimeout(r, 250));
+        initData = resolveTelegramInitData();
+      }
       if (!initData) {
         throw new Error("Open app inside Telegram.");
       }
@@ -2657,7 +2764,9 @@ WEBAPP_HTML = """<!DOCTYPE html>
       } else {
         badge.textContent = t("freeBadge");
         badge.className = "badge free";
-        document.getElementById("premExpiry").textContent = t("weeklyUsed", { used: data.weekly_used });
+        const rem = data.weekly_remaining !== undefined ? data.weekly_remaining : Math.max(0, 10 - (data.weekly_used || 0));
+        const resetPart = data.weekly_reset_str ? ` • ⏳ ${data.weekly_reset_str}` : "";
+        document.getElementById("premExpiry").textContent = `${t("weeklyUsed", { used: data.weekly_used })} (${rem} left)${resetPart}`;
       }
       document.getElementById("statsInfo").textContent = t("statsFmt", {
         favs: data.favorites_count,
@@ -2693,7 +2802,13 @@ WEBAPP_HTML = """<!DOCTYPE html>
         selectRecipe(allRecipes[0].id);
 
         userCollections = Array.isArray(data.collections) ? data.collections : [];
-        applyAppLanguage(data.lang || "uk");
+        const uid = String(data.user_id || getActiveUserId() || "");
+        const savedLocalLang = uid ? localStorage.getItem(`iizhlab_u_${uid}_lang`) : "";
+        const resolvedLang = data.lang || savedLocalLang || "uk";
+        if (uid && data.lang) {
+          localStorage.setItem(`iizhlab_u_${uid}_lang`, data.lang);
+        }
+        applyAppLanguage(resolvedLang);
         renderProfileAndAirfryers(data);
       } catch (err) {
         document.getElementById("userTitle").textContent = "Access Error";
@@ -2819,6 +2934,9 @@ async def api_me(request: web.Request) -> web.Response:
             "is_premium": is_prem,
             "expires_at": get_premium_expires_at(user_id) if is_prem else "",
             "weekly_used": get_weekly_usage(user_id),
+            "weekly_limit": 10,
+            "weekly_remaining": max(0, 10 - get_weekly_usage(user_id)),
+            "weekly_reset_str": get_weekly_reset_info(user_id, profile["lang"])["reset_str"],
             "favorites_count": len(favs),
             "collections_count": len(cols),
             "collections": cols,
@@ -2839,10 +2957,15 @@ async def api_generate_recipe(request: web.Request) -> web.Response:
     query_text = str(body.get("query") or "").strip()
     if not query_text:
         return web.json_response({"error": "Вкажіть назву страви або посилання"}, status=400)
+    user_lang = get_user_profile(user_id)["lang"]
     if not check_and_increment_recipe_limit(user_id):
-        return web.json_response({"error": "Вичерпано тижневий ліміт (10 рецептів). Потрібен Преміум."}, status=403)
+        q_info = get_weekly_reset_info(user_id, user_lang)
+        return web.json_response({
+            "error": f"Ліміт 10/10 вичерпано. Таймер скинеться: {q_info['reset_str']}",
+            "quota": q_info
+        }, status=403)
     try:
-        recipe_dict, _, source_url = await generate_recipe_payload(query_text, user_id, lang=get_user_profile(user_id)["lang"])
+        recipe_dict, _, source_url = await generate_recipe_payload(query_text, user_id, lang=user_lang)
         fav_id = db_add_favorite(
             user_id=user_id,
             title=recipe_dict["title"],
@@ -2853,7 +2976,10 @@ async def api_generate_recipe(request: web.Request) -> web.Response:
         token = f"{user_id}_{abs(hash(recipe_dict['title'] + str(asyncio.get_event_loop().time()))) % 100000000}"
         save_recipe_token(token, recipe_dict, source_url=source_url, user_id=user_id)
         rec_id = f"fav_{fav_id}" if fav_id else f"tok_{token}"
+        q_info = get_weekly_reset_info(user_id, user_lang)
         return web.json_response({
+            "is_premium": is_user_premium(user_id),
+            "quota": q_info,
             "recipe": {
                 "id": rec_id,
                 "title": recipe_dict["title"],
@@ -2984,7 +3110,7 @@ async def api_language(request: web.Request) -> web.Response:
         return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = int(tg_user["id"])
     body = await request.json()
-    lang = str(body.get("lang", "uk")).strip()
+    lang = str(body.get("lang") or body.get("language") or "uk").strip()
     if lang not in ALLOWED_LANGS:
         return web.json_response({"error": "Unsupported language"}, status=400)
     set_user_lang(user_id, lang)
@@ -3044,16 +3170,13 @@ async def api_add_airfryer(request: web.Request) -> web.Response:
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
     clear_all_waiting_states(user_id)
-    is_prem = is_user_premium(user_id)
     profile = get_user_profile(user_id)
     if not profile["name"] and message.from_user.first_name:
         set_user_name(user_id, message.from_user.first_name)
     lang = profile["lang"]
-    status_text = tr(lang, "prem_active") if is_prem else tr(lang, "free_tier")
     await message.answer(
-        tr(lang, "start_msg", user_id=user_id, status_text=status_text, lang_label=LANG_LABELS[lang]),
-        parse_mode="HTML",
-        reply_markup=get_main_keyboard(is_prem=is_prem, lang=lang),
+        tr(lang, "choose_lang"),
+        reply_markup=build_language_keyboard(),
     )
 
 
@@ -3077,6 +3200,7 @@ async def cb_set_lang(callback: types.CallbackQuery):
         lang = "uk"
     set_user_lang(user_id, lang)
     is_prem = is_user_premium(user_id)
+    status_text = tr(lang, "prem_active") if is_prem else tr(lang, "free_tier")
     try:
         await callback.message.edit_text(
             tr(lang, "lang_set", lang_label=LANG_LABELS[lang]),
@@ -3084,8 +3208,14 @@ async def cb_set_lang(callback: types.CallbackQuery):
         )
     except Exception:
         pass
+    welcome_bundle = (
+        f"{tr(lang, 'start_msg', user_id=user_id, status_text=status_text, lang_label=LANG_LABELS[lang])}\n\n"
+        f"{tr(lang, 'start_explain_bot')}\n\n"
+        f"{tr(lang, 'start_explain_prem')}"
+    )
     await callback.message.answer(
-        tr(lang, "help_text"),
+        welcome_bundle,
+        parse_mode="HTML",
         reply_markup=get_main_keyboard(is_prem=is_prem, lang=lang),
     )
     await callback.answer(LANG_LABELS[lang])
@@ -3558,12 +3688,24 @@ async def handle_text_message(message: types.Message):
         )
         token = f"{user_id}_{abs(hash(recipe_dict['title'] + str(asyncio.get_event_loop().time()))) % 100000000}"
         save_recipe_token(token, recipe_dict, source_url=source_url, user_id=user_id)
+        if is_prem:
+            quota_note = tr(lang, "quota_after_gen_prem").replace("<b>", "*").replace("</b>", "*")
+        else:
+            q_info = get_weekly_reset_info(user_id, lang)
+            quota_note = tr(
+                lang,
+                "quota_after_gen_free",
+                used=q_info["used"],
+                rem=q_info["remaining"],
+                reset_str=q_info["reset_str"],
+            ).replace("<b>", "*").replace("</b>", "*")
+        final_msg = f"{formatted_msg}\n\n{quota_note}"
         kb = build_recipe_action_keyboard(token, source_url=source_url, lang=lang)
         try:
-            await wait_msg.edit_text(formatted_msg[:4090], parse_mode="Markdown", reply_markup=kb)
+            await wait_msg.edit_text(final_msg[:4090], parse_mode="Markdown", reply_markup=kb)
         except Exception as md_err:
             logging.warning("Markdown edit_text fallback: %s", md_err)
-            await wait_msg.edit_text(_strip_md_for_plain(formatted_msg)[:4090], reply_markup=kb)
+            await wait_msg.edit_text(_strip_md_for_plain(final_msg)[:4090], reply_markup=kb)
     except Exception as e:
         logging.error("Помилка генерації рецепта: %s", e, exc_info=True)
         err_short = str(e)[:180]

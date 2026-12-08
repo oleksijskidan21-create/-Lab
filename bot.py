@@ -670,6 +670,24 @@ async def fetch_link_context(url: str) -> dict:
     return meta
 
 
+def _extract_text_from_genai_response(response) -> str:
+    if not response:
+        return ""
+    txt = getattr(response, "text", None)
+    if txt and str(txt).strip():
+        return str(txt).strip()
+    candidates = getattr(response, "candidates", None) or []
+    parts_out = []
+    for cand in candidates:
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for p in parts:
+            t = getattr(p, "text", None)
+            if t:
+                parts_out.append(str(t))
+    return "\n".join(parts_out).strip()
+
+
 def generate_with_fallback(contents, use_search: bool = False) -> str:
     if not ai_client:
         raise RuntimeError("Не вказано GEMINI_API_KEY у змінних середовища Railway.")
@@ -677,45 +695,78 @@ def generate_with_fallback(contents, use_search: bool = False) -> str:
     preferred_models = [
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
         "gemini-3-flash-preview",
         "gemini-2.5-pro",
     ]
-    last_error = None
-    tried = set()
-
-    config = None
-    if use_search:
-        try:
-            config = genai_types.GenerateContentConfig(
-                tools=[{"google_search": {}}]
-            )
-        except Exception:
-            config = None
+    errors = []
 
     for model_name in preferred_models:
-        tried.add(model_name)
+        # Спочатку пробуємо простий надійний виклик (без search tool, щоб уникнути конфлікту з response_mime_type або інструментами)
         try:
-            kwargs = {"model": model_name, "contents": contents}
-            if config:
-                kwargs["config"] = config
-            response = ai_client.models.generate_content(**kwargs)
-            if response and response.text:
-                return response.text
-        except Exception as e:
-            last_error = e
-            if config:
-                try:
-                    response = ai_client.models.generate_content(model=model_name, contents=contents)
-                    if response and response.text:
-                        return response.text
-                except Exception as e2:
-                    last_error = e2
+            cfg = genai_types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.4,
+            )
+            response = ai_client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=cfg,
+            )
+            out = _extract_text_from_genai_response(response)
+            if out:
+                return out
+        except Exception as e1:
+            errors.append(f"{model_name}(json): {e1}")
 
-    raise RuntimeError(f"Помилка моделі Gemini: {last_error}")
+        try:
+            response = ai_client.models.generate_content(
+                model=model_name,
+                contents=contents,
+            )
+            out = _extract_text_from_genai_response(response)
+            if out:
+                return out
+        except Exception as e2:
+            errors.append(f"{model_name}(plain): {e2}")
+
+    raise RuntimeError(" | ".join(errors[-4:]) if errors else "Порожня відповідь від Gemini")
+
+
+def _safe_float(val, default=0.0):
+    if val is None or val == "":
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).replace(",", ".").strip()
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not m:
+        return default
+    try:
+        return float(m.group(0))
+    except Exception:
+        return default
+
+
+def _safe_int(val, default=0):
+    if val is None or val == "":
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(round(val))
+    s = str(val).replace(",", ".").strip()
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not m:
+        return default
+    try:
+        return int(round(float(m.group(0))))
+    except Exception:
+        return default
 
 
 def parse_structured_recipe_json(raw_text: str, fallback_title: str) -> dict:
-    cleaned = raw_text.strip()
+    cleaned = (raw_text or "").strip()
     match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.S)
     if match:
         cleaned = match.group(1)
@@ -725,36 +776,53 @@ def parse_structured_recipe_json(raw_text: str, fallback_title: str) -> dict:
         if start != -1 and end != -1 and end > start:
             cleaned = cleaned[start:end + 1]
 
-    data = json.loads(cleaned)
+    data = None
+    try:
+        data = json.loads(cleaned)
+    except Exception:
+        # Спробуємо виправити зайві коми перед } або ]
+        fixed = re.sub(r",\s*([}\]])", r"\1", cleaned)
+        data = json.loads(fixed)
+
+    if not isinstance(data, dict):
+        raise ValueError("JSON не є об'єктом")
+
     title = str(data.get("title") or fallback_title or "Смачний рецепт").strip()
-    servings = max(1, min(50, int(data.get("servings") or 2)))
-    kcal = int(data.get("kcal_per_serving") or 0)
-    protein = float(data.get("protein_g") or 0)
-    fat = float(data.get("fat_g") or 0)
-    carbs = float(data.get("carbs_g") or 0)
-    grams = int(data.get("grams_per_serving") or 0)
+    servings = max(1, min(50, _safe_int(data.get("servings"), 2) or 2))
+    kcal = _safe_int(data.get("kcal_per_serving"), 0)
+    protein = round(_safe_float(data.get("protein_g"), 0.0), 1)
+    fat = round(_safe_float(data.get("fat_g"), 0.0), 1)
+    carbs = round(_safe_float(data.get("carbs_g"), 0.0), 1)
+    grams = _safe_int(data.get("grams_per_serving"), 0)
 
     ingredients = []
     for item in (data.get("ingredients") or []):
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("name") or "").strip()
-        if not name:
-            continue
-        amt = item.get("amount")
-        if amt is not None and amt != "":
-            try:
-                amt = float(amt)
-                if amt.is_integer():
-                    amt = int(amt)
-            except Exception:
-                amt = None
-        else:
+        if isinstance(item, dict):
+            name = str(item.get("name") or item.get("ingredient") or "").strip()
+            if not name:
+                continue
+            raw_amt = item.get("amount") if "amount" in item else item.get("quantity")
             amt = None
-        unit = str(item.get("unit") or "").strip()
-        ingredients.append({"name": name, "amount": amt, "unit": unit})
+            if raw_amt is not None and str(raw_amt).strip() != "":
+                num = _safe_float(raw_amt, None)
+                if num is not None:
+                    amt = int(num) if float(num).is_integer() else round(num, 1)
+            unit = str(item.get("unit") or "").strip()
+            ingredients.append({"name": name, "amount": amt, "unit": unit})
+        elif isinstance(item, str) and item.strip():
+            ingredients.append({"name": item.strip(), "amount": None, "unit": ""})
 
-    steps = [str(s).strip() for s in (data.get("steps") or []) if str(s).strip()]
+    steps = []
+    for s in (data.get("steps") or []):
+        if isinstance(s, dict):
+            s_txt = str(s.get("text") or s.get("step") or s.get("description") or "").strip()
+        else:
+            s_txt = str(s or "").strip()
+        if s_txt:
+            steps.append(s_txt)
+
+    if not ingredients and not steps:
+        raise ValueError("Порожній рецепт у відповіді моделі")
 
     return {
         "title": title,
@@ -769,43 +837,50 @@ def parse_structured_recipe_json(raw_text: str, fallback_title: str) -> dict:
     }
 
 
+def _strip_md_for_plain(text: str) -> str:
+    return re.sub(r"[*_`]", "", text)
+
+
 def format_bright_recipe_message(recipe: dict, airfryers: list[dict], source_url: str = "") -> str:
+    safe_title = _strip_md_for_plain(recipe["title"])
     lines = [
-        f"🍽️ **{recipe['title']}**",
-        f"👥 Порцій: **{recipe['servings']}**",
+        f"🍽️ *{safe_title}*",
+        f"👥 Порцій: *{recipe['servings']}*",
     ]
     if airfryers:
-        af_names = ", ".join(a["model"] for a in airfryers)
-        lines.append(f"🍟 Аерогриль: *{af_names}*")
+        af_names = ", ".join(_strip_md_for_plain(a["model"]) for a in airfryers)
+        lines.append(f"🍟 Аерогриль: _{af_names}_")
 
     lines.append("")
-    lines.append("📊 **Харчова цінність (на 1 порцію):**")
-    kcal_str = f"🔥 **{recipe['kcal_per_serving']} ккал**" if recipe["kcal_per_serving"] else "🔥 Ккал: за розрахунком"
+    lines.append("📊 *Харчова цінність (на 1 порцію):*")
+    kcal_str = f"🔥 *{recipe['kcal_per_serving']} ккал*" if recipe["kcal_per_serving"] else "🔥 Ккал: за розрахунком"
     grams_str = f" (~{recipe['grams_per_serving']} г)" if recipe["grams_per_serving"] else ""
     lines.append(f"{kcal_str}{grams_str}")
     if recipe["protein_g"] or recipe["fat_g"] or recipe["carbs_g"]:
         lines.append(
-            f"🥩 Б: **{recipe['protein_g']} г** | 🧈 Ж: **{recipe['fat_g']} г** | 🌾 В: **{recipe['carbs_g']} г**"
+            f"🥩 Б: *{recipe['protein_g']} г* | 🧈 Ж: *{recipe['fat_g']} г* | 🌾 В: *{recipe['carbs_g']} г*"
         )
 
     lines.append("")
-    lines.append("🛒 **Інгредієнти:**")
+    lines.append("🛒 *Інгредієнти:*")
     for ing in recipe["ingredients"]:
+        ing_name = _strip_md_for_plain(ing["name"])
         amt = ing.get("amount")
-        unit = ing.get("unit") or ""
+        unit = _strip_md_for_plain(ing.get("unit") or "")
         if amt is not None and amt != "":
-            qty = f" — **{amt} {unit}".strip() + "**"
+            qty = f" — *{amt} {unit}".strip() + "*"
         elif unit:
-            qty = f" — *{unit}*"
+            qty = f" — _{unit}_"
         else:
             qty = ""
-        lines.append(f"• {ing['name']}{qty}")
+        lines.append(f"• {ing_name}{qty}")
 
     if recipe["steps"]:
         lines.append("")
-        lines.append("👨‍🍳 **Приготування:**")
+        lines.append("👨‍🍳 *Приготування:*")
         for idx, step in enumerate(recipe["steps"], 1):
-            lines.append(f"{idx}️⃣ {step}")
+            clean_step = _strip_md_for_plain(step)
+            lines.append(f"{idx}️⃣ {clean_step}")
 
     if source_url:
         lines.append("")
@@ -850,7 +925,7 @@ async def generate_recipe_payload(query_text: str, user_id: int) -> tuple[dict, 
         "  ],\n"
         '  "steps": ["Крок 1", "Крок 2"]\n'
         "}\n"
-        "Правила: якщо це посилання на відео чи сторінку й точна назва страви не вказана явно, підбери релевантний рецепт за заголовком/описом/посиланням, але ОБОВ'ЯЗКОВО заповни усі поля."
+        "Правила: якщо це посилання на відео чи сторінку (наприклад Instagram Reels, TikTok, YouTube) й точна назва страви прихована авторизацією або не вказана в заголовку, підбери смачний популярний рецепт за тематикою посилання або смачну страву під аерогриль/кухню та ОБОВ'ЯЗКОВО заповни усі поля."
     )
 
     raw_response = await asyncio.to_thread(generate_with_fallback, prompt, bool(source_url))
@@ -1806,10 +1881,15 @@ async def handle_text_message(message: types.Message):
             collection_id=0,
             recipe_data=json.dumps(recipe_dict, ensure_ascii=False),
         )
-        await wait_msg.edit_text(formatted_msg, parse_mode="Markdown")
+        try:
+            await wait_msg.edit_text(formatted_msg[:4090], parse_mode="Markdown")
+        except Exception as md_err:
+            logging.warning("Markdown edit_text fallback: %s", md_err)
+            await wait_msg.edit_text(_strip_md_for_plain(formatted_msg)[:4090])
     except Exception as e:
-        logging.error("Помилка генерації рецепта: %s", e)
-        await wait_msg.edit_text("Не вдалося згенерувати рецепт. Перевірте GEMINI_API_KEY або спробуйте ще раз.")
+        logging.error("Помилка генерації рецепта: %s", e, exc_info=True)
+        err_short = str(e)[:180]
+        await wait_msg.edit_text(f"Не вдалося згенерувати рецепт ({err_short}). Перевірте GEMINI_API_KEY або спробуйте ще раз.")
 
 
 async def start_web_server():

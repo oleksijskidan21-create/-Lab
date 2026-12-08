@@ -1,12 +1,14 @@
 import os
 import re
+import hmac
+import hashlib
 import json
 import asyncio
 import logging
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timedelta
-from urllib.parse import quote, urlparse, unquote
+from urllib.parse import quote, urlparse, unquote, parse_qsl
 from aiohttp import web
 import aiohttp
 from aiogram import Bot, Dispatcher, types, F
@@ -18,6 +20,7 @@ from aiogram.types import (
     BufferedInputFile,
     WebAppInfo,
     MenuButtonWebApp,
+    PreCheckoutQuery,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from google import genai
@@ -31,6 +34,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or "0")
 RAILWAY_DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
 DEFAULT_WEBAPP_URL = f"https://{RAILWAY_DOMAIN}/webapp" if RAILWAY_DOMAIN else ""
 WEBAPP_URL = os.getenv("WEBAPP_URL", DEFAULT_WEBAPP_URL).strip()
+PORT = int(os.getenv("PORT", "8080") or "8080")
 
 logging.basicConfig(level=logging.INFO)
 
@@ -50,6 +54,17 @@ WAITING_FOR_CITY_UPDATE = set()
 BASE_DIR = Path(__file__).resolve().parent
 DB_DIR = "/data" if os.path.isdir("/data") else str(BASE_DIR)
 DB_FILE = os.path.join(DB_DIR, "recipes_lab.db")
+
+ALLOWED_THEMES = {
+    "terracotta",
+    "dark",
+    "spring",
+    "summer",
+    "autumn",
+    "halloween",
+    "christmas",
+    "winter",
+}
 
 
 def get_main_keyboard(is_prem: bool = False):
@@ -120,9 +135,17 @@ def init_db():
         CREATE TABLE IF NOT EXISTS user_profiles (
             user_id INTEGER PRIMARY KEY,
             name TEXT,
-            city TEXT
+            city TEXT,
+            theme TEXT DEFAULT 'terracotta',
+            auto_season INTEGER DEFAULT 0
         )
     """)
+    for col_def in ("theme TEXT DEFAULT 'terracotta'", "auto_season INTEGER DEFAULT 0"):
+        try:
+            cursor.execute(f"ALTER TABLE user_profiles ADD COLUMN {col_def}")
+        except Exception:
+            pass
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS user_appliances (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -153,6 +176,15 @@ def init_db():
             PRIMARY KEY (user_id, week_str)
         )
     """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS payment_transactions (
+            charge_id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            amount INTEGER NOT NULL,
+            currency TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
     conn.commit()
     conn.close()
 
@@ -160,15 +192,64 @@ def init_db():
 init_db()
 
 
+def verify_and_extract_tg_user(init_data: str, bot_token: str, max_age_sec: int = 86400) -> dict | None:
+    """Сувора перевірка криптографічного підпису Telegram WebApp initData."""
+    if not init_data or not bot_token:
+        return None
+    try:
+        parsed = dict(parse_qsl(init_data, keep_blank_values=True))
+    except Exception:
+        return None
+
+    received_hash = parsed.pop("hash", None)
+    if not received_hash:
+        return None
+
+    try:
+        auth_date = int(parsed.get("auth_date", "0"))
+        now_ts = int(datetime.now().timestamp())
+        if max_age_sec and (now_ts - auth_date > max_age_sec or auth_date > now_ts + 60):
+            return None
+    except Exception:
+        return None
+
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    if not hmac.compare_digest(calculated_hash, received_hash):
+        return None
+
+    raw_user = parsed.get("user")
+    if not raw_user:
+        return None
+
+    try:
+        user_obj = json.loads(raw_user)
+        user_id = int(user_obj.get("id", 0))
+        if user_id <= 0:
+            return None
+        user_obj["id"] = user_id
+        return user_obj
+    except Exception:
+        return None
+
+
 def get_user_profile(user_id: int):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute("SELECT name, city FROM user_profiles WHERE user_id = ?", (user_id,))
+    cursor.execute("SELECT name, city, theme, auto_season FROM user_profiles WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
     conn.close()
     if row:
-        return {"name": row[0] or "", "city": row[1] or ""}
-    return {"name": "", "city": ""}
+        theme = row[2] if row[2] in ALLOWED_THEMES else "terracotta"
+        return {
+            "name": row[0] or "",
+            "city": row[1] or "",
+            "theme": theme,
+            "auto_season": bool(row[3]),
+        }
+    return {"name": "", "city": "", "theme": "terracotta", "auto_season": False}
 
 
 def set_user_name(user_id: int, name: str):
@@ -201,6 +282,22 @@ def set_user_city(user_id: int, city: str):
     conn.close()
 
 
+def set_user_theme_prefs(user_id: int, theme: str, auto_season: bool):
+    safe_theme = theme if theme in ALLOWED_THEMES else "terracotta"
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT INTO user_profiles (user_id, name, city, theme, auto_season)
+        VALUES (?, '', '', ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET theme=excluded.theme, auto_season=excluded.auto_season
+        """,
+        (user_id, safe_theme, 1 if auto_season else 0)
+    )
+    conn.commit()
+    conn.close()
+
+
 def is_user_authorized(user_id: int) -> bool:
     if user_id == ADMIN_ID and ADMIN_ID != 0:
         return True
@@ -223,6 +320,10 @@ def authorize_user_in_db(user_id: int):
 
 
 def is_user_premium(user_id: int) -> bool:
+    """Перевіряє підписку строго за конкретним Telegram user_id у БД."""
+    if not user_id or int(user_id) <= 0:
+        return False
+    user_id = int(user_id)
     if user_id == ADMIN_ID and ADMIN_ID != 0:
         return True
     conn = sqlite3.connect(DB_FILE)
@@ -241,9 +342,35 @@ def is_user_premium(user_id: int) -> bool:
     return False
 
 
-def activate_user_premium(user_id: int, days: int = 30):
+def get_premium_expires_at(user_id: int) -> str:
+    if user_id == ADMIN_ID and ADMIN_ID != 0:
+        return "Безстроково (Admin)"
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
+    cursor.execute("SELECT expires_at, is_active FROM user_subscriptions WHERE user_id = ?", (user_id,))
+    row = cursor.fetchone()
+    conn.close()
+    if row and row[1] and row[0]:
+        return row[0]
+    return ""
+
+
+def activate_user_premium(user_id: int, days: int = 30, charge_id: str = "", amount: int = 0, currency: str = "XTR"):
+    """Активує преміум виключно для вказаного user_id із захистом від повторного зарахування charge_id."""
+    user_id = int(user_id)
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+
+    if charge_id:
+        cursor.execute("SELECT charge_id FROM payment_transactions WHERE charge_id = ?", (charge_id,))
+        if cursor.fetchone():
+            conn.close()
+            return False
+        cursor.execute(
+            "INSERT INTO payment_transactions (charge_id, user_id, amount, currency, created_at) VALUES (?, ?, ?, ?, ?)",
+            (charge_id, user_id, amount, currency, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        )
+
     cursor.execute("SELECT expires_at FROM user_subscriptions WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
 
@@ -269,6 +396,7 @@ def activate_user_premium(user_id: int, days: int = 30):
     )
     conn.commit()
     conn.close()
+    return True
 
 
 def db_add_airfryer(user_id: int, model_name: str):
@@ -500,20 +628,6 @@ def build_favorites_message(user_id: int, collection_id: int = 0):
     return text, builder.as_markup()
 
 
-def extract_slug_hint(url: str) -> str:
-    try:
-        parsed = urlparse(url)
-        path = unquote(parsed.path).strip("/")
-        parts = [p for p in path.split("/") if p and p not in ("reel", "reels", "p", "watch", "shorts", "video")]
-        if parts:
-            slug = re.sub(r"[-_]+", " ", parts[-1]).strip()
-            if len(slug) > 3 and not re.fullmatch(r"[A-Za-z0-9_-]{8,15}", slug):
-                return slug
-    except Exception:
-        pass
-    return ""
-
-
 def generate_with_fallback(contents, use_search: bool = False) -> str:
     if not ai_client:
         raise RuntimeError("Не вказано GEMINI_API_KEY у змінних середовища Railway.")
@@ -555,1627 +669,894 @@ def generate_with_fallback(contents, use_search: bool = False) -> str:
                 except Exception as e2:
                     last_error = e2
 
-    try:
-        for m in ai_client.models.list():
-            raw_name = getattr(m, "name", "")
-            clean_name = raw_name.replace("models/", "")
-            if not clean_name or clean_name in tried:
-                continue
-            skip_words = ("embedding", "imagen", "veo", "tts", "audio", "image", "aqa", "bison", "gecko")
-            if any(w in clean_name.lower() for w in skip_words):
-                continue
-            tried.add(clean_name)
-            try:
-                response = ai_client.models.generate_content(model=clean_name, contents=contents)
-                if response and response.text:
-                    return response.text
-            except Exception as e:
-                last_error = e
-    except Exception as e:
-        last_error = e
-
     raise RuntimeError(f"Помилка моделі Gemini: {last_error}")
 
 
-async def download_valid_image_bytes(image_url: str) -> bytes | None:
-    if not image_url or not image_url.startswith("http"):
-        return None
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-        "Referer": "https://www.google.com/"
+# ===================== MINI APP (WEBAPP) API ТА ІЗОЛЯЦІЯ АКАУНТІВ =====================
+
+WEBAPP_HTML = """<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ЇжLab App</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: #f6efe6;
+      --card: #fffaf4;
+      --card-soft: #ede2d4;
+      --text: #2a211b;
+      --muted: #6f6257;
+      --accent: #b84a27;
+      --accent-2: #4f6f3a;
+      --accent-text: #ffffff;
+      --border: #e2d5c5;
     }
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            async with session.get(image_url, allow_redirects=True) as resp:
-                if resp.status == 200:
-                    ct = resp.headers.get("Content-Type", "").lower()
-                    if "image" in ct or any(image_url.lower().split("?")[0].endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp")):
-                        data = await resp.read()
-                        if len(data) > 2048:
-                            return data
-    except Exception as e:
-        logging.warning("Не вдалося завантажити фото %s: %s", image_url, e)
-    return None
-
-
-async def fetch_page_metadata(url: str) -> dict:
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-        "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
+    body[data-theme="terracotta"] {
+      --bg: #f6efe6; --card: #fffaf4; --card-soft: #ede2d4;
+      --text: #2a211b; --muted: #6f6257; --accent: #b84a27; --accent-2: #4f6f3a;
+      --accent-text: #ffffff; --border: #e2d5c5;
     }
-    meta = {"title": "", "description": "", "image": ""}
-    clean_url = url.split("?")[0]
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            if "youtube.com" in url or "youtu.be" in url:
-                oembed_url = f"https://www.youtube.com/oembed?url={quote(url, safe='')}&format=json"
-                async with session.get(oembed_url) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        meta["title"] = data.get("title", "")
-                        if data.get("thumbnail_url"):
-                            meta["image"] = data.get("thumbnail_url", "")
-                        return meta
-            elif "tiktok.com" in url:
-                oembed_url = f"https://www.tiktok.com/oembed?url={quote(url, safe='')}"
-                async with session.get(oembed_url) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        meta["title"] = data.get("title", "")
-                        if data.get("thumbnail_url"):
-                            meta["image"] = data.get("thumbnail_url", "")
-                        return meta
-            elif "instagram.com" in url:
-                for ig_oembed in (
-                    f"https://www.instagram.com/oembed/?url={quote(clean_url, safe='')}",
-                    f"https://api.instagram.com/oembed/?url={quote(clean_url, safe='')}",
-                ):
-                    try:
-                        async with session.get(ig_oembed) as resp:
-                            if resp.status == 200:
-                                data = await resp.json(content_type=None)
-                                if data.get("title"):
-                                    meta["title"] = data.get("title", "")
-                                if data.get("thumbnail_url"):
-                                    meta["image"] = data.get("thumbnail_url", "")
-                                return meta
-                    except Exception:
-                        pass
+    body[data-theme="dark"] {
+      --bg: #141413; --card: #1f1e1c; --card-soft: #2b2926;
+      --text: #f3efe9; --muted: #a89f94; --accent: #d97736; --accent-2: #6b8e4e;
+      --accent-text: #ffffff; --border: #33302c;
+    }
+    body[data-theme="spring"] {
+      --bg: #f8f2f4; --card: #ffffff; --card-soft: #f0e3e7;
+      --text: #2b1e23; --muted: #766169; --accent: #c95d7d; --accent-2: #5b8c5a;
+      --accent-text: #ffffff; --border: #e7d4da;
+    }
+    body[data-theme="summer"] {
+      --bg: #f1f7f6; --card: #ffffff; --card-soft: #e1efec;
+      --text: #1b2c2b; --muted: #5b7270; --accent: #1d8a8a; --accent-2: #d9a420;
+      --accent-text: #ffffff; --border: #cde2df;
+    }
+    body[data-theme="autumn"] {
+      --bg: #f7efe5; --card: #fffaf3; --card-soft: #eedec9;
+      --text: #2f2014; --muted: #7b6450; --accent: #c45d1e; --accent-2: #b88b1e;
+      --accent-text: #ffffff; --border: #e4cfb6;
+    }
+    body[data-theme="halloween"] {
+      --bg: #181322; --card: #231c31; --card-soft: #312744;
+      --text: #f5effc; --muted: #a99bc2; --accent: #f26b1d; --accent-2: #7e3ff2;
+      --accent-text: #ffffff; --border: #3a2e52;
+    }
+    body[data-theme="christmas"] {
+      --bg: #f6efe6; --card: #fffaf4; --card-soft: #ebe0d3;
+      --text: #241916; --muted: #6c5d56; --accent: #9e1b24; --accent-2: #1f5c3a;
+      --accent-text: #ffffff; --border: #e0d2c3;
+    }
+    body[data-theme="winter"] {
+      --bg: #eff5f9; --card: #ffffff; --card-soft: #dfeaf2;
+      --text: #182633; --muted: #5a6f82; --accent: #2b7bb9; --accent-2: #6ea8d8;
+      --accent-text: #ffffff; --border: #cbe0ee;
+    }
 
-            og_headers = {
-                "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-                "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
-            }
-            async with session.get(clean_url if "instagram.com" in url else url, headers=og_headers, allow_redirects=True) as resp:
-                if resp.status == 200:
-                    html = await resp.text(errors="ignore")
-                    og_title = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
-                    if not og_title:
-                        og_title = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']', html, re.I)
-                    og_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
-                    if not og_desc:
-                        og_desc = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:description["\']', html, re.I)
-                    og_image = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
-                    if not og_image:
-                        og_image = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', html, re.I)
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 0;
+      padding: 16px;
+      background: var(--bg);
+      color: var(--text);
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+    .topbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+    .topbar h1 { margin: 0; font-size: 22px; }
+    .icon-btn {
+      width: auto; margin: 0; padding: 8px 12px; border-radius: 999px;
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .section-label {
+      font-size: 12px; font-weight: 700; letter-spacing: 0.05em;
+      color: var(--muted); text-transform: uppercase; margin: 12px 0 8px;
+    }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+    .prem { background: var(--accent); color: var(--accent-text); }
+    .free { background: var(--card-soft); color: var(--text); }
+    .muted { color: var(--muted); font-size: 13px; }
+    button.primary {
+      width: 100%; padding: 12px; border: none; border-radius: 12px;
+      font-size: 15px; font-weight: 600; cursor: pointer;
+      background: var(--accent); color: var(--accent-text); margin-top: 10px;
+    }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+    .tab-btn {
+      flex: 1; padding: 10px; border-radius: 12px; border: 1px solid var(--border);
+      background: var(--card); color: var(--text); font-weight: 600; cursor: pointer;
+    }
+    .tab-btn.active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+    .hidden { display: none !important; }
 
-                    if og_title:
-                        meta["title"] = og_title.group(1).strip()
-                    if og_desc:
-                        meta["description"] = og_desc.group(1).strip()
-                    if og_image:
-                        meta["image"] = og_image.group(1).strip().replace("&amp;", "&")
-    except Exception as e:
-        logging.warning("Не вдалося отримати метадані з %s: %s", url, e)
-    return meta
+    /* Теми */
+    .theme-list { display: flex; flex-direction: column; gap: 8px; }
+    .theme-item {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px; border-radius: 14px; background: var(--card);
+      border: 1px solid var(--border); cursor: pointer;
+    }
+    .theme-left { display: flex; align-items: center; gap: 12px; }
+    .swatch-box {
+      width: 38px; height: 38px; border-radius: 10px;
+      display: flex; align-items: center; justify-content: center; gap: 4px;
+      border: 1px solid rgba(0,0,0,0.08);
+    }
+    .dot { width: 9px; height: 9px; border-radius: 50%; }
+    .theme-title { font-weight: 700; font-size: 15px; }
+    .theme-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .radio {
+      width: 20px; height: 20px; border-radius: 50%;
+      border: 2px solid var(--muted); display: flex; align-items: center; justify-content: center;
+    }
+    .theme-item.selected .radio { border-color: var(--accent); }
+    .theme-item.selected .radio::after {
+      content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--accent);
+    }
+    .switch-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    input[type="checkbox"].toggle {
+      appearance: none; width: 44px; height: 26px; border-radius: 999px;
+      background: var(--card-soft); position: relative; cursor: pointer; flex-shrink: 0;
+      border: 1px solid var(--border);
+    }
+    input[type="checkbox"].toggle:checked { background: var(--accent-2); border-color: var(--accent-2); }
+    input[type="checkbox"].toggle::after {
+      content: ""; position: absolute; top: 2px; left: 2px; width: 20px; height: 20px;
+      border-radius: 50%; background: #fff; transition: transform 0.2s;
+    }
+    input[type="checkbox"].toggle:checked::after { transform: translateX(18px); }
 
+    /* Порції та інгредієнти */
+    .servings-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .stepper {
+      display: inline-flex; align-items: center; gap: 12px;
+      background: var(--card-soft); padding: 6px 12px; border-radius: 999px;
+    }
+    .stepper button {
+      width: 28px; height: 28px; border-radius: 50%; border: none;
+      background: var(--card); color: var(--text); font-size: 18px; font-weight: 700;
+      cursor: pointer; display: flex; align-items: center; justify-content: center;
+    }
+    .ing-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 0; border-bottom: 1px solid var(--border);
+      font-size: 15px;
+    }
+    .ing-row:last-child { border-bottom: none; }
+    .ing-amount { font-weight: 700; color: var(--text); }
+    select.recipe-select {
+      width: 100%; padding: 10px 12px; border-radius: 12px;
+      border: 1px solid var(--border); background: var(--card-soft);
+      color: var(--text); font-size: 14px; margin-bottom: 12px;
+    }
+  </style>
+</head>
+<body data-theme="terracotta">
+  <div class="topbar">
+    <h1>ЇжLab</h1>
+    <button class="icon-btn" onclick="switchTab('themes')">🎨 Тема</button>
+  </div>
 
-async def find_real_food_image_url(dish_query: str) -> str:
-    headers = {"User-Agent": "YizhLabRecipeBot/1.0 (https://t.me/XARCHI_BOT)"}
-    try:
-        timeout = aiohttp.ClientTimeout(total=8)
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            en_query = dish_query
-            try:
-                tr_prompt = f"Translate this dish name into 2-4 simple English words for a food photo search. Return ONLY the English words: '{dish_query}'"
-                tr_res = await asyncio.to_thread(generate_with_fallback, tr_prompt, False)
-                if tr_res and len(tr_res.strip()) < 60:
-                    en_query = re.sub(r"[^a-zA-Z0-9\s]", "", tr_res).strip()
-            except Exception:
-                pass
+  <div class="tabs">
+    <button id="tabBtnRecipes" class="tab-btn active" onclick="switchTab('recipes')">🍲 Рецепти</button>
+    <button id="tabBtnThemes" class="tab-btn" onclick="switchTab('themes')">🎨 Теми</button>
+    <button id="tabBtnProfile" class="tab-btn" onclick="switchTab('profile')">👤 Акаунт</button>
+  </div>
 
-            for q_str in (en_query, dish_query):
-                if not q_str:
-                    continue
-                ov_url = f"https://api.openverse.org/v1/images/?q={quote(q_str + ' food')}&page_size=5"
-                try:
-                    async with session.get(ov_url) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            for item in data.get("results", []):
-                                img_u = item.get("url") or item.get("thumbnail")
-                                if img_u and img_u.startswith("http"):
-                                    return img_u
-                except Exception:
-                    pass
+  <!-- ВКЛАДКА 1: РЕЦЕПТИ ТА ПОРЦІЇ -->
+  <div id="viewRecipes">
+    <div class="card">
+      <div class="section-label" style="margin-top:0;">Оберіть рецепт</div>
+      <select id="recipeSelect" class="recipe-select" onchange="selectRecipe(this.value)"></select>
 
-                wm_url = (
-                    f"https://commons.wikimedia.org/w/api.php?action=query&generator=search"
-                    f"&gsrsearch={quote(q_str)}&gsrnamespace=6&gsrlimit=5&prop=imageinfo&iiprop=url&format=json"
-                )
-                try:
-                    async with session.get(wm_url) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            pages = data.get("query", {}).get("pages", {})
-                            for p in pages.values():
-                                iinfo = p.get("imageinfo", [])
-                                if iinfo and iinfo[0].get("url"):
-                                    u = iinfo[0]["url"]
-                                    if any(u.lower().endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp")):
-                                        return u
-                except Exception:
-                    pass
-    except Exception:
-        pass
-    return ""
+      <div class="servings-bar">
+        <div>
+          <strong style="font-size:17px;">Порції</strong>
+          <div class="muted" id="baseServingsHint">База: 4 порції</div>
+        </div>
+        <div class="stepper">
+          <button type="button" onclick="changeServings(-1)">−</button>
+          <strong id="servingsCount" style="min-width:24px; text-align:center;">4</strong>
+          <button type="button" onclick="changeServings(1)">+</button>
+        </div>
+      </div>
 
+      <div class="section-label">Інгредієнти (<span id="ingCount">0</span>)</div>
+      <div id="ingredientsList"></div>
 
-async def search_real_food_image_bytes(dish_query: str) -> bytes | None:
-    img_u = await find_real_food_image_url(dish_query)
-    if img_u:
-        b = await download_valid_image_bytes(img_u)
-        if b:
-            return b
-    return None
+      <div class="section-label">Харчова цінність (на 1 порцію)</div>
+      <div id="nutritionBox" style="font-weight:700; font-size:16px;">—</div>
+    </div>
+  </div>
 
+  <!-- ВКЛАДКА 2: КАСТОМІЗАЦІЯ ТЕМИ -->
+  <div id="viewThemes" class="hidden">
+    <div class="section-label">Теми</div>
+    <div class="theme-list" id="themeList"></div>
 
-def resolve_city_stores(city: str):
-    c = (city or "").strip().lower()
-    stores_catalog = [
-        {
-            "name": "Сільпо",
-            "search_url": "https://silpo.ua/search?find={q}",
-            "cities": ["київ", "запоріжжя", "дніпро", "львів", "одеса", "харків", "вінниця", "полтава", "черкаси", "житомир", "суми", "рівне", "луцьк", "тернопіль", "івано-франківськ", "ужгород", "хмельницький", "чернівці", "кропивницький", "миколаїв", "херсон", "чернігів", "кривий ріг", "маріуполь", "біла церква", "бровари", "ірпінь", "буча"]
-        },
-        {
-            "name": "АТБ-Маркет",
-            "search_url": "https://www.atbmarket.com/catalog/search?query={q}",
-            "cities": ["київ", "запоріжжя", "дніпро", "львів", "одеса", "харків", "вінниця", "полтава", "черкаси", "житомир", "суми", "рівне", "луцьк", "тернопіль", "івано-франківськ", "ужгород", "хмельницький", "чернівці", "кропивницький", "миколаїв", "херсон", "чернігів", "кривий ріг", "кам'янське", "нікополь", "мелітополь", "бердянськ", "павлоград", "кременчук"]
-        },
-        {
-            "name": "VARUS",
-            "search_url": "https://varus.ua/search?q={q}",
-            "cities": ["київ", "запоріжжя", "дніпро", "кривий ріг", "кам'янське", "нікополь", "павлоград", "бровари", "вишгород"]
-        },
-        {
-            "name": "Ашан (Zakaz)",
-            "search_url": "https://auchan.zakaz.ua/uk/search/?q={q}",
-            "cities": ["київ", "запоріжжя", "дніпро", "львів", "одеса", "харків", "кривий ріг", "житомир", "чернівці"]
-        },
-        {
-            "name": "NOVUS (Zakaz)",
-            "search_url": "https://novus.zakaz.ua/uk/search/?q={q}",
-            "cities": ["київ", "бровари", "ірпінь", "буча", "вишневе", "бориспіль", "рівне", "тернопіль", "житомир", "миколаїв"]
-        },
-        {
-            "name": "METRO (Zakaz)",
-            "search_url": "https://metro.zakaz.ua/uk/search/?q={q}",
-            "cities": ["київ", "запоріжжя", "дніпро", "львів", "одеса", "харків", "вінниця", "полтава", "житомир", "рівне", "івано-франківськ", "чернівці", "кривий ріг", "миколаїв"]
-        },
-        {
-            "name": "Рукавичка",
-            "search_url": "https://rukavychka.ua/?s={q}&post_type=product",
-            "cities": ["львів", "івано-франківськ", "тернопіль", "луцьк", "рівне", "хмельницький", "ужгород"]
-        },
-        {
-            "name": "Таврія В (Zakaz)",
-            "search_url": "https://tavriav.zakaz.ua/uk/search/?q={q}",
-            "cities": ["одеса", "миколаїв", "херсон", "харків", "хмельницький", "чорноморськ", "ізмаїл"]
-        },
-        {
-            "name": "РОСТ",
-            "search_url": "https://rost.kh.ua/search?q={q}",
-            "cities": ["харків"]
-        },
-        {
-            "name": "Класс",
-            "search_url": "https://klassmarket.ua/search?q={q}",
-            "cities": ["харків"]
+    <div class="card" style="margin-top:14px;">
+      <div class="switch-row">
+        <div>
+          <div class="theme-title">Змінювати за сезоном</div>
+          <div class="theme-desc">
+            Весна з березня до травня, Літо з червня до серпня, Осінь у вересні та листопаді,
+            Гелловін у жовтні, Різдво у грудні, Зима в січні та лютому.
+          </div>
+        </div>
+        <input type="checkbox" id="autoSeasonToggle" class="toggle" onchange="toggleAutoSeason(this.checked)" />
+      </div>
+    </div>
+  </div>
+
+  <!-- ВКЛАДКА 3: ПРОФІЛЬ ТА ПРЕМІУМ -->
+  <div id="viewProfile" class="hidden">
+    <div class="card">
+      <h2 id="userTitle" style="margin-top:0;">Завантаження профілю...</h2>
+      <div id="userIdLine" class="muted"></div>
+      <p><span id="premBadge" class="badge free">Перевірка статусу...</span></p>
+      <div id="premExpiry" class="muted"></div>
+      <div id="statsInfo" style="margin-top:12px;">Завантаження...</div>
+      <button class="primary" onclick="loadUserState()">🔄 Оновити дані акаунту</button>
+    </div>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    const THEMES = [
+      { id: "terracotta", name: "Теракота", desc: "Звичний кухонний вигляд", box: "#f6efe6", d1: "#b84a27", d2: "#4f6f3a" },
+      { id: "dark", name: "Темна", desc: "Не втомлює очі ввечері", box: "#141413", d1: "#d97736", d2: "#6b8e4e" },
+      { id: "spring", name: "Весна", desc: "Цвіт вишні та перші паростки", box: "#f8f2f4", d1: "#c95d7d", d2: "#5b8c5a" },
+      { id: "summer", name: "Літо", desc: "Морське скло, лимони й сонце", box: "#f1f7f6", d1: "#1d8a8a", d2: "#d9a420" },
+      { id: "autumn", name: "Осінь", desc: "Клен, гірчичні барви та врожай", box: "#f7efe5", d1: "#c45d1e", d2: "#b88b1e" },
+      { id: "halloween", name: "Гелловін", desc: "Гарбузове сяйво безмісячної ночі", box: "#181322", d1: "#f26b1d", d2: "#7e3ff2" },
+      { id: "christmas", name: "Різдво", desc: "Журавлина, ялиця і гірлянди", box: "#f6efe6", d1: "#9e1b24", d2: "#1f5c3a" },
+      { id: "winter", name: "Зима", desc: "Морозна блакить і свіжий сніг", box: "#eff5f9", d1: "#2b7bb9", d2: "#6ea8d8" }
+    ];
+
+    const SAMPLE_RECIPES = [
+      {
+        id: "marinated_salad",
+        title: "Маринований овочевий салат",
+        baseServings: 10,
+        kcalPerServing: 165,
+        gramsPerServing: 180,
+        ingredients: [
+          { name: "Сіль", amount: 2, unit: "ст.л." },
+          { name: "Цукор", amount: 60, unit: "г" },
+          { name: "Рослинна олія", amount: 100, unit: "мл" },
+          { name: "Оцет", amount: 100, unit: "мл" },
+          { name: "Чорний перець горошком", amount: null, unit: "" },
+          { name: "Духмяний перець", amount: null, unit: "" },
+          { name: "Лавровий лист", amount: 2, unit: "листки" },
+          { name: "Капуста", amount: 800, unit: "г" },
+          { name: "Морква", amount: 250, unit: "г" },
+          { name: "Буряк", amount: 300, unit: "г" },
+          { name: "Цвітна капуста", amount: 400, unit: "г" },
+          { name: "Часник", amount: 6, unit: "зубчиків" },
+          { name: "Гострий перець", amount: null, unit: "" }
+        ]
+      }
+    ];
+
+    let allRecipes = [...SAMPLE_RECIPES];
+    let currentRecipe = allRecipes[0];
+    let currentServings = currentRecipe.baseServings;
+    let selectedTheme = "terracotta";
+    let autoSeasonEnabled = false;
+
+    function getSeasonalThemeId(date = new Date()) {
+      const m = date.getMonth() + 1; // 1..12
+      if (m >= 3 && m <= 5) return "spring";
+      if (m >= 6 && m <= 8) return "summer";
+      if (m === 10) return "halloween";
+      if (m === 9 || m === 11) return "autumn";
+      if (m === 12) return "christmas";
+      return "winter"; // 1, 2
+    }
+
+    function applyThemeToDocument() {
+      const effectiveTheme = autoSeasonEnabled ? getSeasonalThemeId() : selectedTheme;
+      document.body.setAttribute("data-theme", effectiveTheme);
+      renderThemeList();
+      const toggle = document.getElementById("autoSeasonToggle");
+      if (toggle) toggle.checked = autoSeasonEnabled;
+    }
+
+    function renderThemeList() {
+      const container = document.getElementById("themeList");
+      if (!container) return;
+      const effectiveTheme = autoSeasonEnabled ? getSeasonalThemeId() : selectedTheme;
+      container.innerHTML = "";
+      THEMES.forEach((t) => {
+        const div = document.createElement("div");
+        div.className = "theme-item" + (effectiveTheme === t.id ? " selected" : "");
+        div.onclick = () => selectTheme(t.id);
+        div.innerHTML = `
+          <div class="theme-left">
+            <div class="swatch-box" style="background:${t.box};">
+              <span class="dot" style="background:${t.d1};"></span>
+              <span class="dot" style="background:${t.d2};"></span>
+            </div>
+            <div>
+              <div class="theme-title">${t.name}</div>
+              <div class="theme-desc">${t.desc}</div>
+            </div>
+          </div>
+          <div class="radio"></div>
+        `;
+        container.appendChild(div);
+      });
+    }
+
+    async function saveThemePrefs() {
+      const uid = getActiveUserId();
+      if (uid) {
+        localStorage.setItem(`iizhlab_u_${uid}_theme`, selectedTheme);
+        localStorage.setItem(`iizhlab_u_${uid}_auto_season`, autoSeasonEnabled ? "1" : "0");
+      }
+      try {
+        await apiRequest("/api/theme", {
+          method: "POST",
+          body: JSON.stringify({ theme: selectedTheme, auto_season: autoSeasonEnabled })
+        });
+      } catch (_) {}
+    }
+
+    function selectTheme(themeId) {
+      selectedTheme = themeId;
+      autoSeasonEnabled = false;
+      applyThemeToDocument();
+      saveThemePrefs();
+    }
+
+    function toggleAutoSeason(checked) {
+      autoSeasonEnabled = Boolean(checked);
+      applyThemeToDocument();
+      saveThemePrefs();
+    }
+
+    // Форматування кількості продукту пропорційно до порцій
+    function formatScaledAmount(baseAmount, unit, ratio) {
+      if (baseAmount === null || baseAmount === undefined || baseAmount === "") return "";
+      const scaled = baseAmount * ratio;
+      let formatted;
+      if (unit === "г" || unit === "мл") {
+        formatted = scaled >= 10 ? Math.round(scaled) : Math.round(scaled * 10) / 10;
+      } else {
+        formatted = Number.isInteger(scaled) ? scaled : Math.round(scaled * 10) / 10;
+      }
+      return unit ? `${formatted} ${unit}` : `${formatted}`;
+    }
+
+    function renderRecipe() {
+      if (!currentRecipe) return;
+      document.getElementById("servingsCount").textContent = currentServings;
+      document.getElementById("baseServingsHint").textContent = `База: ${currentRecipe.baseServings} порц.`;
+      const ratio = currentServings / (currentRecipe.baseServings || 1);
+
+      const list = document.getElementById("ingredientsList");
+      list.innerHTML = "";
+      const items = currentRecipe.ingredients || [];
+      document.getElementById("ingCount").textContent = items.length;
+
+      items.forEach((ing) => {
+        const row = document.createElement("div");
+        row.className = "ing-row";
+        const amountText = formatScaledAmount(ing.amount, ing.unit || "", ratio);
+        row.innerHTML = `
+          <span>${ing.name}</span>
+          <span class="ing-amount">${amountText}</span>
+        `;
+        list.appendChild(row);
+      });
+
+      const kcal = currentRecipe.kcalPerServing ? `${currentRecipe.kcalPerServing} ккал на порцію` : "—";
+      const grams = currentRecipe.gramsPerServing ? ` (~${currentRecipe.gramsPerServing} г)` : "";
+      document.getElementById("nutritionBox").textContent = kcal + grams;
+    }
+
+    function changeServings(delta) {
+      const next = Math.max(1, Math.min(100, currentServings + delta));
+      if (next === currentServings) return;
+      currentServings = next;
+      renderRecipe();
+    }
+
+    function renderRecipeSelector() {
+      const sel = document.getElementById("recipeSelect");
+      sel.innerHTML = "";
+      allRecipes.forEach((r) => {
+        const opt = document.createElement("option");
+        opt.value = r.id;
+        opt.textContent = r.title;
+        sel.appendChild(opt);
+      });
+    }
+
+    function selectRecipe(recipeId) {
+      const found = allRecipes.find((r) => String(r.id) === String(recipeId));
+      if (!found) return;
+      currentRecipe = found;
+      currentServings = found.baseServings || 4;
+      renderRecipe();
+    }
+
+    function switchTab(tab) {
+      document.getElementById("viewRecipes").classList.toggle("hidden", tab !== "recipes");
+      document.getElementById("viewThemes").classList.toggle("hidden", tab !== "themes");
+      document.getElementById("viewProfile").classList.toggle("hidden", tab !== "profile");
+
+      document.getElementById("tabBtnRecipes").classList.toggle("active", tab === "recipes");
+      document.getElementById("tabBtnThemes").classList.toggle("active", tab === "themes");
+      document.getElementById("tabBtnProfile").classList.toggle("active", tab === "profile");
+    }
+
+    function getActiveUserId() {
+      return tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? String(tg.initDataUnsafe.user.id) : "";
+    }
+
+    // Жорстка ізоляція кешу між різними Telegram-акаунтами на одному пристрої
+    function enforceAccountIsolation() {
+      const currentId = getActiveUserId();
+      const prevId = sessionStorage.getItem("iizhlab_active_uid");
+      if (prevId && currentId && prevId !== currentId) {
+        localStorage.clear();
+        sessionStorage.clear();
+      }
+      if (currentId) {
+        sessionStorage.setItem("iizhlab_active_uid", currentId);
+      }
+    }
+
+    async function apiRequest(url, options = {}) {
+      enforceAccountIsolation();
+      const initData = tg ? (tg.initData || "") : "";
+      if (!initData) {
+        throw new Error("Відкрийте додаток лише всередині Telegram.");
+      }
+      const headers = Object.assign({}, options.headers || {}, {
+        "Content-Type": "application/json",
+        "X-Telegram-Init-Data": initData
+      });
+      const response = await fetch(url, Object.assign({}, options, { headers, cache: "no-store" }));
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Помилка авторизації");
+      }
+      return data;
+    }
+
+    async function loadUserState() {
+      try {
+        const data = await apiRequest("/api/me");
+        selectedTheme = data.theme || "terracotta";
+        autoSeasonEnabled = Boolean(data.auto_season);
+        applyThemeToDocument();
+
+        if (Array.isArray(data.saved_recipes) && data.saved_recipes.length > 0) {
+          allRecipes = [...data.saved_recipes, ...SAMPLE_RECIPES];
+          renderRecipeSelector();
+          selectRecipe(allRecipes[0].id);
         }
-    ]
-    if not c:
-        return [s for s in stores_catalog if s["name"] in ("Сільпо", "АТБ-Маркет", "VARUS")]
 
-    matched = [s for s in stores_catalog if any(city_item in c or c in city_item for city_item in s["cities"])]
-    if not matched:
-        return [s for s in stores_catalog if s["name"] in ("Сільпо", "АТБ-Маркет", "VARUS")]
-    return matched
+        document.getElementById("userTitle").textContent = data.name ? `Привіт, ${data.name}!` : `Користувач #${data.user_id}`;
+        document.getElementById("userIdLine").textContent = `Telegram ID: ${data.user_id}`;
+        const badge = document.getElementById("premBadge");
+        if (data.is_premium) {
+          badge.textContent = "👑 Преміум Активно";
+          badge.className = "badge prem";
+          document.getElementById("premExpiry").textContent = data.expires_at ? `Діє до: ${data.expires_at}` : "";
+        } else {
+          badge.textContent = "Базовий тариф";
+          badge.className = "badge free";
+          document.getElementById("premExpiry").textContent = `Використано рецептів цього тижня: ${data.weekly_used}/10`;
+        }
+        document.getElementById("statsInfo").textContent =
+          `Улюблених: ${data.favorites_count} | Колекцій: ${data.collections_count} | Аерогрилів: ${data.airfryers_count}`;
+      } catch (err) {
+        document.getElementById("userTitle").textContent = "Помилка доступу";
+        document.getElementById("statsInfo").textContent = err.message;
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        loadUserState();
+      }
+    });
+
+    renderThemeList();
+    renderRecipeSelector();
+    renderRecipe();
+    loadUserState();
+  </script>
+</body>
+</html>
+"""
 
 
-AIRFRYER_KEYWORDS = ("аерогриль", "аерогрилі", "айрогриль", "айрогрилі", "airfryer", "air fryer", "мультипіч", "мультипечі")
+def get_verified_user_from_request(request: web.Request) -> dict | None:
+    init_data = request.headers.get("X-Telegram-Init-Data", "").strip()
+    return verify_and_extract_tg_user(init_data, TOKEN)
 
 
-def has_airfryer_mention(text: str) -> bool:
-    low = (text or "").lower()
-    return any(w in low for w in AIRFRYER_KEYWORDS)
-
-
-async def generate_structured_recipe(user_id: int, user_text: str, selected_airfryer: str = "", force_airfryer: bool = False) -> dict:
-    url_match = re.search(r"(https?://\S+)", user_text)
-    source_url = url_match.group(1) if url_match else ""
-    extra_text = user_text.replace(source_url, "").strip() if source_url else user_text
-
-    context_block = ""
-    is_fallback_mode = False
-    page_image = ""
-
-    if source_url:
-        meta = await fetch_page_metadata(source_url)
-        page_image = meta.get("image", "")
-        slug_hint = extract_slug_hint(source_url)
-        extracted_info = []
-        title_val = meta.get("title", "").strip()
-        if title_val and title_val.lower() not in ("instagram", "tiktok", "youtube"):
-            extracted_info.append(f"Заголовок: {title_val}")
-        if meta.get("description"):
-            extracted_info.append(f"Опис: {meta['description']}")
-        if slug_hint:
-            extracted_info.append(f"Підказка: {slug_hint}")
-        if extra_text:
-            extracted_info.append(f"Запит: {extra_text}")
-
-        if extracted_info:
-            context_block = "\n".join(extracted_info)
-        else:
-            is_fallback_mode = True
-            context_block = f"Посилання: {source_url}. Опис недоступний через захист соцмережі, підбери популярний смачний рецепт страви, якщо вказано додатковий текст: {extra_text}"
-    else:
-        context_block = f"Назва страви або запит: {user_text}"
-
-    is_prem = is_user_premium(user_id)
-    profile = get_user_profile(user_id)
-    user_city = profile.get("city", "").strip()
-    city_stores = resolve_city_stores(user_city)
-    store_names_str = ", ".join([s["name"] for s in city_stores])
-
-    wants_airfryer = force_airfryer or bool(selected_airfryer) or has_airfryer_mention(context_block + " " + user_text)
-
-    if wants_airfryer:
-        model_label = f" моделі '{selected_airfryer}'" if selected_airfryer else ""
-        airfryer_instruction = (
-            f"Страву готуємо в аерогрилі (мультипечі){model_label}. "
-            "Обов'язково заповни поле airfryer_mode (температура, час та короткі поради для аерогриля)."
-        )
-    else:
-        airfryer_instruction = (
-            "ВАЖЛИВО: Користувач НЕ просив готувати в аерогрилі, і в рецепті не згадується аерогриль/мультипіч. "
-            "Залиш поле airfryer_mode порожнім рядком \"\" і НЕ згадуй аерогриль у кроках приготування!"
-        )
-
-    prompt = (
-        f"Запит користувача:\n{context_block}\n"
-        f"{airfryer_instruction}\n"
-        f"Місто користувача: '{user_city or 'не вказано'}'. Доступні супермаркети у цьому місті: {store_names_str}.\n"
-        "Поверни відповідь ВИКЛЮЧНО у форматі валідного JSON (без ```json та без будь-якого зайвого тексту) українською мовою за такою структурою:\n"
-        "{\n"
-        '  "title": "Назва страви",\n'
-        '  "servings": 2,\n'
-        '  "chef_tip": "Коротка порада від шефа (1 речення)",\n'
-        '  "airfryer_mode": "",\n'
-        '  "kbzhu_portion": {"kcal": 265, "p": 24, "f": 9, "c": 22},\n'
-        '  "kbzhu_100g": {"kcal": 145, "p": 13, "f": 5, "c": 12},\n'
-        '  "ingredients": [\n'
-        '    {"name": "Назва продукту", "emoji": "🥩", "amount": 400, "unit": "г", "kcal_100g": 165, "p_100g": 31, "f_100g": 3.6, "c_100g": 0, "store": "Назва магазину"}\n'
-        "  ],\n"
-        '  "steps": [\n'
-        '    "Крок 1...",\n'
-        '    "Крок 2..."\n'
-        "  ]\n"
-        "}\n"
-        "Правила для JSON:\n"
-        "- kbzhu_portion та kbzhu_100g — об'єкти з числами (калорії kcal, білки p, жири f, вуглеводи c) на 1 порцію та на 100 г готової страви.\n"
-        "- Для кожного інгредієнта вкажи релевантне емодзі (emoji, наприклад 🥕, 🍗, 🍚, 🧅, 🧀, 🥚), базову назву продукту українською (без зайвих слів, щоб легко шукалось у супермаркеті), числове amount, unit ('г', 'мл', 'шт.', 'ст. л.', 'ч. л.'), а також точні КБЖВ цього продукту на 100 г (kcal_100g, p_100g, f_100g, c_100g).\n"
-        f"- У полі store обирай ТІЛЬКИ магазини зі списку доступних у місті ({store_names_str}), надаючи перевагу Сільпо, АТБ-Маркет та VARUS."
+async def webapp_index(request: web.Request) -> web.Response:
+    return web.Response(
+        text=WEBAPP_HTML,
+        content_type="text/html",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+        },
     )
 
-    raw_resp = await asyncio.to_thread(generate_with_fallback, prompt, wants_airfryer)
-    cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_resp.strip(), flags=re.I)
 
-    try:
-        recipe_obj = json.loads(cleaned_json)
-    except Exception:
-        m = re.search(r"\{[\s\S]*\}", cleaned_json)
-        if m:
-            recipe_obj = json.loads(m.group(0))
-        else:
-            raise ValueError("Не вдалося розпізнати структуру рецепта від AI.")
+async def api_me(request: web.Request) -> web.Response:
+    tg_user = get_verified_user_from_request(request)
+    if not tg_user:
+        return web.json_response({"error": "Невалідний підпис Telegram initData"}, status=401)
 
-    title = recipe_obj.get("title", "Рецепт").strip()
-    if not page_image or not page_image.startswith("http"):
-        page_image = await find_real_food_image_url(title)
-
-    store_map = {s["name"].lower(): s for s in city_stores}
-    default_store = city_stores[0] if city_stores else {"name": "Сільпо", "search_url": "https://silpo.ua/search?find={q}"}
-
-    enriched_ingredients = []
-    for ing in recipe_obj.get("ingredients", []):
-        ing_name = str(ing.get("name", "")).strip()
-        ing_emoji = str(ing.get("emoji", "🥗") or "🥗").strip()
-        try:
-            ing_amount = float(ing.get("amount", 1))
-        except Exception:
-            ing_amount = 1.0
-        ing_unit = str(ing.get("unit", "шт.")).strip()
-        raw_store = str(ing.get("store", default_store["name"])).strip()
-
-        matched_store = default_store
-        for s_key, s_val in store_map.items():
-            if s_key in raw_store.lower() or raw_store.lower() in s_key:
-                matched_store = s_val
-                break
-
-        store_url = matched_store["search_url"].format(q=quote(ing_name))
-        enriched_ingredients.append({
-            "name": ing_name,
-            "emoji": ing_emoji,
-            "amount": ing_amount,
-            "unit": ing_unit,
-            "kcal_100g": round(float(ing.get("kcal_100g", 0) or 0), 1),
-            "p_100g": round(float(ing.get("p_100g", 0) or 0), 1),
-            "f_100g": round(float(ing.get("f_100g", 0) or 0), 1),
-            "c_100g": round(float(ing.get("c_100g", 0) or 0), 1),
-            "store": matched_store["name"],
-            "store_url": store_url,
-            "checked": False
-        })
-
-    af_mode_val = str(recipe_obj.get("airfryer_mode", "") or "").strip() if wants_airfryer else ""
-
-    kp = recipe_obj.get("kbzhu_portion") or {}
-    k100 = recipe_obj.get("kbzhu_100g") or {}
-    kbzhu_portion = {
-        "kcal": round(float(kp.get("kcal", 0) or 0)),
-        "p": round(float(kp.get("p", 0) or 0), 1),
-        "f": round(float(kp.get("f", 0) or 0), 1),
-        "c": round(float(kp.get("c", 0) or 0), 1),
-    }
-    kbzhu_100g = {
-        "kcal": round(float(k100.get("kcal", 0) or 0)),
-        "p": round(float(k100.get("p", 0) or 0), 1),
-        "f": round(float(k100.get("f", 0) or 0), 1),
-        "c": round(float(k100.get("c", 0) or 0), 1),
-    }
-
-    return {
-        "title": title,
-        "servings": int(recipe_obj.get("servings", 2) or 2),
-        "chef_tip": recipe_obj.get("chef_tip", ""),
-        "airfryer_mode": af_mode_val,
-        "kbzhu_portion": kbzhu_portion,
-        "kbzhu_100g": kbzhu_100g,
-        "ingredients": enriched_ingredients,
-        "steps": recipe_obj.get("steps", []),
-        "image_url": page_image,
-        "source_url": source_url,
-        "is_fallback": is_fallback_mode,
-        "city": user_city,
-        "city_stores": [{"name": s["name"], "url": s["search_url"].format(q=quote(title))} for s in city_stores],
-        "is_premium": is_prem
-    }
-
-
-def format_recipe_markdown(recipe_data: dict) -> str:
-    lines = []
-    if recipe_data.get("is_fallback"):
-        lines.append("⚠️ *Рецепт підготовано на основі аналогу через захист соцмережі!*\n")
-
-    lines.append(f"🍽️ **{recipe_data['title']}** (на {recipe_data.get('servings', 2)} порц.)\n")
-
-    if recipe_data.get("chef_tip"):
-        lines.append(f"📝 **Порада від шефа:** {recipe_data['chef_tip']}\n")
-
-    if recipe_data.get("airfryer_mode"):
-        lines.append(f"🍟 **Режим аерогриля:** {recipe_data['airfryer_mode']}\n")
-
-    lines.append("🛒 **Інгредієнти:**")
-    for ing in recipe_data.get("ingredients", []):
-        amt = int(ing["amount"]) if float(ing["amount"]).is_integer() else ing["amount"]
-        em = ing.get("emoji", "•")
-        lines.append(f"{em} {ing['name']} — {amt} {ing['unit']}")
-    lines.append("")
-
-    lines.append("👩‍🍳 **Приготування:**")
-    for idx, step in enumerate(recipe_data.get("steps", []), 1):
-        lines.append(f"{idx}. {step}")
-
-    kp = recipe_data.get("kbzhu_portion") or {}
-    k100 = recipe_data.get("kbzhu_100g") or {}
-    if kp.get("kcal"):
-        lines.append(
-            f"\n🔥 **КБЖВ на порцію:** {kp['kcal']} ккал (🥩 Б: {kp['p']}г, 🥑 Ж: {kp['f']}г, 🌾 В: {kp['c']}г)"
-        )
-    if k100.get("kcal"):
-        lines.append(
-            f"⚖️ **КБЖВ на 100 г:** {k100['kcal']} ккал (🥩 Б: {k100['p']}г, 🥑 Ж: {k100['f']}г, 🌾 В: {k100['c']}г)"
-        )
-
-    return "\n".join(lines)
-
-
-def format_shopping_list_markdown(recipe_data: dict) -> str:
-    city_label = f" ({recipe_data['city']})" if recipe_data.get("city") else ""
-    lines = [
-        f"🛍️ **Список покупок для страви «{recipe_data.get('title', 'Рецепт')}»{city_label}:**\n",
-        "_Натисніть на продукт, щоб відкрити пошук у магазині:_\n"
-    ]
-    for ing in recipe_data.get("ingredients", []):
-        amt = int(ing["amount"]) if float(ing["amount"]).is_integer() else ing["amount"]
-        em = ing.get("emoji", "•")
-        lines.append(f"{em} [{ing['name']} ({amt} {ing['unit']}) — {ing['store']}]({ing['store_url']})")
-
-    stores = recipe_data.get("city_stores", [])
-    if stores:
-        store_links = " | ".join([f"[{s['name']}]({s['url']})" for s in stores])
-        lines.append(f"\n🏪 **Магазини вашого міста:** {store_links}")
-
-    return "\n".join(lines)
-
-
-async def send_welcome_menu(message: types.Message, user_id: int):
+    # Єдине джерело user_id — криптографічно перевірений Telegram initData
+    user_id = int(tg_user["id"])
     is_prem = is_user_premium(user_id)
     profile = get_user_profile(user_id)
-    user_name = profile["name"] if profile and profile.get("name") else "Друже"
-    user_city = profile["city"] if profile and profile.get("city") else "не вказано"
+    favs = db_get_favorites(user_id)
+    cols = db_get_collections(user_id)
+    afs = db_get_airfryers(user_id)
 
-    inline_kb = InlineKeyboardBuilder()
-    has_webapp = bool(WEBAPP_URL and WEBAPP_URL.startswith("https://"))
-    if has_webapp:
-        inline_kb.button(text="📱 Відкрити додаток ЇжLab App", web_app=WebAppInfo(url=WEBAPP_URL))
-        inline_kb.adjust(1)
+    saved_recipes = []
+    for f in favs:
+        d = f.get("data") or {}
+        if isinstance(d.get("ingredients"), list) and d["ingredients"]:
+            saved_recipes.append({
+                "id": f"fav_{f['id']}",
+                "title": f["title"],
+                "baseServings": int(d.get("servings") or 4),
+                "kcalPerServing": d.get("kcal_per_serving") or 0,
+                "gramsPerServing": d.get("grams_per_serving") or 0,
+                "ingredients": d["ingredients"],
+            })
 
-    welcome_text = (
-        f"Привіт, {user_name}! Я 🥙 ЇжLab 🔎\n\n"
-        f"📍 Твоє місто: {user_city}\n\n"
-        "Твій персональний AI-шеф для найкращих рецептів та аерогрилів!\n\n"
-        "🔥 Що є всередині бота та Mini App:\n"
-        "• 📱 Внутрішній додаток ЇжLab — створення рецептів вручну або через AI, автоматичний перерахунок КБЖВ (на порцію та 100 г) і список покупок.\n"
-        "• 🛍️ Список покупок (окремою кнопкою під рецептом) — перехід на сайти магазинів вашого міста (Сільпо, АТБ, VARUS тощо).\n"
-        "• 🍟 Мульти-аерогриль (Преміум) — збереження моделей ваших мультипечей і точний підбір температур.\n"
-        "• 📁 Колекції рецептів — перенесення зі «Загальних» у власні папки."
+    return web.json_response(
+        {
+            "user_id": user_id,
+            "name": profile["name"] or tg_user.get("first_name", ""),
+            "city": profile["city"],
+            "theme": profile["theme"],
+            "auto_season": profile["auto_season"],
+            "is_premium": is_prem,
+            "expires_at": get_premium_expires_at(user_id) if is_prem else "",
+            "weekly_used": get_weekly_usage(user_id),
+            "favorites_count": len(favs),
+            "collections_count": len(cols),
+            "airfryers_count": len(afs),
+            "saved_recipes": saved_recipes,
+        },
+        headers={"Cache-Control": "no-store"},
     )
 
-    try:
-        await message.answer(
-            welcome_text,
-            reply_markup=inline_kb.as_markup() if has_webapp else None
-        )
-    except Exception as e:
-        logging.error("Помилка відправки інлайн-кнопки WebApp: %s", e)
-        await message.answer(welcome_text)
 
-    await message.answer("Оберіть дію в меню нижче 👇", reply_markup=get_main_keyboard(is_prem))
+async def api_theme(request: web.Request) -> web.Response:
+    tg_user = get_verified_user_from_request(request)
+    if not tg_user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
 
+    user_id = int(tg_user["id"])
+    body = await request.json()
+    theme = str(body.get("theme", "terracotta")).strip()
+    auto_season = bool(body.get("auto_season", False))
+    set_user_theme_prefs(user_id, theme, auto_season)
+    return web.json_response({"ok": True, "theme": theme, "auto_season": auto_season})
+
+
+async def api_add_airfryer(request: web.Request) -> web.Response:
+    tg_user = get_verified_user_from_request(request)
+    if not tg_user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+
+    user_id = int(tg_user["id"])
+    if not is_user_premium(user_id):
+        return web.json_response({"error": "Функція доступна лише для Преміум цього акаунту"}, status=403)
+
+    body = await request.json()
+    model = str(body.get("model", "")).strip()
+    if not model:
+        return web.json_response({"error": "Вкажіть модель аерогриля"}, status=400)
+
+    af_id = db_add_airfryer(user_id, model)
+    return web.json_response({"id": af_id, "model": model})
+
+
+# ===================== TELEGRAM BOT HANDLERS =====================
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
     clear_all_waiting_states(user_id)
-    if not is_user_authorized(user_id):
-        await message.answer("🔐 Привіт! Цей бот захищений паролем.\n\nБудь ласка, введіть секретний пароль доступу:")
-        return
-
-    profile = get_user_profile(user_id)
-    if not profile or not profile.get("name"):
-        WAITING_FOR_ONBOARDING_NAME.add(user_id)
-        await message.answer("👋 Вітаю у ЇжLab! Давайте познайомимось.\n\nЯк вас звати?")
-        return
-    if not profile.get("city"):
-        WAITING_FOR_ONBOARDING_CITY.add(user_id)
-        await message.answer(f"Радий знайомству, {profile['name']}! 😊\n\nЗ якого ви міста? (Це допоможе підказувати магазини саме вашого міста у списку покупок)")
-        return
-
-    await send_welcome_menu(message, user_id)
-
-
-@dp.message(Command("profile"))
-@dp.message(F.text == "👤 Профіль / Місто")
-async def cmd_profile(message: types.Message):
-    user_id = message.from_user.id
-    clear_all_waiting_states(user_id)
-    if not is_user_authorized(user_id):
-        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
-        return
-
-    profile = get_user_profile(user_id) or {"name": "Не вказано", "city": "Не вказано"}
-    builder = InlineKeyboardBuilder()
-    builder.button(text="✏️ Змінити ім'я", callback_data="edit_profile_name")
-    builder.button(text="🏙 Змінити місто", callback_data="edit_profile_city")
-    builder.adjust(1)
-
-    await message.answer(
-        f"👤 **Ваш профіль:**\n\n"
-        f"• Ім'я: **{profile['name'] or 'Не вказано'}**\n"
-        f"• Місто: **{profile['city'] or 'Не вказано'}**\n\n"
-        "Місто використовується у Преміум-версії для підбору супермаркетів, які є саме у вашому населеному пункті.",
-        reply_markup=builder.as_markup(),
-        parse_mode="Markdown"
-    )
-
-
-@dp.callback_query(lambda c: c.data == "edit_profile_name")
-async def cb_edit_profile_name(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    clear_all_waiting_states(user_id)
-    WAITING_FOR_ONBOARDING_NAME.add(user_id)
-    await callback.message.answer("✏️ Введіть ваше нове ім'я:", reply_markup=get_cancel_keyboard())
-    await callback.answer()
-
-
-@dp.callback_query(lambda c: c.data == "edit_profile_city")
-async def cb_edit_profile_city(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    clear_all_waiting_states(user_id)
-    WAITING_FOR_CITY_UPDATE.add(user_id)
-    await callback.message.answer(
-        "🏙 Введіть назву вашого міста (наприклад: Запоріжжя, Київ, Львів, Дніпро):",
-        reply_markup=get_cancel_keyboard()
-    )
-    await callback.answer()
-
-
-@dp.callback_query(lambda c: c.data == "cancel_any_input")
-async def cb_cancel_any_input(callback: types.CallbackQuery):
-    clear_all_waiting_states(callback.from_user.id)
-    await callback.answer("Скасовано")
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-
-
-@dp.message(Command("grant_prem"))
-async def cmd_grant_prem(message: types.Message):
-    user_id = message.from_user.id
-    clear_all_waiting_states(user_id)
-    if user_id != ADMIN_ID or ADMIN_ID == 0:
-        return
-    parts = message.text.split()
-    if len(parts) < 2:
-        await message.answer("Використання: `/grant_prem user_id`", parse_mode="Markdown")
-        return
-    try:
-        target_id = int(parts[1])
-        activate_user_premium(target_id, days=365)
-        await message.answer(f"✅ Успішно видано Преміум на 1 рік для користувача `{target_id}`!", parse_mode="Markdown")
-    except Exception as e:
-        await message.answer(f"Помилка: {e}")
-
-
-@dp.message(Command("help"))
-@dp.message(F.text == "📖 Допомога")
-async def cmd_help(message: types.Message):
-    user_id = message.from_user.id
-    clear_all_waiting_states(user_id)
-    if not is_user_authorized(user_id):
-        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
-        return
-
     is_prem = is_user_premium(user_id)
+    profile = get_user_profile(user_id)
+    if not profile["name"] and message.from_user.first_name:
+        set_user_name(user_id, message.from_user.first_name)
+
     await message.answer(
-        "📖 **Довідка по роботі з ЇжLab:**\n\n"
-        "1️⃣ **Mini App («📱 Відкрити ЇжLab App»):** Додаток всередині Telegram, де можна створювати рецепти через AI або додавати власні вручну, змінювати вагу продуктів із миттєвим перерахунком КБЖВ та купувати інгредієнти в магазинах вашого міста.\n"
-        "2️⃣ **Рецепти в чаті:** Надішліть посилання на соцмережу (Instagram, TikTok, YouTube) або назву страви.\n"
-        "3️⃣ **Список покупок:** Натисніть кнопку «🛍️ Список покупок» під рецептом, щоб отримати прямі посилання на товари у магазинах вашого міста.\n"
-        "4️⃣ **Мої аерогрилі (Преміум):** Додавайте моделі своїх мультипечей у вкладці «🍟 Мої аерогрилі» для точного підбору режимів.",
-        reply_markup=get_main_keyboard(is_prem),
-        parse_mode="Markdown"
+        f"Вітаю у **ЇжLab**!\nВаш ID: `{user_id}`\nСтатус: {'👑 Преміум активний' if is_prem else 'Базовий тариф (10 рецептів/тиждень)'}",
+        parse_mode="Markdown",
+        reply_markup=get_main_keyboard(is_prem=is_prem),
     )
 
 
-@dp.message(Command("premium"))
+@dp.callback_query(F.data == "cancel_any_input")
+async def cb_cancel_any_input(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    clear_all_waiting_states(user_id)
+    is_prem = is_user_premium(user_id)
+    await callback.message.answer("Дію скасовано.", reply_markup=get_main_keyboard(is_prem=is_prem))
+    await callback.answer()
+
+
 @dp.message(F.text.in_({"💎 ЇжLab Преміум", "👑 Преміум Активно"}))
-async def cmd_premium(message: types.Message):
+async def handle_premium_menu(message: types.Message):
     user_id = message.from_user.id
     clear_all_waiting_states(user_id)
-    if not is_user_authorized(user_id):
-        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
-        return
-
     if is_user_premium(user_id):
-        conn = sqlite3.connect(DB_FILE)
-        cursor = conn.cursor()
-        cursor.execute("SELECT expires_at FROM user_subscriptions WHERE user_id = ?", (user_id,))
-        row = cursor.fetchone()
-        conn.close()
-        exp_str = row[0] if row else "Назавжди (Адмін)"
+        exp = get_premium_expires_at(user_id)
         await message.answer(
-            f"👑 **У вас активна підписка ЇжLab Преміум!**\n\n"
-            f"⏳ Термін дії до: **{exp_str}**\n\n"
-            "Вам доступні безліміт рецептів, безліміт колекцій, окремий список покупок із переходом на сайти магазинів вашого міста та додавання власних моделей аерогрилів!",
-            reply_markup=get_main_keyboard(True),
-            parse_mode="Markdown"
+            f"👑 **Преміум підписка активна** для акаунту `{user_id}`.\nДіє до: `{exp}`",
+            parse_mode="Markdown",
+            reply_markup=get_main_keyboard(is_prem=True),
         )
         return
 
     builder = InlineKeyboardBuilder()
-    builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
-    builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
+    builder.button(text="⭐ Оформити на 30 днів (150 Stars)", callback_data="buy_premium_stars")
     builder.adjust(1)
-
     await message.answer(
-        "💎 **ЇжLab Преміум**\n\n"
-        "Отримайте максимум можливостей:\n"
-        "• ♾️ **Безліміт рецептів** (без ліміту в 10 рецептів на тиждень)\n"
-        "• 🛍️ **Розумний список покупок** із прямим переходом на сайти супермаркетів вашого міста\n"
-        "• 🍟 **Мої аерогрилі** — збереження моделей ваших мультипечей та адаптація під них\n"
-        "• 📁 **Безліміт колекцій** (більше ніж 3 папки)\n\n"
-        "Оберіть зручний тариф:",
+        "💎 **ЇжLab Преміум** прив'язується персонально до вашого Telegram-акаунту:\n"
+        "• Безлімітна генерація рецептів\n"
+        "• Необмежена кількість колекцій\n"
+        "• Профілі ваших аерогрилів\n\n"
+        "Натисніть кнопку нижче для оплати через Telegram Stars:",
+        parse_mode="Markdown",
         reply_markup=builder.as_markup(),
-        parse_mode="Markdown"
     )
 
 
-@dp.callback_query(lambda c: c.data in ("buy_prem_150", "buy_prem_1500"))
-async def cb_buy_prem(callback: types.CallbackQuery):
-    await callback.answer()
-    if callback.data == "buy_prem_150":
-        prices = [LabeledPrice(label="ЇжLab Преміум (1 місяць)", amount=150)]
-        payload = "premium_monthly_150"
-        desc = "Підписка на 1 місяць: безліміт рецептів, колекцій, аерогрилів та список покупок"
-    else:
-        prices = [LabeledPrice(label="ЇжLab Преміум (1 рік)", amount=1500)]
-        payload = "premium_yearly_1500"
-        desc = "Вигідна підписка на 1 рік"
-
+@dp.callback_query(F.data == "buy_premium_stars")
+async def cb_buy_premium_stars(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
     await bot.send_invoice(
-        chat_id=callback.from_user.id,
-        title="ЇжLab Преміум",
-        description=desc,
-        payload=payload,
+        chat_id=callback.message.chat.id,
+        title="ЇжLab Преміум (30 днів)",
+        description=f"Персональна підписка ЇжLab для Telegram ID {user_id}",
+        payload=f"premium_30d:{user_id}",
         currency="XTR",
-        prices=prices
+        prices=[LabeledPrice(label="ЇжLab Преміум 30 днів", amount=150)],
     )
+    await callback.answer()
 
 
 @dp.pre_checkout_query()
-async def pre_checkout_handler(pre_checkout_query: types.PreCheckoutQuery):
+async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
+    payload = pre_checkout_query.invoice_payload or ""
+    expected_prefix = f"premium_30d:{pre_checkout_query.from_user.id}"
+    if payload != expected_prefix:
+        await bot.answer_pre_checkout_query(
+            pre_checkout_query.id,
+            ok=False,
+            error_message="Невідповідність акаунту платника. Спробуйте створити рахунок заново.",
+        )
+        return
     await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
 
 
 @dp.message(F.successful_payment)
-async def successful_payment_handler(message: types.Message):
-    user_id = message.from_user.id
+async def process_successful_payment(message: types.Message):
     payment = message.successful_payment
-    if payment.invoice_payload == "premium_monthly_150":
-        activate_user_premium(user_id, days=30)
-    elif payment.invoice_payload == "premium_yearly_1500":
-        activate_user_premium(user_id, days=365)
-
-    await message.answer(
-        "🎉 **Вітаємо! Оплата пройшла успішно!**\n\n"
-        "Ваша підписка **ЇжLab Преміум** активована! 👑\n"
-        "Тепер вам доступний безліміт рецептів, колекцій, збереження аерогрилів та список покупок із переходом у магазини.",
-        reply_markup=get_main_keyboard(is_prem=True),
-        parse_mode="Markdown"
-    )
-
-
-@dp.message(Command("airfryers"))
-@dp.message(F.text == "🍟 Мої аерогрилі")
-async def cmd_airfryers(message: types.Message):
-    user_id = message.from_user.id
-    clear_all_waiting_states(user_id)
-    if not is_user_authorized(user_id):
-        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
+    payer_id = message.from_user.id
+    if payment.invoice_payload != f"premium_30d:{payer_id}":
+        logging.warning("Невідповідність payload при оплаті: payer=%s payload=%s", payer_id, payment.invoice_payload)
         return
 
-    if not is_user_premium(user_id):
-        builder = InlineKeyboardBuilder()
-        builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
-        builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
-        builder.adjust(1)
+    activated = activate_user_premium(
+        user_id=payer_id,
+        days=30,
+        charge_id=payment.telegram_payment_charge_id,
+        amount=payment.total_amount,
+        currency=payment.currency,
+    )
+    if activated:
         await message.answer(
-            "💎 **Додавання власних моделей аерогрилів доступне лише у ЇжLab Преміум!**\n\n"
-            "Підключіть Преміум, щоб зберігати моделі ваших мультипечей та отримувати точні режими температури й часу під кожну з них:",
-            reply_markup=builder.as_markup(),
-            parse_mode="Markdown"
+            f"🎉 Оплата успішна! Преміум активовано персонально для акаунту `{payer_id}` на 30 днів.",
+            parse_mode="Markdown",
+            reply_markup=get_main_keyboard(is_prem=True),
         )
-        return
-
-    fryers = db_get_airfryers(user_id)
-    builder = InlineKeyboardBuilder()
-    text = "🍟 **Ваші збережені аерогрилі:**\n\n"
-    if not fryers:
-        text += "У вас поки немає збережених аерогрилів.\n"
-    else:
-        for f in fryers:
-            text += f"🔹 {f['model']}\n"
-            builder.button(text=f"🗑 Видалити: {f['model'][:18]}", callback_data=f"del_af:{f['id']}")
-        builder.adjust(1)
-
-    builder.row(types.InlineKeyboardButton(text="➕ Додати аерогриль", callback_data="add_airfryer_prompt"))
-    await message.answer(text, reply_markup=builder.as_markup(), parse_mode="Markdown")
 
 
-@dp.callback_query(lambda c: c.data == "add_airfryer_prompt")
-async def cb_add_airfryer_prompt(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    clear_all_waiting_states(user_id)
-    if not is_user_premium(user_id):
-        builder = InlineKeyboardBuilder()
-        builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
-        builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
-        builder.adjust(1)
-        await callback.message.answer(
-            "💎 **Додавання аерогрилів доступне лише у ЇжLab Преміум!**",
-            reply_markup=builder.as_markup(),
-            parse_mode="Markdown"
-        )
-        await callback.answer()
-        return
-
-    WAITING_FOR_AIRFRYER.add(user_id)
-    builder = InlineKeyboardBuilder()
-    builder.button(text="❌ Скасувати", callback_data="cancel_af_input")
-    builder.adjust(1)
-    await callback.message.answer(
-        "✏️ Напишіть назву та модель вашого аерогриля (наприклад: *Philips NA221/00* або *Cosori 6.4L*):",
-        reply_markup=builder.as_markup(),
-        parse_mode="Markdown"
-    )
-    await callback.answer()
-
-
-@dp.callback_query(lambda c: c.data == "cancel_af_input")
-async def cb_cancel_af(callback: types.CallbackQuery):
-    WAITING_FOR_AIRFRYER.discard(callback.from_user.id)
-    await callback.answer("Скасовано")
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-
-
-@dp.callback_query(lambda c: c.data and c.data.startswith("del_af:"))
-async def cb_delete_airfryer(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    try:
-        af_id = int(callback.data.split(":", 1)[1])
-        db_delete_airfryer(user_id, af_id)
-        await callback.answer("🗑 Аерогриль видалено!", show_alert=True)
-        fryers = db_get_airfryers(user_id)
-        builder = InlineKeyboardBuilder()
-        text = "🍟 **Ваші збережені аерогрилі:**\n\n"
-        if not fryers:
-            text += "У вас поки немає збережених аерогрилів.\n"
-        else:
-            for f in fryers:
-                text += f"🔹 {f['model']}\n"
-                builder.button(text=f"🗑 Видалити: {f['model'][:18]}", callback_data=f"del_af:{f['id']}")
-            builder.adjust(1)
-        builder.row(types.InlineKeyboardButton(text="➕ Додати аерогриль", callback_data="add_airfryer_prompt"))
-        await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="Markdown")
-    except Exception as e:
-        await callback.answer(f"Помилка: {e}", show_alert=True)
-
-
-@dp.message(Command("collections"))
-@dp.message(F.text == "📁 Колекції")
-async def cmd_collections(message: types.Message):
+@dp.message(F.text == "⭐ Улюблені рецепти")
+async def handle_favorites(message: types.Message):
     user_id = message.from_user.id
     clear_all_waiting_states(user_id)
-    if not is_user_authorized(user_id):
-        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
-        return
-
-    text, markup = build_favorites_message(user_id, collection_id=0)
-    await message.answer(text, reply_markup=markup, parse_mode="Markdown")
+    text, markup = build_favorites_message(user_id, 0)
+    await message.answer(text, parse_mode="Markdown", reply_markup=markup)
 
 
-@dp.callback_query(lambda c: c.data and c.data.startswith("show_col:"))
-async def cb_show_collection(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    try:
-        col_id = int(callback.data.split(":", 1)[1])
-    except ValueError:
-        col_id = 0
-
-    text, markup = build_favorites_message(user_id, collection_id=col_id)
-    try:
-        await callback.message.edit_text(text, reply_markup=markup, parse_mode="Markdown")
-    except Exception:
-        await callback.message.answer(text, reply_markup=markup, parse_mode="Markdown")
-    await callback.answer()
-
-
-@dp.callback_query(lambda c: c.data and c.data.startswith("move_fav_menu:"))
-async def cb_move_fav_menu(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    parts = callback.data.split(":")
-    try:
-        fav_id = int(parts[1])
-        current_col_id = int(parts[2])
-    except ValueError:
-        await callback.answer("⚠️ Помилка запиту", show_alert=True)
-        return
-
+@dp.message(F.text == "📁 Колекції")
+async def handle_collections(message: types.Message):
+    user_id = message.from_user.id
+    clear_all_waiting_states(user_id)
     cols = db_get_collections(user_id)
     builder = InlineKeyboardBuilder()
-    if current_col_id != 0:
-        builder.button(text="⭐ Загальні улюблені", callback_data=f"do_move_fav:{fav_id}:0:{current_col_id}")
     for c in cols:
-        if c["id"] != current_col_id:
-            builder.button(text=f"📁 {c['name']}", callback_data=f"do_move_fav:{fav_id}:{c['id']}:{current_col_id}")
-    builder.button(text="🔙 Назад", callback_data=f"show_col:{current_col_id}")
+        builder.button(text=f"📁 {c['name']}", callback_data=f"show_col:{c['id']}")
+    builder.button(text="➕ Створити нову колекцію", callback_data="new_collection_prompt")
     builder.adjust(1)
-
-    await callback.message.edit_text(
-        "📂 **Оберіть колекцію, куди перенести цей рецепт:**",
-        reply_markup=builder.as_markup(),
-        parse_mode="Markdown"
-    )
-    await callback.answer()
+    await message.answer("Ваші колекції рецептів:", reply_markup=builder.as_markup())
 
 
-@dp.callback_query(lambda c: c.data and c.data.startswith("do_move_fav:"))
-async def cb_do_move_fav(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    parts = callback.data.split(":")
-    try:
-        fav_id = int(parts[1])
-        target_col_id = int(parts[2])
-        source_col_id = int(parts[3])
-    except ValueError:
-        await callback.answer("⚠️ Помилка перенесення", show_alert=True)
-        return
-
-    moved = db_move_favorite(user_id, fav_id, target_col_id)
-    if moved:
-        await callback.answer("✅ Рецепт перенесено!", show_alert=False)
-    else:
-        await callback.answer("⚠️ Не вдалося перенести рецепт.", show_alert=True)
-
-    text, markup = build_favorites_message(user_id, collection_id=source_col_id)
-    await callback.message.edit_text(text, reply_markup=markup, parse_mode="Markdown")
-
-
-@dp.callback_query(lambda c: c.data == "new_collection_prompt")
+@dp.callback_query(F.data == "new_collection_prompt")
 async def cb_new_collection_prompt(callback: types.CallbackQuery):
     user_id = callback.from_user.id
-    clear_all_waiting_states(user_id)
     cols = db_get_collections(user_id)
     if not is_user_premium(user_id) and len(cols) >= 3:
-        builder = InlineKeyboardBuilder()
-        builder.button(text="💎 Оформити Преміум", callback_data="buy_prem_prompt")
-        builder.adjust(1)
-        await callback.message.answer(
-            "📁 У вас вже є 3 безкоштовні колекції.\n"
-            "Щоб створювати більше колекцій без обмежень, оформіть **ЇжLab Преміум**!",
-            reply_markup=builder.as_markup(),
-            parse_mode="Markdown"
-        )
-        await callback.answer()
+        await callback.answer("На базовому тарифі доступно до 3 колекцій. Потрібен Преміум.", show_alert=True)
         return
-
+    clear_all_waiting_states(user_id)
     WAITING_FOR_COLLECTION_NAME.add(user_id)
-    builder = InlineKeyboardBuilder()
-    builder.button(text="❌ Скасувати", callback_data="cancel_col_input")
-    builder.adjust(1)
-    await callback.message.answer(
-        "📁 Напишіть назву нової колекції (наприклад: *«Сніданки»*, *«Десерти»*):",
-        reply_markup=builder.as_markup(),
-        parse_mode="Markdown"
-    )
+    await callback.message.answer("Введіть назву нової колекції:", reply_markup=get_cancel_keyboard())
     await callback.answer()
 
 
-@dp.callback_query(lambda c: c.data == "buy_prem_prompt")
-async def cb_buy_prem_prompt(callback: types.CallbackQuery):
-    builder = InlineKeyboardBuilder()
-    builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
-    builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
-    builder.adjust(1)
-    await callback.message.answer(
-        "💎 **Функція доступна у ЇжLab Преміум!**\n\n"
-        "Хочете підключити Преміум, щоб отримати розумний список покупок по магазинах вашого міста, безліміт рецептів, аерогрилів та колекцій?",
-        reply_markup=builder.as_markup(),
-        parse_mode="Markdown"
-    )
-    await callback.answer()
-
-
-@dp.callback_query(lambda c: c.data == "show_shopping_list")
-async def cb_show_shopping_list(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    if not is_user_premium(user_id):
-        builder = InlineKeyboardBuilder()
-        builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
-        builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
-        builder.adjust(1)
-        await callback.message.answer(
-            "💎 **Список покупок із прямими посиланнями на магазини вашого міста доступний у ЇжLab Преміум!**\n\n"
-            "Хочете підключити Преміум?",
-            reply_markup=builder.as_markup(),
-            parse_mode="Markdown"
-        )
-        await callback.answer()
-        return
-
-    msg_id = callback.message.message_id
-    recipe_info = MESSAGE_RECIPES.get(msg_id)
-    if not recipe_info or not recipe_info.get("data"):
-        await callback.answer("⚠️ Дані рецепта застаріли. Згенеруйте рецепт ще раз.", show_alert=True)
-        return
-
-    try:
-        recipe_data = json.loads(recipe_info["data"])
-    except Exception:
-        await callback.answer("⚠️ Помилка читання списку покупок.", show_alert=True)
-        return
-
-    shop_text = format_shopping_list_markdown(recipe_data)
-    await callback.message.answer(shop_text, parse_mode="Markdown", disable_web_page_preview=True)
-    await callback.answer()
-
-
-@dp.callback_query(lambda c: c.data == "adapt_airfryer")
-async def cb_adapt_airfryer(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    msg_id = callback.message.message_id
-    recipe_info = MESSAGE_RECIPES.get(msg_id)
-    if not recipe_info or not recipe_info.get("title"):
-        await callback.answer("⚠️ Дані рецепта застаріли. Надішліть запит ще раз.", show_alert=True)
-        return
-
-    title = recipe_info["title"]
-    fryers = db_get_airfryers(user_id) if is_user_premium(user_id) else []
-    if len(fryers) > 1:
-        PENDING_RECIPE_REQUESTS[user_id] = f"{title} в аерогрилі"
-        builder = InlineKeyboardBuilder()
-        for f in fryers:
-            safe_model = f['model'].replace(":", "-")
-            builder.button(text=f"🍟 {f['model']}", callback_data=f"pick_af:{f['id']}:{safe_model}")
-        builder.adjust(1)
-        await callback.message.answer(
-            "🍟 У вас збережено кілька аерогрилів. Оберіть, у якому з них будете готувати:",
-            reply_markup=builder.as_markup(),
-            parse_mode="Markdown"
-        )
-        await callback.answer()
-        return
-
-    selected_af = fryers[0]['model'] if len(fryers) == 1 else ""
-    await callback.answer()
-    await process_recipe_generation(callback.message, user_id, f"{title} в аерогрилі", selected_airfryer=selected_af, force_airfryer=True)
-
-
-@dp.callback_query(lambda c: c.data == "cancel_col_input")
-async def cb_cancel_col(callback: types.CallbackQuery):
-    WAITING_FOR_COLLECTION_NAME.discard(callback.from_user.id)
-    await callback.answer("Скасовано")
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-
-
-@dp.callback_query(lambda c: c.data and c.data.startswith("del_fav:"))
-async def cb_delete_favorite(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    parts = callback.data.split(":")
-    try:
-        fav_id = int(parts[1])
-        col_id = int(parts[2]) if len(parts) > 2 else 0
-    except ValueError:
-        await callback.answer("⚠️ Некоректний запит.", show_alert=True)
-        return
-
-    deleted = db_delete_favorite(user_id, fav_id)
-    if deleted:
-        await callback.answer("🗑 Рецепт видалено!", show_alert=False)
-        text, markup = build_favorites_message(user_id, collection_id=col_id)
-        try:
-            await callback.message.edit_text(text, reply_markup=markup, parse_mode="Markdown")
-        except Exception:
-            await callback.message.answer(text, reply_markup=markup, parse_mode="Markdown")
-    else:
-        await callback.answer("ℹ️ Рецепт уже видалено.", show_alert=True)
-
-
-@dp.message(Command("favorites"))
-@dp.message(F.text == "⭐ Улюблені рецепти")
-async def cmd_favorites(message: types.Message):
+@dp.message(F.text == "🍟 Мої аерогрилі")
+async def handle_airfryers(message: types.Message):
     user_id = message.from_user.id
     clear_all_waiting_states(user_id)
-    if not is_user_authorized(user_id):
-        await message.answer("🔐 Спочатку введіть правильний пароль доступу!")
-        return
-
-    text, markup = build_favorites_message(user_id, collection_id=0)
-    await message.answer(text, reply_markup=markup, parse_mode="Markdown")
-
-
-@dp.callback_query(lambda c: c.data == "save_fav_prompt")
-async def cb_save_fav_prompt(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    msg_id = callback.message.message_id
-    recipe_info = MESSAGE_RECIPES.get(msg_id, {"title": "Рецепт", "url": "", "data": ""})
-    cols = db_get_collections(user_id)
-    if not cols:
-        added = db_add_favorite(user_id, recipe_info["title"], recipe_info["url"], collection_id=0, recipe_data=recipe_info.get("data", ""))
-        if added:
-            await callback.answer("✅ Збережено в улюблені!", show_alert=True)
-        else:
-            await callback.answer("ℹ️ Рецепт уже в улюблених!", show_alert=True)
-        return
-
-    builder = InlineKeyboardBuilder()
-    builder.button(text="⭐ Загальні улюблені", callback_data=f"save_to_col:0:{msg_id}")
-    for c in cols:
-        builder.button(text=f"📁 {c['name']}", callback_data=f"save_to_col:{c['id']}:{msg_id}")
-    builder.adjust(1)
-    await callback.message.answer("📁 Оберіть колекцію для збереження:", reply_markup=builder.as_markup())
-    await callback.answer()
-
-
-@dp.callback_query(lambda c: c.data and c.data.startswith("save_to_col:"))
-async def cb_save_to_collection(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    parts = callback.data.split(":")
-    try:
-        col_id = int(parts[1])
-        orig_msg_id = int(parts[2]) if len(parts) > 2 else callback.message.message_id
-    except ValueError:
-        col_id = 0
-        orig_msg_id = callback.message.message_id
-
-    recipe_info = MESSAGE_RECIPES.get(orig_msg_id, {"title": "Рецепт", "url": "", "data": ""})
-    added = db_add_favorite(user_id, recipe_info["title"], recipe_info["url"], collection_id=col_id, recipe_data=recipe_info.get("data", ""))
-    if added:
-        await callback.answer("✅ Успішно збережено в колекцію!", show_alert=True)
-    else:
-        await callback.answer("ℹ️ Рецепт уже в списку!", show_alert=True)
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-
-
-@dp.callback_query(lambda c: c.data and c.data.startswith("pick_af:"))
-async def cb_pick_airfryer(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    parts = callback.data.split(":")
-    af_model = parts[2] if len(parts) > 2 else "Аерогриль"
-
-    query_text = PENDING_RECIPE_REQUESTS.pop(user_id, "")
-    if not query_text:
-        await callback.answer("⚠️ Час запиту минув. Будь ласка, надішліть запит знову.", show_alert=True)
-        return
-
-    await callback.answer()
-    await process_recipe_generation(callback.message, user_id, query_text, selected_airfryer=af_model, force_airfryer=True)
-
-
-async def process_recipe_generation(message: types.Message, user_id: int, user_text: str, selected_airfryer: str = "", force_airfryer: bool = False):
-    status_msg = await message.answer("🔍 Витягую рецепт та шукаю апетитне фото...")
-    try:
-        recipe_data = await generate_structured_recipe(user_id, user_text, selected_airfryer=selected_airfryer, force_airfryer=force_airfryer)
-        recipe_text = format_recipe_markdown(recipe_data)
-        recipe_title = recipe_data["title"]
-        source_url = recipe_data.get("source_url", "")
-        page_image = recipe_data.get("image_url", "")
-        is_prem = recipe_data.get("is_premium", False)
-        recipe_json_str = json.dumps(recipe_data, ensure_ascii=False)
-
-        photo_bytes = None
-        if page_image and page_image.startswith("http"):
-            photo_bytes = await download_valid_image_bytes(page_image)
-        if not photo_bytes:
-            photo_bytes = await search_real_food_image_bytes(recipe_title)
-
-        await status_msg.delete()
-
-        keyboard = InlineKeyboardBuilder()
-        cols = db_get_collections(user_id)
-        if cols:
-            keyboard.button(text="⭐ Зберегти в колекцію", callback_data="save_fav_prompt")
-        else:
-            keyboard.button(text="⭐ Зберегти в улюблені", callback_data="save_fav_prompt")
-
-        if is_prem:
-            keyboard.button(text="🛍️ Список покупок (магазини)", callback_data="show_shopping_list")
-        else:
-            keyboard.button(text="🛍️ Список покупок (Преміум)", callback_data="show_shopping_list")
-
-        if not recipe_data.get("airfryer_mode"):
-            keyboard.button(text="🍟 Адаптувати під аерогриль", callback_data="adapt_airfryer")
-
-        if WEBAPP_URL and WEBAPP_URL.startswith("https://"):
-            keyboard.button(text="📱 Змінити кількість продуктів в App", web_app=WebAppInfo(url=WEBAPP_URL))
-
-        if source_url:
-            keyboard.button(text="🔗 Дивитися оригінал", url=source_url)
-        keyboard.adjust(1)
-
-        if photo_bytes:
-            try:
-                input_photo = BufferedInputFile(photo_bytes, filename="dish.jpg")
-                sent_msg = await message.answer_photo(
-                    photo=input_photo,
-                    caption=recipe_text[:1024],
-                    reply_markup=keyboard.as_markup() if len(recipe_text) <= 1024 else None,
-                    parse_mode="Markdown"
-                )
-                MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url, "data": recipe_json_str}
-                if len(recipe_text) > 1024:
-                    sent_msg2 = await message.answer(
-                        text=recipe_text[1024:],
-                        reply_markup=keyboard.as_markup(),
-                        parse_mode="Markdown"
-                    )
-                    MESSAGE_RECIPES[sent_msg2.message_id] = {"title": recipe_title, "url": source_url, "data": recipe_json_str}
-                return
-            except Exception as img_err:
-                logging.warning("Помилка відправки фото в Telegram: %s", img_err)
-
-        sent_msg = await message.answer(
-            text=recipe_text,
-            reply_markup=keyboard.as_markup(),
-            parse_mode="Markdown"
-        )
-        MESSAGE_RECIPES[sent_msg.message_id] = {"title": recipe_title, "url": source_url, "data": recipe_json_str}
-
-    except Exception as e:
-        logging.error("Помилка генерації рецепта: %s", e)
-        await status_msg.edit_text(f"⚠️ Помилка AI: {str(e)[:250]}")
-
-
-@dp.message()
-async def handle_message(message: types.Message):
-    user_text = (message.text or message.caption or "").strip()
-    user_id = message.from_user.id
-    if not user_text:
-        return
-
-    if not is_user_authorized(user_id):
-        if SECRET_PASSWORD and user_text == SECRET_PASSWORD:
-            authorize_user_in_db(user_id)
-            profile = get_user_profile(user_id)
-            if not profile or not profile.get("name"):
-                WAITING_FOR_ONBOARDING_NAME.add(user_id)
-                await message.answer("✅ Пароль вірний! Доступ відкрито 🎉\n\nЯк вас звати?")
-                return
-            await send_welcome_menu(message, user_id)
-        else:
-            await message.answer("❌ Неправильний пароль. Спробуйте ще раз:")
-        return
-
-    if user_id in WAITING_FOR_ONBOARDING_NAME:
-        WAITING_FOR_ONBOARDING_NAME.discard(user_id)
-        set_user_name(user_id, user_text)
-        profile = get_user_profile(user_id)
-        if not profile or not profile.get("city"):
-            WAITING_FOR_ONBOARDING_CITY.add(user_id)
-            await message.answer(
-                f"Приємно познайомитись, {user_text}! 😊\n\n"
-                "З якого ви міста? (Це потрібно для підбору магазинів саме вашого міста у списку покупок)"
-            )
-        else:
-            is_prem = is_user_premium(user_id)
-            await message.answer(f"✅ Ім'я оновлено на {user_text}!", reply_markup=get_main_keyboard(is_prem))
-        return
-
-    if user_id in WAITING_FOR_ONBOARDING_CITY:
-        WAITING_FOR_ONBOARDING_CITY.discard(user_id)
-        set_user_city(user_id, user_text)
-        await send_welcome_menu(message, user_id)
-        return
-
-    if user_id in WAITING_FOR_CITY_UPDATE:
-        WAITING_FOR_CITY_UPDATE.discard(user_id)
-        set_user_city(user_id, user_text)
-        is_prem = is_user_premium(user_id)
+    if not is_user_premium(user_id):
         await message.answer(
-            f"✅ Місто оновлено на {user_text}! 🏙",
-            reply_markup=get_main_keyboard(is_prem)
+            "🍟 Керування профілями аерогрилів доступне лише з підпискою **ЇжLab Преміум**.",
+            parse_mode="Markdown",
+            reply_markup=get_main_keyboard(is_prem=False),
         )
+        return
+    afs = db_get_airfryers(user_id)
+    lines = ["🍟 **Ваші аерогрилі:**"]
+    if afs:
+        for a in afs:
+            lines.append(f"• {a['model']}")
+    else:
+        lines.append("Поки що не додано жодного пристрою.")
+    WAITING_FOR_AIRFRYER.add(user_id)
+    lines.append("\nНадішліть назву моделі аерогриля, щоб додати її, або натисніть Скасувати:")
+    await message.answer("\n".join(lines), parse_mode="Markdown", reply_markup=get_cancel_keyboard())
+
+
+@dp.message(F.text == "👤 Профіль / Місто")
+async def handle_profile(message: types.Message):
+    user_id = message.from_user.id
+    clear_all_waiting_states(user_id)
+    profile = get_user_profile(user_id)
+    is_prem = is_user_premium(user_id)
+    WAITING_FOR_CITY_UPDATE.add(user_id)
+    await message.answer(
+        f"👤 **Профіль**\nID: `{user_id}`\nІм'я: {profile['name'] or '—'}\nМісто: {profile['city'] or '—'}\n"
+        f"Тариф: {'👑 Преміум' if is_prem else 'Базовий'}\n\nНадішліть нову назву міста для оновлення або натисніть Скасувати:",
+        parse_mode="Markdown",
+        reply_markup=get_cancel_keyboard(),
+    )
+
+
+@dp.message(F.text == "📖 Допомога")
+async def handle_help(message: types.Message):
+    user_id = message.from_user.id
+    clear_all_waiting_states(user_id)
+    is_prem = is_user_premium(user_id)
+    await message.answer(
+        "Надішліть назву страви або посилання на рецепт, щоб отримати покроковий рецепт та розрахунок КБЖВ.",
+        reply_markup=get_main_keyboard(is_prem=is_prem),
+    )
+
+
+@dp.message(F.text)
+async def handle_text_message(message: types.Message):
+    user_id = message.from_user.id
+    text = (message.text or "").strip()
+    if not text:
+        return
+
+    is_prem = is_user_premium(user_id)
+
+    if text.startswith("http://") or text.startswith("https://"):
+        clear_all_waiting_states(user_id)
+
+    if user_id in WAITING_FOR_COLLECTION_NAME:
+        WAITING_FOR_COLLECTION_NAME.discard(user_id)
+        col_id = db_add_collection(user_id, text)
+        if col_id:
+            await message.answer(f"✅ Колекцію «{text}» створено!", reply_markup=get_main_keyboard(is_prem=is_prem))
+        else:
+            await message.answer(
+                "Не вдалося створити колекцію (перевірте ліміт або унікальність назви).",
+                reply_markup=get_main_keyboard(is_prem=is_prem),
+            )
         return
 
     if user_id in WAITING_FOR_AIRFRYER:
         WAITING_FOR_AIRFRYER.discard(user_id)
-        if not is_user_premium(user_id):
-            await message.answer("💎 Додавання аерогрилів доступне лише у ЇжLab Преміум!", reply_markup=get_main_keyboard(False))
+        if not is_prem:
+            await message.answer("Потрібна активна підписка Преміум.", reply_markup=get_main_keyboard(is_prem=False))
             return
-        db_add_airfryer(user_id, user_text)
-        fryers_count = len(db_get_airfryers(user_id))
-        await message.answer(
-            f"✅ Аерогриль успішно додано! (Всього збережено: {fryers_count}) 🍟",
-            reply_markup=get_main_keyboard(True)
-        )
+        db_add_airfryer(user_id, text)
+        await message.answer(f"✅ Аерогриль «{text}» додано!", reply_markup=get_main_keyboard(is_prem=True))
         return
 
-    if user_id in WAITING_FOR_COLLECTION_NAME:
-        WAITING_FOR_COLLECTION_NAME.discard(user_id)
-        col_id = db_add_collection(user_id, user_text)
-        is_prem = is_user_premium(user_id)
-        if col_id:
-            await message.answer(
-                f"✅ Колекцію «{user_text}» створено! 📁",
-                reply_markup=get_main_keyboard(is_prem)
-            )
-        else:
-            builder = InlineKeyboardBuilder()
-            builder.button(text="💎 Оформити Преміум", callback_data="buy_prem_prompt")
-            builder.adjust(1)
-            await message.answer(
-                "⚠️ Не вдалося створити колекцію. Можливо, ви досягли ліміту у 3 колекції для безкоштовного тарифу. Оформіть Преміум для безліміту!",
-                reply_markup=builder.as_markup()
-            )
+    if user_id in WAITING_FOR_CITY_UPDATE:
+        WAITING_FOR_CITY_UPDATE.discard(user_id)
+        set_user_city(user_id, text)
+        await message.answer(f"✅ Місто оновлено: {text}", reply_markup=get_main_keyboard(is_prem=is_prem))
         return
 
     if not check_and_increment_recipe_limit(user_id):
-        builder = InlineKeyboardBuilder()
-        builder.button(text="⭐ Преміум на 1 місяць (150 Stars)", callback_data="buy_prem_150")
-        builder.button(text="🔥 Преміум на 1 рік (1500 Stars)", callback_data="buy_prem_1500")
-        builder.adjust(1)
         await message.answer(
-            "⏳ Ви вичерпали ліміт у **10 безкоштовних рецептів на тиждень**!\n\n"
-            "Оформіть **ЇжLab Преміум**, щоб отримати безліміт рецептів без обмежень:",
-            reply_markup=builder.as_markup(),
-            parse_mode="Markdown"
+            "Ви вичерпали тижневий ліміт (10 рецептів). Оформіть **💎 ЇжLab Преміум** для безлімітного доступу.",
+            parse_mode="Markdown",
+            reply_markup=get_main_keyboard(is_prem=False),
         )
         return
 
-    airfryers = db_get_airfryers(user_id) if is_user_premium(user_id) else []
-    needs_airfryer_check = has_airfryer_mention(user_text)
-
-    if needs_airfryer_check and len(airfryers) > 1:
-        PENDING_RECIPE_REQUESTS[user_id] = user_text
-        builder = InlineKeyboardBuilder()
-        for f in airfryers:
-            safe_model = f['model'].replace(":", "-")
-            builder.button(text=f"🍟 {f['model']}", callback_data=f"pick_af:{f['id']}:{safe_model}")
-        builder.adjust(1)
-        await message.answer(
-            "🍟 У вас збережено кілька аерогрилів. Оберіть, у якому з них будете готувати:",
-            reply_markup=builder.as_markup(),
-            parse_mode="Markdown"
-        )
-        return
-
-    selected_af = airfryers[0]['model'] if (needs_airfryer_check and len(airfryers) == 1) else ""
-    await process_recipe_generation(
-        message,
-        user_id,
-        user_text,
-        selected_airfryer=selected_af,
-        force_airfryer=needs_airfryer_check
-    )
-
-
-# ==================== TELEGRAM MINI APP (WEBAPP + API) ====================
-
-async def health_check(request):
-    return web.Response(text="🥙ЇжLab🔎 Recipe Bot & Mini App is running!")
-
-
-async def serve_webapp(request):
-    candidates = [
-        BASE_DIR / "webapp_index.html",
-        BASE_DIR / "webapp" / "index.html",
-        BASE_DIR / "index.html",
-        Path("/data/webapp_index.html"),
-    ]
-    for candidate in candidates:
-        if candidate.is_file():
-            return web.FileResponse(str(candidate))
-    return web.Response(text="WebApp UI not found", status=404)
-
-
-async def api_bootstrap(request):
-    user_id = int(request.query.get("user_id", "0"))
-    if not user_id:
-        return web.json_response({"error": "missing user_id"}, status=400)
-
-    profile = get_user_profile(user_id)
-    is_prem = is_user_premium(user_id)
-    airfryers = db_get_airfryers(user_id) if is_prem else []
-    collections = db_get_collections(user_id)
-    favorites = db_get_favorites(user_id, collection_id=None)
-    weekly_used = get_weekly_usage(user_id)
-    city_stores = resolve_city_stores(profile.get("city", ""))
-
-    return web.json_response({
-        "user_id": user_id,
-        "profile": profile,
-        "is_premium": is_prem,
-        "weekly_used": weekly_used,
-        "weekly_limit": None if is_prem else 10,
-        "airfryers": airfryers,
-        "collections": collections,
-        "favorites": favorites,
-        "city_stores": [{"name": s["name"], "search_url": s["search_url"]} for s in city_stores]
-    })
-
-
-async def api_generate_recipe(request):
-    body = await request.json()
-    user_id = int(body.get("user_id", 0))
-    query = str(body.get("query", "")).strip()
-    airfryer = str(body.get("airfryer", "")).strip()
-
-    if not user_id:
-        return web.json_response({"error": "Відкрийте додаток безпосередньо через кнопку в Telegram боті"}, status=400)
-    if not query:
-        return web.json_response({"error": "Вкажіть запит або посилання"}, status=400)
-
-    if not check_and_increment_recipe_limit(user_id):
-        return web.json_response({
-            "error": "limit_reached",
-            "message": "Вичерпано ліміт 10 безкоштовних рецептів на тиждень. Оформіть Преміум!"
-        }, status=403)
-
+    wait_msg = await message.answer("⏳ Готую рецепт...")
     try:
-        recipe_data = await generate_structured_recipe(
-            user_id,
-            query,
-            selected_airfryer=airfryer if is_user_premium(user_id) else "",
-            force_airfryer=bool(airfryer) or has_airfryer_mention(query)
+        prompt = (
+            f"Склади детальний рецепт українською мовою для запиту: {text}. "
+            "Вкажи інгредієнти з грамовками, покрокове приготування та орієнтовне КБЖВ на 100 г."
         )
-        return web.json_response({"recipe": recipe_data})
+        recipe_text = await asyncio.to_thread(generate_with_fallback, prompt, text.startswith("http"))
+        await wait_msg.edit_text(recipe_text)
     except Exception as e:
-        logging.error("API generate error: %s", e)
-        return web.json_response({"error": str(e)}, status=500)
-
-
-async def api_calculate_manual_recipe(request):
-    body = await request.json()
-    user_id = int(body.get("user_id", 0))
-    title = str(body.get("title", "")).strip()
-    servings = max(1, int(body.get("servings", 2) or 2))
-    raw_ingredients = body.get("ingredients", [])
-    steps = [str(s).strip() for s in body.get("steps", []) if str(s).strip()]
-
-    if not user_id or not title or not raw_ingredients:
-        return web.json_response({"error": "Заповніть назву страви та хоча б один продукт"}, status=400)
-
-    profile = get_user_profile(user_id)
-    user_city = profile.get("city", "").strip()
-    city_stores = resolve_city_stores(user_city)
-    default_store = city_stores[0] if city_stores else {"name": "Сільпо", "search_url": "https://silpo.ua/search?find={q}"}
-
-    ing_lines = "\n".join([f"- {i.get('name')} ({i.get('amount')} {i.get('unit')})" for i in raw_ingredients])
-    prompt = (
-        f"Користувач вручну ввів рецепт страви '{title}' на {servings} порц. з такими інгредієнтами:\n"
-        f"{ing_lines}\n"
-        "Поверни ВИКЛЮЧНО валідний JSON (без ```json) українською мовою:\n"
-        "{\n"
-        '  "kbzhu_portion": {"kcal": 0, "p": 0, "f": 0, "c": 0},\n'
-        '  "kbzhu_100g": {"kcal": 0, "p": 0, "f": 0, "c": 0},\n'
-        '  "ingredients": [\n'
-        '    {"name": "Назва продукту", "emoji": "🥕", "kcal_100g": 0, "p_100g": 0, "f_100g": 0, "c_100g": 0}\n'
-        "  ]\n"
-        "}\n"
-        "Розрахуй точні КБЖВ кожного продукту на 100 г (kcal_100g, p_100g, f_100g, c_100g), підбери релевантне емодзі (emoji) до кожного продукту, "
-        "а також порахуй сумарні КБЖВ на 1 порцію (kbzhu_portion) та на 100 г готової страви (kbzhu_100g)."
-    )
-
-    ai_meta = {}
-    try:
-        raw_resp = await asyncio.to_thread(generate_with_fallback, prompt, False)
-        cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_resp.strip(), flags=re.I)
-        ai_meta = json.loads(cleaned_json)
-    except Exception as e:
-        logging.warning("Помилка AI-розрахунку ручного рецепта: %s", e)
-
-    ai_ings = ai_meta.get("ingredients", [])
-    enriched_ingredients = []
-    for idx, ing in enumerate(raw_ingredients):
-        ing_name = str(ing.get("name", "")).strip()
-        try:
-            ing_amount = float(ing.get("amount", 100))
-        except Exception:
-            ing_amount = 100.0
-        ing_unit = str(ing.get("unit", "г")).strip()
-        meta_item = ai_ings[idx] if idx < len(ai_ings) else {}
-        store_obj = city_stores[idx % len(city_stores)] if city_stores else default_store
-
-        enriched_ingredients.append({
-            "name": ing_name,
-            "emoji": str(meta_item.get("emoji", "🥗") or "🥗").strip(),
-            "amount": ing_amount,
-            "unit": ing_unit,
-            "kcal_100g": round(float(meta_item.get("kcal_100g", 0) or 0), 1),
-            "p_100g": round(float(meta_item.get("p_100g", 0) or 0), 1),
-            "f_100g": round(float(meta_item.get("f_100g", 0) or 0), 1),
-            "c_100g": round(float(meta_item.get("c_100g", 0) or 0), 1),
-            "store": store_obj["name"],
-            "store_url": store_obj["search_url"].format(q=quote(ing_name)),
-            "checked": False
-        })
-
-    kp = ai_meta.get("kbzhu_portion") or {}
-    k100 = ai_meta.get("kbzhu_100g") or {}
-    recipe_data = {
-        "title": title,
-        "servings": servings,
-        "chef_tip": "Авторський домашній рецепт",
-        "airfryer_mode": "",
-        "kbzhu_portion": {
-            "kcal": round(float(kp.get("kcal", 0) or 0)),
-            "p": round(float(kp.get("p", 0) or 0), 1),
-            "f": round(float(kp.get("f", 0) or 0), 1),
-            "c": round(float(kp.get("c", 0) or 0), 1),
-        },
-        "kbzhu_100g": {
-            "kcal": round(float(k100.get("kcal", 0) or 0)),
-            "p": round(float(k100.get("p", 0) or 0), 1),
-            "f": round(float(k100.get("f", 0) or 0), 1),
-            "c": round(float(k100.get("c", 0) or 0), 1),
-        },
-        "ingredients": enriched_ingredients,
-        "steps": steps or ["Підготувати інгредієнти та приготувати за власним смаком."],
-        "image_url": "",
-        "source_url": "",
-        "is_fallback": False,
-        "city": user_city,
-        "city_stores": [{"name": s["name"], "url": s["search_url"].format(q=quote(title))} for s in city_stores],
-        "is_premium": is_user_premium(user_id)
-    }
-    return web.json_response({"recipe": recipe_data})
-
-
-async def api_save_favorite(request):
-    body = await request.json()
-    user_id = int(body.get("user_id", 0))
-    title = str(body.get("title", "")).strip()
-    url = str(body.get("url", "")).strip()
-    collection_id = int(body.get("collection_id", 0))
-    recipe_data = body.get("recipe_data", {})
-
-    if not user_id or not title:
-        return web.json_response({"error": "Некоректні дані"}, status=400)
-
-    recipe_str = json.dumps(recipe_data, ensure_ascii=False) if isinstance(recipe_data, dict) else str(recipe_data)
-    db_add_favorite(user_id, title, url, collection_id=collection_id, recipe_data=recipe_str)
-    return web.json_response({"ok": True, "favorites": db_get_favorites(user_id, None)})
-
-
-async def api_delete_favorites(request):
-    body = await request.json()
-    user_id = int(body.get("user_id", 0))
-    fav_ids = body.get("fav_ids", [])
-    if not user_id or not isinstance(fav_ids, list):
-        return web.json_response({"error": "Некоректні дані"}, status=400)
-
-    for fid in fav_ids:
-        db_delete_favorite(user_id, int(fid))
-    return web.json_response({"ok": True, "favorites": db_get_favorites(user_id, None)})
-
-
-async def api_move_favorite(request):
-    body = await request.json()
-    user_id = int(body.get("user_id", 0))
-    fav_id = int(body.get("fav_id", 0))
-    target_col = int(body.get("collection_id", 0))
-    db_move_favorite(user_id, fav_id, target_col)
-    return web.json_response({"ok": True, "favorites": db_get_favorites(user_id, None)})
-
-
-async def api_collections(request):
-    body = await request.json()
-    user_id = int(body.get("user_id", 0))
-    action = body.get("action", "add")
-    if action == "add":
-        name = str(body.get("name", "")).strip()
-        if not name:
-            return web.json_response({"error": "Вкажіть назву"}, status=400)
-        col_id = db_add_collection(user_id, name)
-        if not col_id:
-            return web.json_response({"error": "Ліміт 3 колекції на безкоштовному тарифі або така назва вже існує"}, status=403)
-    elif action == "delete":
-        col_id = int(body.get("col_id", 0))
-        db_delete_collection(user_id, col_id)
-    return web.json_response({"ok": True, "collections": db_get_collections(user_id), "favorites": db_get_favorites(user_id, None)})
-
-
-async def api_airfryers(request):
-    body = await request.json()
-    user_id = int(body.get("user_id", 0))
-    if not is_user_premium(user_id):
-        return web.json_response({"error": "Додавання аерогрилів доступне лише у ЇжLab Преміум!"}, status=403)
-    action = body.get("action", "add")
-    if action == "add":
-        model = str(body.get("model", "")).strip()
-        if model:
-            db_add_airfryer(user_id, model)
-    elif action == "delete":
-        af_id = int(body.get("id", 0))
-        db_delete_airfryer(user_id, af_id)
-    return web.json_response({"ok": True, "airfryers": db_get_airfryers(user_id)})
-
-
-async def api_profile(request):
-    body = await request.json()
-    user_id = int(body.get("user_id", 0))
-    name = str(body.get("name", "")).strip()
-    city = str(body.get("city", "")).strip()
-    if name:
-        set_user_name(user_id, name)
-    if city:
-        set_user_city(user_id, city)
-    profile = get_user_profile(user_id)
-    city_stores = resolve_city_stores(profile.get("city", ""))
-    return web.json_response({
-        "ok": True,
-        "profile": profile,
-        "city_stores": [{"name": s["name"], "search_url": s["search_url"]} for s in city_stores]
-    })
-
-
-async def api_send_prem_invoice(request):
-    body = await request.json()
-    user_id = int(body.get("user_id", 0))
-    plan = body.get("plan", "150")
-    if not user_id:
-        return web.json_response({"error": "no user"}, status=400)
-    if plan == "1500":
-        prices = [LabeledPrice(label="ЇжLab Преміум (1 рік)", amount=1500)]
-        payload = "premium_yearly_1500"
-        desc = "Вигідна підписка на 1 рік"
-    else:
-        prices = [LabeledPrice(label="ЇжLab Преміум (1 місяць)", amount=150)]
-        payload = "premium_monthly_150"
-        desc = "Підписка на 1 місяць: безліміт рецептів, колекцій, аерогрилів та список покупок"
-
-    await bot.send_invoice(
-        chat_id=user_id,
-        title="ЇжLab Преміум",
-        description=desc,
-        payload=payload,
-        currency="XTR",
-        prices=prices
-    )
-    return web.json_response({"ok": True})
+        logging.error("Помилка генерації рецепта: %s", e)
+        await wait_msg.edit_text("Не вдалося згенерувати рецепт. Перевірте GEMINI_API_KEY або спробуйте ще раз.")
 
 
 async def start_web_server():
     app = web.Application()
-    app.router.add_get("/", health_check)
-    app.router.add_get("/webapp", serve_webapp)
-    app.router.add_get("/api/bootstrap", api_bootstrap)
-    app.router.add_post("/api/generate", api_generate_recipe)
-    app.router.add_post("/api/manual_recipe", api_calculate_manual_recipe)
-    app.router.add_post("/api/favorites/save", api_save_favorite)
-    app.router.add_post("/api/favorites/delete", api_delete_favorites)
-    app.router.add_post("/api/favorites/move", api_move_favorite)
-    app.router.add_post("/api/collections", api_collections)
-    app.router.add_post("/api/airfryers", api_airfryers)
-    app.router.add_post("/api/profile", api_profile)
-    app.router.add_post("/api/premium/invoice", api_send_prem_invoice)
-
+    app.router.add_get("/webapp", webapp_index)
+    app.router.add_get("/api/me", api_me)
+    app.router.add_post("/api/theme", api_theme)
+    app.router.add_post("/api/airfryers", api_add_airfryer)
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get("PORT", 10000))
-    site = web.TCPSite(runner, "0.0.0.0", port)
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
+    logging.info("WebApp сервер запущено на порту %s", PORT)
 
 
 async def main():
-    await start_web_server()
-    await bot.delete_webhook(drop_pending_updates=True)
     if WEBAPP_URL and WEBAPP_URL.startswith("https://"):
         try:
             await bot.set_chat_menu_button(
                 menu_button=MenuButtonWebApp(text="ЇжLab App", web_app=WebAppInfo(url=WEBAPP_URL))
             )
         except Exception as e:
-            logging.warning("Не вдалося встановити кнопку меню WebApp: %s", e)
-    print(f"🥙ЇжLab🔎 Recipe Bot запущено! WebApp URL: {WEBAPP_URL}")
+            logging.warning("Не вдалося оновити кнопку меню WebApp: %s", e)
+
+    await start_web_server()
     await dp.start_polling(bot)
 
 

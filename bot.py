@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -6,28 +7,51 @@ import os
 import sqlite3
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qsl
 
+import uvicorn
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import CommandStart
+from aiogram.types import (
+    KeyboardButton,
+    MenuButtonWebApp,
+    Message,
+    ReplyKeyboardMarkup,
+    WebAppInfo,
+)
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ijlab_bot")
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-MINI_APP_URL = os.environ.get("MINI_APP_URL", "")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+PORT = int(os.environ.get("PORT", "8000"))
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip() or os.environ.get("RAILWAY_STATIC_URL", "").strip()
+if PUBLIC_URL and not PUBLIC_URL.startswith("http"):
+    PUBLIC_URL = f"https://{PUBLIC_URL}"
+
+MINI_APP_URL = os.environ.get("MINI_APP_URL", "").strip()
+if not MINI_APP_URL and PUBLIC_URL:
+    MINI_APP_URL = f"{PUBLIC_URL}/webapp"
+
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 os.makedirs(DATA_DIR, exist_ok=True)
 DB_PATH = os.path.join(DATA_DIR, "ijlab.db")
 
 MAX_AUTH_AGE_SECONDS = int(os.environ.get("MAX_AUTH_AGE_SECONDS", "86400"))
 
+BASE_DIR = Path(__file__).resolve().parent
+
 
 def get_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
     return conn
 
 
@@ -182,15 +206,72 @@ def upsert_user_from_init(tg_user: dict) -> dict:
 def get_strict_user(
     x_telegram_init_data: str = Header(..., alias="X-Telegram-Init-Data"),
 ) -> dict:
-    """
-    Strictly resolves and authenticates telegram_user_id per request from HMAC-verified initData.
-    Never falls back to cached user_id, cookies, or client request bodies.
-    """
     tg_user = verify_and_parse_init_data(x_telegram_init_data, BOT_TOKEN)
     return upsert_user_from_init(tg_user)
 
 
-app = FastAPI(title="ЇжLab Mini App Backend")
+def load_webapp_html() -> str:
+    for candidate in ("webapp.html", "index.html"):
+        p = BASE_DIR / candidate
+        if p.exists():
+            return p.read_text(encoding="utf-8")
+
+    app_url_js = json.dumps(MINI_APP_URL)
+    return f"""<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ЇжLab Mini App</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; background: #121214; color: #f4f4f6; margin: 0; padding: 20px; }}
+    .card {{ max-width: 520px; margin: 0 auto; background: #1c1c21; border-radius: 14px; padding: 18px; border: 1px solid #2b2b33; }}
+    .muted {{ color: #9ea0ad; font-size: 14px; }}
+    button {{ background: #4f46e5; color: #fff; border: 0; border-radius: 10px; padding: 10px 14px; cursor: pointer; font-size: 14px; }}
+    pre {{ background: #121214; padding: 12px; border-radius: 10px; overflow: auto; font-size: 12px; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>ЇжLab App</h2>
+    <p class="muted">Перевірка сесії за актуальним Telegram <code>initData</code>...</p>
+    <button onclick="refreshProfile()">Оновити профіль</button>
+    <pre id="out">Завантаження...</pre>
+  </div>
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg) {{ tg.ready(); tg.expand(); }}
+    const FALLBACK_URL = {app_url_js};
+    async function refreshProfile() {{
+      const out = document.getElementById("out");
+      const initData = (tg && tg.initData) || "";
+      const activeUserId = tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? String(tg.initDataUnsafe.user.id) : "";
+      const prevUserId = sessionStorage.getItem("ijlab_active_uid") || "";
+      if (activeUserId && prevUserId && activeUserId !== prevUserId) {{
+        sessionStorage.clear();
+      }}
+      if (activeUserId) {{
+        sessionStorage.setItem("ijlab_active_uid", activeUserId);
+      }}
+      try {{
+        const res = await fetch("/api/me", {{
+          headers: {{ "X-Telegram-Init-Data": initData }},
+          cache: "no-store"
+        }});
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2);
+      }} catch (e) {{
+        out.textContent = "Помилка: " + e.message + (FALLBACK_URL ? "\nURL: " + FALLBACK_URL : "");
+      }}
+    }}
+    refreshProfile();
+  </script>
+</body>
+</html>"""
+
+
+app = FastAPI(title="ЇжLab Bot & Mini App")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -213,17 +294,26 @@ class PortionCreate(BaseModel):
     carbs: float = 0.0
 
 
-@app.on_event("startup")
-def on_startup() -> None:
-    init_db()
+@app.get("/")
+@app.get("/webapp", response_class=HTMLResponse)
+async def serve_webapp():
+    return HTMLResponse(
+        content=load_webapp_html(),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, private"},
+    )
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
 
 
 @app.get("/api/me")
 def api_me(user: dict = Depends(get_strict_user)):
-    return {
-        "user": user,
-        "cache_control": "no-store, no-cache, must-revalidate, private",
-    }
+    return JSONResponse(
+        content={"user": user},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, private"},
+    )
 
 
 @app.post("/api/airfryer")
@@ -253,7 +343,10 @@ def api_list_portions(user: dict = Depends(get_strict_user)):
         ).fetchall()
     finally:
         conn.close()
-    return {"telegram_user_id": uid, "portions": [dict(r) for r in rows]}
+    return JSONResponse(
+        content={"telegram_user_id": uid, "portions": [dict(r) for r in rows]},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, private"},
+    )
 
 
 @app.post("/api/portions")
@@ -285,63 +378,128 @@ def api_add_portion(payload: PortionCreate, user: dict = Depends(get_strict_user
     return {"ok": True, "id": portion_id, "telegram_user_id": uid}
 
 
-@app.post("/webhook/telegram")
-async def telegram_webhook(request: Request):
-    """
-    Handles Telegram Bot updates (commands, Stars pre_checkout_query, successful_payment)
-    always scoped strictly to update.message.from.id or pre_checkout_query.from.id.
-    """
-    update = await request.json()
+router = Router()
 
-    if "pre_checkout_query" in update:
-        pcq = update["pre_checkout_query"]
-        return {"ok": True, "pre_checkout_query_id": pcq.get("id")}
 
-    message = update.get("message") or update.get("edited_message")
-    if not message:
-        return {"ok": True}
+def build_main_keyboard() -> Optional[ReplyKeyboardMarkup]:
+    rows = []
+    if MINI_APP_URL:
+        rows.append([KeyboardButton(text="Відкрити ЇжLab App", web_app=WebAppInfo(url=MINI_APP_URL))])
+    rows.append([KeyboardButton(text="Профіль / Преміум"), KeyboardButton(text="Допомога")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
-    from_user = message.get("from") or {}
-    tg_user_id = from_user.get("id")
-    if not tg_user_id:
-        return {"ok": True}
 
-    upsert_user_from_init(
-        {
-            "telegram_user_id": int(tg_user_id),
-            "username": from_user.get("username"),
-            "first_name": from_user.get("first_name"),
-        }
+@router.message(CommandStart())
+async def cmd_start(message: Message):
+    if message.from_user:
+        upsert_user_from_init(
+            {
+                "telegram_user_id": message.from_user.id,
+                "username": message.from_user.username,
+                "first_name": message.from_user.first_name,
+            }
+        )
+    await message.answer(
+        "Вітаю в <b>ЇжLab</b>! Надішліть посилання на рецепт або відкрийте Mini App.",
+        parse_mode="HTML",
+        reply_markup=build_main_keyboard(),
     )
 
-    if "successful_payment" in message:
-        sp = message["successful_payment"]
-        charge_id = sp.get("telegram_payment_charge_id")
-        total_amount = int(sp.get("total_amount", 0))
-        days_added = 30
-        now_iso = datetime.now(timezone.utc).isoformat()
-        until_dt = datetime.fromtimestamp(time.time() + days_added * 86400, tz=timezone.utc).isoformat()
-        conn = get_db()
-        try:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO star_payments
-                    (telegram_user_id, telegram_payment_charge_id, stars_amount, days_added, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (int(tg_user_id), charge_id, total_amount, days_added, now_iso),
-            )
-            conn.execute(
-                """
-                UPDATE users
-                SET is_premium = 1, premium_until = ?, updated_at = ?
-                WHERE telegram_user_id = ?
-                """,
-                (until_dt, now_iso, int(tg_user_id)),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-        logger.info("Activated %d-day premium for telegram_user_id=%s", days_added, tg_user_id)
 
-    return {"ok": True}
+@router.message(F.text == "Профіль / Преміум")
+async def cmd_profile(message: Message):
+    if not message.from_user:
+        return
+    u = upsert_user_from_init(
+        {
+            "telegram_user_id": message.from_user.id,
+            "username": message.from_user.username,
+            "first_name": message.from_user.first_name,
+        }
+    )
+    status = "Активний" if u["is_premium"] else "Базовий"
+    await message.answer(
+        f"ID: <code>{u['telegram_user_id']}</code>\nСтатус: <b>{status}</b>\nАерогриль: <b>{u['airfryer_model']}</b>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(F.text == "Допомога")
+async def cmd_help(message: Message):
+    await message.answer(
+        "Бот та Mini App працюють. Для коректної роботи Mini App переконайтеся, що задано <code>MINI_APP_URL</code> або <code>RAILWAY_STATIC_URL</code>.",
+        parse_mode="HTML",
+    )
+
+
+@router.message(F.successful_payment)
+async def on_successful_payment(message: Message):
+    if not message.from_user or not message.successful_payment:
+        return
+    sp = message.successful_payment
+    days_added = 30
+    now_iso = datetime.now(timezone.utc).isoformat()
+    until_dt = datetime.fromtimestamp(time.time() + days_added * 86400, tz=timezone.utc).isoformat()
+    conn = get_db()
+    try:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO star_payments
+                (telegram_user_id, telegram_payment_charge_id, stars_amount, days_added, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                message.from_user.id,
+                sp.telegram_payment_charge_id,
+                int(sp.total_amount),
+                days_added,
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE users
+            SET is_premium = 1, premium_until = ?, updated_at = ?
+            WHERE telegram_user_id = ?
+            """,
+            (until_dt, now_iso, message.from_user.id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    await message.answer("Преміум-підписку активовано на 30 днів для вашого акаунта.")
+
+
+async def run_all() -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is required")
+
+    init_db()
+
+    bot = Bot(token=BOT_TOKEN)
+    dp = Dispatcher()
+    dp.include_router(router)
+
+    if MINI_APP_URL:
+        try:
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(text="ЇжLab App", web_app=WebAppInfo(url=MINI_APP_URL))
+            )
+        except Exception as exc:
+            logger.warning("Failed to set menu button: %s", exc)
+
+    config = uvicorn.Config(app=app, host="0.0.0.0", port=PORT, log_level="info")
+    server = uvicorn.Server(config)
+
+    polling_task = asyncio.create_task(dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types()))
+    server_task = asyncio.create_task(server.serve())
+
+    try:
+        await asyncio.gather(polling_task, server_task)
+    finally:
+        polling_task.cancel()
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_all())

@@ -574,6 +574,10 @@ def db_delete_collection(user_id: int, col_id: int):
     conn.close()
 
 
+def _strip_md_for_plain(text: str) -> str:
+    return re.sub(r"[*_`]", "", str(text or ""))
+
+
 def build_favorites_message(user_id: int, collection_id: int = 0):
     favs = db_get_favorites(user_id, collection_id)
     cols = db_get_collections(user_id)
@@ -582,7 +586,7 @@ def build_favorites_message(user_id: int, collection_id: int = 0):
     if collection_id != 0:
         found_col = next((c for c in cols if c["id"] == collection_id), None)
         if found_col:
-            col_name = f"📁 Колекція: {found_col['name']}"
+            col_name = f"📁 Колекція: {_strip_md_for_plain(found_col['name'])}"
 
     text = f"{col_name}\n\n"
     if not favs:
@@ -593,11 +597,14 @@ def build_favorites_message(user_id: int, collection_id: int = 0):
 
     for idx, item in enumerate(favs, 1):
         fav_id = item["id"]
-        title = item["title"]
+        title = _strip_md_for_plain(item["title"])
         url = item["url"]
-        text += f"{idx}. **{title}**\n"
+        text += f"{idx}. *{title}*\n"
         if url:
             builder.button(text=f"▶️ {idx}. {title[:16]}...", url=url)
+            row_sizes.append(1)
+        elif item.get("data"):
+            builder.button(text=f"📖 {idx}. {title[:16]}...", callback_data=f"open_fav:{fav_id}")
             row_sizes.append(1)
 
         if cols:
@@ -696,13 +703,11 @@ def generate_with_fallback(contents, use_search: bool = False) -> str:
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
         "gemini-2.0-flash",
-        "gemini-3-flash-preview",
         "gemini-2.5-pro",
     ]
     errors = []
 
     for model_name in preferred_models:
-        # Спочатку пробуємо простий надійний виклик (без search tool, щоб уникнути конфлікту з response_mime_type або інструментами)
         try:
             cfg = genai_types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -730,7 +735,25 @@ def generate_with_fallback(contents, use_search: bool = False) -> str:
         except Exception as e2:
             errors.append(f"{model_name}(plain): {e2}")
 
-    raise RuntimeError(" | ".join(errors[-4:]) if errors else "Порожня відповідь від Gemini")
+    # Динамічний резерв: якщо жодна фіксована модель не відповіла, беремо доступні моделі з API
+    try:
+        for m in ai_client.models.list():
+            m_name = (getattr(m, "name", "") or "").replace("models/", "")
+            methods = getattr(m, "supported_generation_methods", None) or getattr(m, "supported_actions", None) or []
+            if "gemini" in m_name and "embed" not in m_name and "imagen" not in m_name and "veo" not in m_name:
+                if methods and "generateContent" not in methods:
+                    continue
+                try:
+                    response = ai_client.models.generate_content(model=m_name, contents=contents)
+                    out = _extract_text_from_genai_response(response)
+                    if out:
+                        return out
+                except Exception as e3:
+                    errors.append(f"{m_name}: {e3}")
+    except Exception as list_err:
+        errors.append(f"list_models: {list_err}")
+
+    raise RuntimeError(" | ".join(errors[-3:]) if errors else "Порожня відповідь від Gemini")
 
 
 def _safe_float(val, default=0.0):
@@ -776,11 +799,9 @@ def parse_structured_recipe_json(raw_text: str, fallback_title: str) -> dict:
         if start != -1 and end != -1 and end > start:
             cleaned = cleaned[start:end + 1]
 
-    data = None
     try:
         data = json.loads(cleaned)
     except Exception:
-        # Спробуємо виправити зайві коми перед } або ]
         fixed = re.sub(r",\s*([}\]])", r"\1", cleaned)
         data = json.loads(fixed)
 
@@ -835,10 +856,6 @@ def parse_structured_recipe_json(raw_text: str, fallback_title: str) -> dict:
         "ingredients": ingredients,
         "steps": steps,
     }
-
-
-def _strip_md_for_plain(text: str) -> str:
-    return re.sub(r"[*_`]", "", text)
 
 
 def format_bright_recipe_message(recipe: dict, airfryers: list[dict], source_url: str = "") -> str:
@@ -1090,7 +1107,10 @@ WEBAPP_HTML = """<!DOCTYPE html>
     .list-chip {
       display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px;
       border-radius: 999px; background: var(--card-soft); border: 1px solid var(--border);
-      font-size: 13px; margin: 4px 4px 0 0;
+      font-size: 13px; margin: 4px 4px 0 0; cursor: pointer;
+    }
+    .list-chip.active {
+      background: var(--accent); color: var(--accent-text); border-color: var(--accent);
     }
     .kbju-grid {
       display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 8px;
@@ -1147,6 +1167,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
     <div class="card">
       <h3 style="margin-top:0;">📁 Мої колекції</h3>
       <div id="collectionsChips" style="margin-bottom:10px;">Завантаження...</div>
+      <div id="collectionRecipesBox" style="margin-bottom:12px;"></div>
       <input id="newCollectionInput" class="text-input" type="text" placeholder="Назва нової колекції..." />
       <button class="primary" onclick="createCollection()">➕ Створити колекцію</button>
       <div id="collectionStatus" class="muted" style="margin-top:8px;"></div>
@@ -1217,6 +1238,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
       {
         id: "golubtsi",
         title: "Голубці з м'ясом та рисом",
+        collectionId: 0,
         baseServings: 2,
         kcalPerServing: 340,
         proteinG: 21.0,
@@ -1238,6 +1260,8 @@ WEBAPP_HTML = """<!DOCTYPE html>
     let currentServings = currentRecipe.baseServings;
     let selectedTheme = "terracotta";
     let autoSeasonEnabled = false;
+    let userCollections = [];
+    let selectedCollectionId = 0;
 
     function getSeasonalThemeId(date = new Date()) {
       const m = date.getMonth() + 1;
@@ -1383,6 +1407,46 @@ WEBAPP_HTML = """<!DOCTYPE html>
       renderRecipe();
     }
 
+    function renderCollectionsView() {
+      const colsEl = document.getElementById("collectionsChips");
+      const boxEl = document.getElementById("collectionRecipesBox");
+      if (!colsEl || !boxEl) return;
+
+      const chips = [
+        `<span class="list-chip ${selectedCollectionId === 0 ? 'active' : ''}" onclick="openCollectionInApp(0)">⭐ Загальні</span>`
+      ];
+      userCollections.forEach((c) => {
+        chips.push(
+          `<span class="list-chip ${selectedCollectionId === c.id ? 'active' : ''}" onclick="openCollectionInApp(${c.id})">📁 ${c.name}</span>`
+        );
+      });
+      colsEl.innerHTML = chips.join("");
+
+      const filtered = allRecipes.filter((r) => r.id !== "golubtsi" && Number(r.collectionId || 0) === Number(selectedCollectionId));
+      if (filtered.length === 0) {
+        boxEl.innerHTML = '<div class="muted" style="padding:8px 0;">У цій колекції поки немає рецептів.</div>';
+      } else {
+        boxEl.innerHTML = filtered.map((r) => `
+          <div class="ing-row" style="cursor:pointer;" onclick="openRecipeFromCollection('${r.id}')">
+            <span>🍽️ ${r.title}</span>
+            <span class="muted">Відкрити →</span>
+          </div>
+        `).join("");
+      }
+    }
+
+    function openCollectionInApp(colId) {
+      selectedCollectionId = Number(colId);
+      renderCollectionsView();
+    }
+
+    function openRecipeFromCollection(recipeId) {
+      selectRecipe(recipeId);
+      const sel = document.getElementById("recipeSelect");
+      if (sel) sel.value = recipeId;
+      switchTab("recipes");
+    }
+
     function switchTab(tab) {
       document.getElementById("viewRecipes").classList.toggle("hidden", tab !== "recipes");
       document.getElementById("viewCollections").classList.toggle("hidden", tab !== "collections");
@@ -1473,12 +1537,8 @@ WEBAPP_HTML = """<!DOCTYPE html>
           selectRecipe(allRecipes[0].id);
         }
 
-        const colsEl = document.getElementById("collectionsChips");
-        if (Array.isArray(data.collections) && data.collections.length > 0) {
-          colsEl.innerHTML = data.collections.map((c) => `<span class="list-chip">📁 ${c.name}</span>`).join("");
-        } else {
-          colsEl.innerHTML = '<span class="muted">Колекцій поки немає.</span>';
-        }
+        userCollections = Array.isArray(data.collections) ? data.collections : [];
+        renderCollectionsView();
 
         const afEl = document.getElementById("airfryersChips");
         if (Array.isArray(data.airfryers) && data.airfryers.length > 0) {
@@ -1558,6 +1618,7 @@ async def api_me(request: web.Request) -> web.Response:
             saved_recipes.append({
                 "id": f"fav_{f['id']}",
                 "title": f["title"],
+                "collectionId": f.get("collection_id") or 0,
                 "baseServings": int(d.get("servings") or 2),
                 "kcalPerServing": d.get("kcal_per_serving") or 0,
                 "proteinG": d.get("protein_g") or 0,
@@ -1647,7 +1708,7 @@ async def cmd_start(message: types.Message):
         set_user_name(user_id, message.from_user.first_name)
 
     await message.answer(
-        f"Вітаю у **ЇжLab**!\nВаш ID: `{user_id}`\nСтатус: {'👑 Преміум активний' if is_prem else 'Базовий тариф (10 рецептів/тиждень)'}",
+        f"Вітаю у *ЇжLab*!\nВаш ID: `{user_id}`\nСтатус: {'👑 Преміум активний' if is_prem else 'Базовий тариф (10 рецептів/тиждень)'}",
         parse_mode="Markdown",
         reply_markup=get_main_keyboard(is_prem=is_prem),
     )
@@ -1662,6 +1723,81 @@ async def cb_cancel_any_input(callback: types.CallbackQuery):
     await callback.answer()
 
 
+@dp.callback_query(F.data.startswith("show_col:"))
+async def cb_show_collection(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    try:
+        col_id = int(callback.data.split(":", 1)[1])
+    except Exception:
+        col_id = 0
+    text, markup = build_favorites_message(user_id, col_id)
+    try:
+        await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=markup)
+    except Exception:
+        await callback.message.answer(text, parse_mode="Markdown", reply_markup=markup)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("move_fav_menu:"))
+async def cb_move_fav_menu(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    parts = callback.data.split(":")
+    fav_id = int(parts[1])
+    back_col_id = int(parts[2]) if len(parts) > 2 else 0
+    cols = db_get_collections(user_id)
+    builder = InlineKeyboardBuilder()
+    builder.button(text="⭐ Загальні улюблені", callback_data=f"move_fav_to:{fav_id}:0:{back_col_id}")
+    for c in cols:
+        builder.button(text=f"📁 {c['name']}", callback_data=f"move_fav_to:{fav_id}:{c['id']}:{back_col_id}")
+    builder.button(text="⬅️ Назад", callback_data=f"show_col:{back_col_id}")
+    builder.adjust(1)
+    await callback.message.edit_text("📂 Оберіть колекцію для рецепта:", reply_markup=builder.as_markup())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("move_fav_to:"))
+async def cb_move_fav_to(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    parts = callback.data.split(":")
+    fav_id = int(parts[1])
+    target_col_id = int(parts[2])
+    back_col_id = int(parts[3]) if len(parts) > 3 else 0
+    db_move_favorite(user_id, fav_id, target_col_id)
+    text, markup = build_favorites_message(user_id, back_col_id)
+    await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=markup)
+    await callback.answer("✅ Переміщено!")
+
+
+@dp.callback_query(F.data.startswith("del_fav:"))
+async def cb_delete_favorite(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    parts = callback.data.split(":")
+    fav_id = int(parts[1])
+    col_id = int(parts[2]) if len(parts) > 2 else 0
+    db_delete_favorite(user_id, fav_id)
+    text, markup = build_favorites_message(user_id, col_id)
+    await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=markup)
+    await callback.answer("🗑 Видалено")
+
+
+@dp.callback_query(F.data.startswith("open_fav:"))
+async def cb_open_favorite(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    fav_id = int(callback.data.split(":", 1)[1])
+    favs = db_get_favorites(user_id)
+    found = next((f for f in favs if f["id"] == fav_id), None)
+    if not found or not found.get("data"):
+        await callback.answer("Деталі рецепта не знайдено.", show_alert=True)
+        return
+    airfryers = db_get_airfryers(user_id)
+    msg = format_bright_recipe_message(found["data"], airfryers, source_url=found.get("url", ""))
+    try:
+        await callback.message.answer(msg[:4090], parse_mode="Markdown")
+    except Exception:
+        await callback.message.answer(_strip_md_for_plain(msg)[:4090])
+    await callback.answer()
+
+
 @dp.message(F.text.in_({"💎 ЇжLab Преміум", "👑 Преміум Активно"}))
 async def handle_premium_menu(message: types.Message):
     user_id = message.from_user.id
@@ -1669,7 +1805,7 @@ async def handle_premium_menu(message: types.Message):
     if is_user_premium(user_id):
         exp = get_premium_expires_at(user_id)
         await message.answer(
-            f"👑 **Преміум підписка активна** для акаунту `{user_id}`.\nДіє до: `{exp}`",
+            f"👑 *Преміум підписка активна* для акаунту `{user_id}`.\nДіє до: `{exp}`",
             parse_mode="Markdown",
             reply_markup=get_main_keyboard(is_prem=True),
         )
@@ -1679,7 +1815,7 @@ async def handle_premium_menu(message: types.Message):
     builder.button(text="⭐ Оформити на 30 днів (150 Stars)", callback_data="buy_premium_stars")
     builder.adjust(1)
     await message.answer(
-        "💎 **ЇжLab Преміум** прив'язується персонально до вашого Telegram-акаунту:\n"
+        "💎 *ЇжLab Преміум* прив'язується персонально до вашого Telegram-акаунту:\n"
         "• Безлімітна генерація рецептів\n"
         "• Необмежена кількість колекцій\n"
         "• Профілі ваших аерогрилів\n\n"
@@ -1754,11 +1890,12 @@ async def handle_collections(message: types.Message):
     clear_all_waiting_states(user_id)
     cols = db_get_collections(user_id)
     builder = InlineKeyboardBuilder()
+    builder.button(text="⭐ Загальні улюблені", callback_data="show_col:0")
     for c in cols:
         builder.button(text=f"📁 {c['name']}", callback_data=f"show_col:{c['id']}")
     builder.button(text="➕ Створити нову колекцію", callback_data="new_collection_prompt")
     builder.adjust(1)
-    await message.answer("📁 **Ваші колекції рецептів:**", parse_mode="Markdown", reply_markup=builder.as_markup())
+    await message.answer("📁 *Ваші колекції рецептів:*", parse_mode="Markdown", reply_markup=builder.as_markup())
 
 
 @dp.callback_query(F.data == "new_collection_prompt")
@@ -1780,16 +1917,16 @@ async def handle_airfryers(message: types.Message):
     clear_all_waiting_states(user_id)
     if not is_user_premium(user_id):
         await message.answer(
-            "🍟 Керування профілями аерогрилів доступне лише з підпискою **ЇжLab Преміум**.",
+            "🍟 Керування профілями аерогрилів доступне лише з підпискою *ЇжLab Преміум*.",
             parse_mode="Markdown",
             reply_markup=get_main_keyboard(is_prem=False),
         )
         return
     afs = db_get_airfryers(user_id)
-    lines = ["🍟 **Ваші аерогрилі:**"]
+    lines = ["🍟 *Ваші аерогрилі:*"]
     if afs:
         for a in afs:
-            lines.append(f"• {a['model']}")
+            lines.append(f"• {_strip_md_for_plain(a['model'])}")
     else:
         lines.append("Поки що не додано жодного пристрою.")
     WAITING_FOR_AIRFRYER.add(user_id)
@@ -1805,7 +1942,7 @@ async def handle_profile(message: types.Message):
     is_prem = is_user_premium(user_id)
     WAITING_FOR_CITY_UPDATE.add(user_id)
     await message.answer(
-        f"👤 **Профіль**\nID: `{user_id}`\nІм'я: {profile['name'] or '—'}\nМісто: {profile['city'] or '—'}\n"
+        f"👤 *Профіль*\nID: `{user_id}`\nІм'я: {_strip_md_for_plain(profile['name']) or '—'}\nМісто: {_strip_md_for_plain(profile['city']) or '—'}\n"
         f"Тариф: {'👑 Преміум' if is_prem else 'Базовий'}\n\nНадішліть нову назву міста для оновлення або натисніть Скасувати:",
         parse_mode="Markdown",
         reply_markup=get_cancel_keyboard(),
@@ -1864,7 +2001,7 @@ async def handle_text_message(message: types.Message):
 
     if not check_and_increment_recipe_limit(user_id):
         await message.answer(
-            "Ви вичерпали тижневий ліміт (10 рецептів). Оформіть **💎 ЇжLab Преміум** для безлімітного доступу.",
+            "Ви вичерпали тижневий ліміт (10 рецептів). Оформіть *💎 ЇжLab Преміум* для безлімітного доступу.",
             parse_mode="Markdown",
             reply_markup=get_main_keyboard(is_prem=False),
         )

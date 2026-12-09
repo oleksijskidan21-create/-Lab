@@ -575,10 +575,7 @@ def get_or_create_user(telegram_id: int, tg_first_name: str = "", tg_lang: Optio
                 """,
                 (telegram_id, tg_first_name or "", "", DEFAULT_CITY, norm_lang, now, now),
             )
-            conn.execute(
-                "INSERT INTO airfryers (telegram_id, model_name, volume_l, power_w, is_active) VALUES (?, ?, ?, ?, 1)",
-                (telegram_id, "Philips Airfryer XL (6.2 L)", 6.2, 2000),
-            )
+            # User adds their own airfryer model
             conn.commit()
             row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
         else:
@@ -747,13 +744,198 @@ def _clean_json_text(raw: str) -> str:
     return txt.strip()
 
 
-def generate_recipe_structured(prompt_text: str, lang: str = "uk") -> Dict[str, Any]:
+def get_user_airfryers(telegram_id: int) -> List[Dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, model_name, volume_l, power_w, is_active FROM airfryers WHERE telegram_id = ? ORDER BY is_active DESC, id ASC",
+            (telegram_id,),
+        ).fetchall()
+    return [
+        {
+            "id": int(r["id"]),
+            "model_name": r["model_name"],
+            "volume_l": float(r["volume_l"] or 5.0),
+            "power_w": int(r["power_w"] or 1700),
+            "is_active": int(r["is_active"] or 0),
+        }
+        for r in rows
+    ]
+
+
+def get_active_airfryer(telegram_id: int) -> Optional[Dict[str, Any]]:
+    items = get_user_airfryers(telegram_id)
+    if not items:
+        return None
+    return next((x for x in items if x["is_active"] == 1), items[0])
+
+
+def set_active_airfryer(telegram_id: int, af_id: int) -> bool:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id FROM airfryers WHERE id = ? AND telegram_id = ?",
+            (af_id, telegram_id),
+        ).fetchone()
+        if not row:
+            return False
+        conn.execute("UPDATE airfryers SET is_active = 0 WHERE telegram_id = ?", (telegram_id,))
+        conn.execute(
+            "UPDATE airfryers SET is_active = 1 WHERE id = ? AND telegram_id = ?",
+            (af_id, telegram_id),
+        )
+        conn.commit()
+    return True
+
+
+def add_or_update_airfryer(
+    telegram_id: int,
+    model_name: str,
+    volume_l: float,
+    power_w: int,
+    af_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    clean_name = re.sub(r"\s+", " ", (model_name or "")).strip()[:60]
+    if not clean_name:
+        clean_name = "Air Fryer"
+    vol = max(1.0, min(30.0, round(float(volume_l or 5.0), 1)))
+    pwr = max(500, min(4000, int(power_w or 1700)))
+    with get_conn() as conn:
+        if af_id:
+            conn.execute(
+                "UPDATE airfryers SET model_name = ?, volume_l = ?, power_w = ? WHERE id = ? AND telegram_id = ?",
+                (clean_name, vol, pwr, af_id, telegram_id),
+            )
+            target_id = af_id
+        else:
+            conn.execute("UPDATE airfryers SET is_active = 0 WHERE telegram_id = ?", (telegram_id,))
+            cur = conn.execute(
+                "INSERT INTO airfryers (telegram_id, model_name, volume_l, power_w, is_active) VALUES (?, ?, ?, ?, 1)",
+                (telegram_id, clean_name, vol, pwr),
+            )
+            target_id = int(cur.lastrowid)
+        conn.commit()
+    return {"id": target_id, "model_name": clean_name, "volume_l": vol, "power_w": pwr, "is_active": 1}
+
+
+def delete_user_airfryer(telegram_id: int, af_id: int) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM airfryers WHERE id = ? AND telegram_id = ?",
+            (af_id, telegram_id),
+        )
+        if cur.rowcount > 0:
+            rem = conn.execute(
+                "SELECT id FROM airfryers WHERE telegram_id = ? ORDER BY id ASC LIMIT 1",
+                (telegram_id,),
+            ).fetchone()
+            if rem:
+                conn.execute("UPDATE airfryers SET is_active = 1 WHERE id = ?", (rem["id"],))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def parse_airfryer_input(raw_text: str) -> Optional[Tuple[str, float, int]]:
+    txt = (raw_text or "").strip()
+    if not txt:
+        return None
+    parts = [p.strip() for p in re.split(r"[|;/]+", txt) if p.strip()]
+    if len(parts) >= 3:
+        model = parts[0][:60]
+        vol_m = re.search(r"(\d+(?:[.,]\d+)?)", parts[1])
+        pwr_m = re.search(r"(\d{3,4})", parts[2])
+        vol = float(vol_m.group(1).replace(",", ".")) if vol_m else 5.0
+        pwr = int(pwr_m.group(1)) if pwr_m else 1700
+        return (model, vol, pwr)
+    vol_m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:l|л|литр|літр)\b", txt, flags=re.IGNORECASE)
+    pwr_m = re.search(r"(\d{3,4})\s*(?:w|вт|ватт|ват)\b", txt, flags=re.IGNORECASE)
+    vol = float(vol_m.group(1).replace(",", ".")) if vol_m else 5.0
+    pwr = int(pwr_m.group(1)) if pwr_m else 1700
+    model = re.sub(r"\(?\d+(?:[.,]\d+)?\s*(?:l|л|литр|літр)\)?", "", txt, flags=re.IGNORECASE)
+    model = re.sub(r"\(?\d{3,4}\s*(?:w|вт|ватт|ват)\)?", "", model, flags=re.IGNORECASE)
+    model = re.sub(r"[,\s]+", " ", model).strip(" -()")[:60]
+    if not model:
+        return None
+    return (model, vol, pwr)
+
+
+def adapt_recipe_for_airfryer(recipe: Dict[str, Any], af: Optional[Dict[str, Any]], lang: str = "uk") -> str:
+    if not GEMINI_API_KEY:
+        raise RuntimeError("MISSING_GEMINI_API_KEY")
+    lang_name = {"uk": "Ukrainian", "ru": "Russian", "en": "English"}.get(lang, "Ukrainian")
+    if af:
+        af_desc = f"{af['model_name']} (basket capacity: {af['volume_l']} L, heating power: {af['power_w']} W)"
+    else:
+        af_desc = "standard 5.0 L / 1700 W air fryer (no specific user profile set yet)"
+
+    ings = ", ".join(f"{i.get('name', '')} ({i.get('amount', '')})" for i in recipe.get("ingredients", []))
+    steps = " | ".join(recipe.get("steps", []))
+    sys_prompt = (
+        f"You are an expert air-fryer culinary technologist for the ЇжLab app. "
+        f"Respond strictly in {lang_name}. Output clean Telegram HTML using ONLY <b>, <i>, and • bullet points (NO Markdown ** or #). "
+        f"Adapt the exact dish «{recipe.get('title', '')}» specifically for this air fryer model: {af_desc}. "
+        f"Ingredients: {ings}. Original recipe steps: {steps}.\n\n"
+        f"Structure the adaptation clearly into 4 concise, actionable points:\n"
+        f"• <b>1. Preheating & Prep:</b> Exact preheat temperature & minutes (or state if no preheat is needed for {af['power_w'] if af else 1700} W), oil spray/brushing, parchment/foil/perforated liner placement so airflow isn't blocked.\n"
+        f"• <b>2. Basket Load ({af['volume_l'] if af else 5.0} L):</b> Exact portion/layer guidance for {af['volume_l'] if af else 5.0} L capacity (whether to cook in 1 batch or split into 2 batches to prevent steaming).\n"
+        f"• <b>3. Temp & Time ({af['power_w'] if af else 1700} W):</b> Calibrated °C and exact minutes (split into phases if needed, e.g., initial crisp + finish) adjusted for {af['power_w'] if af else 1700} W wattage.\n"
+        f"• <b>4. Shaking / Flipping & Doneness:</b> Exact minute(s) to shake basket or flip pieces, plus visual/internal temperature doneness cue."
+    )
+    models_to_try = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    last_err = "Airfryer adaptation failed"
+    for model_name in models_to_try:
+        try:
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            resp = requests.post(
+                endpoint,
+                json={
+                    "contents": [{"parts": [{"text": sys_prompt}]}],
+                    "generationConfig": {"temperature": 0.3},
+                },
+                timeout=30,
+            )
+            if not resp.ok:
+                last_err = f"HTTP {resp.status_code}"
+                continue
+            cands = resp.json().get("candidates") or []
+            if cands:
+                txt = cands[0]["content"]["parts"][0]["text"].strip()
+                txt = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", txt)
+                return txt
+        except Exception as exc:
+            last_err = str(exc)
+    raise RuntimeError(last_err)
+
+
+def update_recipe_airfryer_tip(recipe_uid: str, new_tip: str) -> None:
+    if recipe_uid in RECIPE_CACHE:
+        RECIPE_CACHE[recipe_uid]["airfryer_tip"] = new_tip
+    with get_conn() as conn:
+        row = conn.execute("SELECT nutrition_json FROM recipes WHERE recipe_uid = ?", (recipe_uid,)).fetchone()
+        if row:
+            nut = json.loads(row["nutrition_json"] or "{}")
+            nut["airfryer_tip"] = new_tip
+            conn.execute(
+                "UPDATE recipes SET nutrition_json = ? WHERE recipe_uid = ?",
+                (json.dumps(nut, ensure_ascii=False), recipe_uid),
+            )
+            conn.commit()
+
+
+def generate_recipe_structured(
+    prompt_text: str,
+    lang: str = "uk",
+    active_af: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     if not GEMINI_API_KEY:
         raise RuntimeError("MISSING_GEMINI_API_KEY")
 
     source_url = extract_first_url(prompt_text)
     url_context = fetch_url_recipe_context(source_url) if source_url else ""
     lang_name = {"uk": "Ukrainian", "ru": "Russian", "en": "English"}.get(lang, "Ukrainian")
+    af_clause = (
+        f"Calibrate airfryer_tip specifically for the user's air fryer: {active_af['model_name']} ({active_af['volume_l']} L capacity, {active_af['power_w']} W power), specifying preheat, exact °C, minutes, batch load for {active_af['volume_l']} L, and flip/shake timing."
+        if active_af
+        else "Provide detailed air fryer instructions (preheat, °C, minutes, basket load, and flip/shake timing)."
+    )
 
     sys_prompt = (
         f"You are an expert chef and nutritionist for the ЇжLab culinary app. "
@@ -761,7 +943,7 @@ def generate_recipe_structured(prompt_text: str, lang: str = "uk") -> Dict[str, 
         f"Generate an authentic, accurate, detailed recipe strictly for the exact dish or recipe link requested by the user "
         f"(never substitute with an unrelated dish!). "
         f"Calculate realistic calories (kcal) and macros (protein p, fat f, carbs c) per 100g and per serving based on the actual ingredients. "
-        f"Provide practical temperature (°C) and time (minutes) instructions for cooking this exact dish in an air fryer. "
+        f"{af_clause} "
         f"Return ONLY valid JSON with these exact keys:\n"
         f'{{\n'
         f'  "title": "Exact dish name in {lang_name}",\n'
@@ -944,6 +1126,61 @@ def assign_recipe_to_collection(telegram_id: int, recipe_uid: str, collection_na
         return cur.rowcount > 0
 
 
+
+def rename_user_collection(telegram_id: int, col_id: int, new_name: str) -> bool:
+    clean_name = re.sub(r"\s+", " ", (new_name or "")).strip()[:60]
+    if not clean_name:
+        return False
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT name FROM user_collections WHERE id = ? AND telegram_id = ?",
+            (col_id, telegram_id),
+        ).fetchone()
+        if not row:
+            return False
+        old_name = row["name"]
+        conn.execute(
+            "UPDATE user_collections SET name = ? WHERE id = ? AND telegram_id = ?",
+            (clean_name, col_id, telegram_id),
+        )
+        conn.execute(
+            "UPDATE recipes SET collection_name = ? WHERE telegram_id = ? AND LOWER(TRIM(collection_name)) = LOWER(TRIM(?))",
+            (clean_name, telegram_id, old_name),
+        )
+        conn.commit()
+    return True
+
+
+def delete_user_collection(telegram_id: int, col_id: int) -> bool:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT name FROM user_collections WHERE id = ? AND telegram_id = ?",
+            (col_id, telegram_id),
+        ).fetchone()
+        if not row:
+            return False
+        old_name = row["name"]
+        conn.execute(
+            "DELETE FROM user_collections WHERE id = ? AND telegram_id = ?",
+            (col_id, telegram_id),
+        )
+        conn.execute(
+            "UPDATE recipes SET collection_name = '' WHERE telegram_id = ? AND LOWER(TRIM(collection_name)) = LOWER(TRIM(?))",
+            (telegram_id, old_name),
+        )
+        conn.commit()
+    return True
+
+
+def remove_recipe_from_collection(telegram_id: int, recipe_uid: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE recipes SET collection_name = '' WHERE recipe_uid = ? AND telegram_id = ?",
+            (recipe_uid, telegram_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
 def save_recipe_for_user(telegram_id: int, recipe: Dict[str, Any], is_favorite: int = 0) -> str:
     recipe_uid = f"r_{telegram_id}_{int(time.time() * 1000)}"
     RECIPE_CACHE[recipe_uid] = recipe
@@ -1062,15 +1299,22 @@ def format_generation_error(err: Exception, lang: str) -> str:
     }[lang]
 
 
-def recipe_actions_keyboard(recipe_uid: str, source_url: str, lang: str) -> types.InlineKeyboardMarkup:
+def recipe_actions_keyboard(
+    recipe_uid: str,
+    source_url: str,
+    lang: str,
+    in_collection: bool = False,
+) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
     if lang == "en":
         kb.row(
             types.InlineKeyboardButton("⭐ Favorite", callback_data=f"fav_{recipe_uid}"),
-            types.InlineKeyboardButton("📁 To collection", callback_data=f"colpick_{recipe_uid}"),
+            types.InlineKeyboardButton("📁 Move / Collection", callback_data=f"colpick_{recipe_uid}"),
         )
+        if in_collection:
+            kb.row(types.InlineKeyboardButton("❌ Remove from collection", callback_data=f"colrm_{recipe_uid}"))
         kb.row(types.InlineKeyboardButton("🛍 Shopping list (stores)", callback_data=f"shop_{recipe_uid}"))
-        kb.row(types.InlineKeyboardButton("🍟 Adapt for air fryer", callback_data=f"air_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton("🍟 Adapt for my air fryer", callback_data=f"air_{recipe_uid}"))
         if source_url:
             kb.row(types.InlineKeyboardButton("🔗 Open source", url=source_url))
     elif lang == "ru":
@@ -1078,8 +1322,10 @@ def recipe_actions_keyboard(recipe_uid: str, source_url: str, lang: str) -> type
             types.InlineKeyboardButton("⭐ В избранное", callback_data=f"fav_{recipe_uid}"),
             types.InlineKeyboardButton("📁 В коллекцию", callback_data=f"colpick_{recipe_uid}"),
         )
+        if in_collection:
+            kb.row(types.InlineKeyboardButton("❌ Убрать из коллекции", callback_data=f"colrm_{recipe_uid}"))
         kb.row(types.InlineKeyboardButton("🛍 Список покупок (магазины)", callback_data=f"shop_{recipe_uid}"))
-        kb.row(types.InlineKeyboardButton("🍟 Оптимизировать для аэрогриля", callback_data=f"air_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton("🍟 Адаптировать под мой аэрогриль", callback_data=f"air_{recipe_uid}"))
         if source_url:
             kb.row(types.InlineKeyboardButton("🔗 Перейти на источник", url=source_url))
     else:
@@ -1087,8 +1333,10 @@ def recipe_actions_keyboard(recipe_uid: str, source_url: str, lang: str) -> type
             types.InlineKeyboardButton("⭐ В улюблене", callback_data=f"fav_{recipe_uid}"),
             types.InlineKeyboardButton("📁 У колекцію", callback_data=f"colpick_{recipe_uid}"),
         )
+        if in_collection:
+            kb.row(types.InlineKeyboardButton("❌ Прибрати з колекції", callback_data=f"colrm_{recipe_uid}"))
         kb.row(types.InlineKeyboardButton("🛍 Список покупок (магазини)", callback_data=f"shop_{recipe_uid}"))
-        kb.row(types.InlineKeyboardButton("🍟 Оптимізувати для аерогрилю", callback_data=f"air_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton("🍟 Адаптувати під мій аерогриль", callback_data=f"air_{recipe_uid}"))
         if source_url:
             kb.row(types.InlineKeyboardButton("🔗 Перейти на джерело", url=source_url))
     return kb
@@ -1492,21 +1740,53 @@ def handle_collections_menu(message: types.Message) -> None:
     )
 
 
+def build_airfryers_view(telegram_id: int, lang: str) -> Tuple[str, types.InlineKeyboardMarkup]:
+    items = get_user_airfryers(telegram_id)
+    kb = types.InlineKeyboardMarkup()
+    if not items:
+        txt = {
+            "en": "🍟 <b>You have no air fryer configured yet.</b>\nAdd your exact model, basket volume (L), and power (W) so recipe adaptations match your device:",
+            "ru": "🍟 <b>У вас пока не указан аэрогриль.</b>\nДобавьте вашу модель, объём чаши (л) и мощность (Вт), чтобы адаптация рецептов рассчитывалась точно под ваш прибор:",
+            "uk": "🍟 <b>У вас поки не вказано аерогриль.</b>\nДодайте вашу модель, об'єм чаші (л) та потужність (Вт), щоб адаптація рецептів розраховувалася точно під ваш прилад:",
+        }[lang]
+    else:
+        header = {
+            "en": "🍟 <b>Your air fryers</b> (✅ — active for recipe adaptation):",
+            "ru": "🍟 <b>Ваши аэрогрили</b> (✅ — активный для адаптации рецептов):",
+            "uk": "🍟 <b>Ваші аерогрилі</b> (✅ — активний для адаптації рецептів):",
+        }[lang]
+        lines = []
+        for item in items:
+            mark = "✅" if item["is_active"] == 1 else "⚪"
+            lines.append(
+                f"{mark} <b>{html_lib.escape(item['model_name'])}</b> — {item['volume_l']} L, {item['power_w']} W"
+            )
+            kb.row(
+                types.InlineKeyboardButton(
+                    f"{mark} {item['model_name'][:24]}",
+                    callback_data=f"afact_{item['id']}",
+                ),
+                types.InlineKeyboardButton("✏️", callback_data=f"afedit_{item['id']}"),
+                types.InlineKeyboardButton("🗑", callback_data=f"afdel_{item['id']}"),
+            )
+        txt = f"{header}\n\n" + "\n".join(lines)
+
+    add_lbl = {
+        "en": "➕ Add / Set air fryer",
+        "ru": "➕ Добавить аэрогриль",
+        "uk": "➕ Додати аерогриль",
+    }[lang]
+    kb.row(types.InlineKeyboardButton(add_lbl, callback_data="af_add"))
+    return txt, kb
+
+
 @bot.message_handler(func=lambda m: m.text in (
     "🍟 Мої аерогрилі", "🍟 My air fryers", "🍟 Мои аэрогрили"
 ))
 def handle_airfryers_menu(message: types.Message) -> None:
     user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
-    lang = user["lang"]
-    with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM airfryers WHERE telegram_id = ?", (user["telegram_id"],)).fetchall()
-    header_lbl = {
-        "en": "🍟 <b>Your air fryer profiles:</b>",
-        "ru": "🍟 <b>Ваши профили аэрогрилей:</b>",
-        "uk": "🍟 <b>Ваші профілі аерогрилів:</b>",
-    }[lang]
-    lines = "\n".join(f"• <b>{r['model_name']}</b> ({r['volume_l']} L, {r['power_w']} W)" for r in rows)
-    bot.send_message(message.chat.id, f"{header_lbl}\n\n{lines}")
+    txt, kb = build_airfryers_view(user["telegram_id"], user["lang"])
+    bot.send_message(message.chat.id, txt, reply_markup=kb)
 
 
 @bot.message_handler(func=lambda m: m.text in (
@@ -1612,7 +1892,59 @@ def handle_help_menu(message: types.Message) -> None:
 # ==============================================================================
 # Callback-обробники кнопок під рецептом і в профілі
 # ==============================================================================
-@bot.callback_query_handler(func=lambda c: c.data == "col_create" or c.data.startswith(("colview_", "colpick_", "colset_")))
+@bot.callback_query_handler(func=lambda c: c.data == "af_add" or c.data.startswith(("afact_", "afedit_", "afdel_")))
+def handle_airfryer_callbacks(call: types.CallbackQuery) -> None:
+    user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
+    lang = user["lang"]
+    uid = user["telegram_id"]
+
+    if call.data == "af_add":
+        update_user_fields(uid, pending_action="awaiting_airfryer_add")
+        bot.answer_callback_query(call.id)
+        prompt = {
+            "en": "🍟 Enter your air fryer in format:\n<code>Model | Volume L | Power W</code>\nExample: <code>Cosori Dual Blaze | 6.4 | 1750</code>",
+            "ru": "🍟 Введите ваш аэрогриль в формате:\n<code>Модель | Объём л | Мощность Вт</code>\nПример: <code>Cosori Dual Blaze | 6.4 | 1750</code>",
+            "uk": "🍟 Введіть ваш аерогриль у форматі:\n<code>Модель | Об'єм л | Потужність Вт</code>\nПриклад: <code>Cosori Dual Blaze | 6.4 | 1750</code>",
+        }[lang]
+        bot.send_message(call.message.chat.id, prompt)
+        return
+
+    if call.data.startswith("afact_"):
+        af_id = int(call.data.replace("afact_", "", 1))
+        set_active_airfryer(uid, af_id)
+        txt, kb = build_airfryers_view(uid, lang)
+        bot.answer_callback_query(call.id, "✅")
+        try:
+            bot.edit_message_text(txt, call.message.chat.id, call.message.message_id, reply_markup=kb)
+        except Exception:
+            bot.send_message(call.message.chat.id, txt, reply_markup=kb)
+        return
+
+    if call.data.startswith("afedit_"):
+        af_id = int(call.data.replace("afedit_", "", 1))
+        update_user_fields(uid, pending_action=f"awaiting_airfryer_edit:{af_id}")
+        bot.answer_callback_query(call.id)
+        prompt = {
+            "en": "✏️ Enter updated air fryer details:\n<code>Model | Volume L | Power W</code>\nExample: <code>Xiaomi Smart Air Fryer | 4.5 | 1500</code>",
+            "ru": "✏️ Введите обновлённые параметры аэрогриля:\n<code>Модель | Объём л | Мощность Вт</code>\nПример: <code>Xiaomi Smart Air Fryer | 4.5 | 1500</code>",
+            "uk": "✏️ Введіть оновлені параметри аерогрилю:\n<code>Модель | Об'єм л | Потужність Вт</code>\nПриклад: <code>Xiaomi Smart Air Fryer | 4.5 | 1500</code>",
+        }[lang]
+        bot.send_message(call.message.chat.id, prompt)
+        return
+
+    if call.data.startswith("afdel_"):
+        af_id = int(call.data.replace("afdel_", "", 1))
+        delete_user_airfryer(uid, af_id)
+        txt, kb = build_airfryers_view(uid, lang)
+        bot.answer_callback_query(call.id, "🗑")
+        try:
+            bot.edit_message_text(txt, call.message.chat.id, call.message.message_id, reply_markup=kb)
+        except Exception:
+            bot.send_message(call.message.chat.id, txt, reply_markup=kb)
+        return
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "col_create" or c.data.startswith(("colview_", "colpick_", "colset_", "colren_", "coldel_", "colrm_")))
 def handle_collection_callbacks(call: types.CallbackQuery) -> None:
     user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
     lang = user["lang"]
@@ -1629,15 +1961,58 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
         bot.send_message(call.message.chat.id, msg)
         return
 
+    if call.data.startswith("colren_"):
+        col_id_str = call.data.replace("colren_", "", 1)
+        if col_id_str.isdigit():
+            update_user_fields(uid, pending_action=f"awaiting_collection_rename:{col_id_str}")
+            bot.answer_callback_query(call.id)
+            msg = {
+                "en": "✏️ Enter the new name for this collection:",
+                "ru": "✏️ Введите новое название для этой коллекции:",
+                "uk": "✏️ Введіть нову назву для цієї колекції:",
+            }[lang]
+            bot.send_message(call.message.chat.id, msg)
+        return
+
+    if call.data.startswith("coldel_"):
+        col_id_str = call.data.replace("coldel_", "", 1)
+        if col_id_str.isdigit():
+            delete_user_collection(uid, int(col_id_str))
+        done_msg = {
+            "en": "🗑 Collection deleted (recipes kept in your main history).",
+            "ru": "🗑 Коллекция удалена (рецепты остались в общей истории).",
+            "uk": "🗑 Колекцію видалено (рецепти залишилися в загальній історії).",
+        }[lang]
+        bot.answer_callback_query(call.id, "🗑")
+        bot.send_message(call.message.chat.id, done_msg, reply_markup=build_collections_keyboard(uid, lang))
+        return
+
+    if call.data.startswith("colrm_"):
+        recipe_uid = call.data.replace("colrm_", "", 1)
+        remove_recipe_from_collection(uid, recipe_uid)
+        done_msg = {
+            "en": "✅ Recipe removed from collection.",
+            "ru": "✅ Рецепт убран из коллекции.",
+            "uk": "✅ Рецепт прибрано з колекції.",
+        }[lang]
+        bot.answer_callback_query(call.id, done_msg)
+        try:
+            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        bot.send_message(call.message.chat.id, done_msg)
+        return
+
     if call.data.startswith("colview_"):
         col_id_str = call.data.replace("colview_", "", 1)
         if not col_id_str.isdigit():
             bot.answer_callback_query(call.id)
             return
+        col_id = int(col_id_str)
         with get_conn() as conn:
             col_row = conn.execute(
                 "SELECT name FROM user_collections WHERE id = ? AND telegram_id = ?",
-                (int(col_id_str), uid),
+                (col_id, uid),
             ).fetchone()
             if not col_row:
                 bot.answer_callback_query(call.id, "Not found")
@@ -1649,28 +2024,45 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
             ).fetchall()
 
         bot.answer_callback_query(call.id)
+        manage_kb = types.InlineKeyboardMarkup()
+        manage_kb.row(
+            types.InlineKeyboardButton(
+                {"en": "✏️ Rename", "ru": "✏️ Переименовать", "uk": "✏️ Перейменувати"}[lang],
+                callback_data=f"colren_{col_id}",
+            ),
+            types.InlineKeyboardButton(
+                {"en": "🗑 Delete folder", "ru": "🗑 Удалить папку", "uk": "🗑 Видалити папку"}[lang],
+                callback_data=f"coldel_{col_id}",
+            ),
+        )
+
         if not rec_rows:
             empty_msg = {
                 "en": f"📂 Collection <b>{html_lib.escape(col_name)}</b> is empty so far. Tap «📁 To collection» under any recipe to add it here!",
                 "ru": f"📂 Коллекция <b>{html_lib.escape(col_name)}</b> пока пуста. Нажмите «📁 В коллекцию» под любым рецептом, чтобы добавить его сюда!",
                 "uk": f"📂 Колекція <b>{html_lib.escape(col_name)}</b> поки порожня. Натисніть «📁 У колекцію» під будь-яким рецептом, щоб додати його сюди!",
             }[lang]
-            bot.send_message(call.message.chat.id, empty_msg)
+            bot.send_message(call.message.chat.id, empty_msg, reply_markup=manage_kb)
             return
 
         title_msg = {
-            "en": f"📂 <b>Collection: {html_lib.escape(col_name)}</b>",
-            "ru": f"📂 <b>Коллекция: {html_lib.escape(col_name)}</b>",
-            "uk": f"📂 <b>Колекція: {html_lib.escape(col_name)}</b>",
+            "en": f"📂 <b>Collection: {html_lib.escape(col_name)}</b> ({len(rec_rows)} rec.)",
+            "ru": f"📂 <b>Коллекция: {html_lib.escape(col_name)}</b> ({len(rec_rows)} рец.)",
+            "uk": f"📂 <b>Колекція: {html_lib.escape(col_name)}</b> ({len(rec_rows)} рец.)",
         }[lang]
-        bot.send_message(call.message.chat.id, title_msg)
+        bot.send_message(call.message.chat.id, title_msg, reply_markup=manage_kb)
         for rr in rec_rows:
             rec = get_recipe_by_uid(rr["recipe_uid"])
             if rec:
                 bot.send_message(
                     call.message.chat.id,
                     format_recipe_message_html(rec, lang),
-                    reply_markup=recipe_actions_keyboard(rec["recipe_uid"], rec.get("source_url", ""), lang),
+                    reply_markup=recipe_actions_keyboard(
+                        rec["recipe_uid"],
+                        rec.get("source_url", ""),
+                        lang,
+                        in_collection=True,
+                    ),
                     disable_web_page_preview=True,
                 )
         return
@@ -1686,6 +2078,12 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
                     callback_data=f"colset_{c['id']}_{recipe_uid}",
                 )
             )
+        kb.row(
+            types.InlineKeyboardButton(
+                {"en": "❌ Remove from collection", "ru": "❌ Убрать из коллекции", "uk": "❌ Прибрати з колекції"}[lang],
+                callback_data=f"colrm_{recipe_uid}",
+            )
+        )
         new_btn = {
             "en": "➕ Create new collection",
             "ru": "➕ Создать новую коллекцию",
@@ -1732,6 +2130,7 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
 def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
     user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
     lang = user["lang"]
+    uid = user["telegram_id"]
     action, recipe_uid = call.data.split("_", 1)
     recipe = get_recipe_by_uid(recipe_uid)
     if not recipe:
@@ -1752,18 +2151,38 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
         return
 
     if action == "air":
-        tip = recipe.get("airfryer_tip") or {
-            "en": "190°C for 12–15 minutes.",
-            "ru": "190°C на 12–15 минут.",
-            "uk": "190°C на 12–15 хвилин.",
-        }[lang]
+        active_af = get_active_airfryer(uid)
+        bot.answer_callback_query(
+            call.id,
+            {"en": "⏳ Calculating for your air fryer...", "ru": "⏳ Рассчитываю под ваш аэрогриль...", "uk": "⏳ Розраховую під ваш аерогриль..."}[lang],
+        )
+        try:
+            tip = adapt_recipe_for_airfryer(recipe, active_af, lang=lang)
+            update_recipe_airfryer_tip(recipe_uid, tip)
+        except Exception:
+            tip = recipe.get("airfryer_tip") or {
+                "en": "190°C for 12–15 minutes.",
+                "ru": "190°C на 12–15 минут.",
+                "uk": "190°C на 12–15 хвилин.",
+            }[lang]
+
+        af_label = (
+            f" ({html_lib.escape(active_af['model_name'])}, {active_af['volume_l']} L, {active_af['power_w']} W)"
+            if active_af else ""
+        )
         msg = {
-            "en": f"🍟 <b>Air Fryer Adaptation ({recipe['title']}):</b>\n{tip}",
-            "ru": f"🍟 <b>Адаптация для аэрогриля ({recipe['title']}):</b>\n{tip}",
-            "uk": f"🍟 <b>Оптимізація для аерогрилю ({recipe['title']}):</b>\n{tip}",
+            "en": f"🍟 <b>Air Fryer Adaptation — {html_lib.escape(recipe['title'])}</b>{af_label}:\n\n{tip}",
+            "ru": f"🍟 <b>Адаптация для аэрогриля — {html_lib.escape(recipe['title'])}</b>{af_label}:\n\n{tip}",
+            "uk": f"🍟 <b>Адаптація для аерогрилю — {html_lib.escape(recipe['title'])}</b>{af_label}:\n\n{tip}",
         }[lang]
-        bot.answer_callback_query(call.id)
-        bot.send_message(call.message.chat.id, msg)
+        kb = types.InlineKeyboardMarkup()
+        kb.row(
+            types.InlineKeyboardButton(
+                {"en": "⚙️ Change air fryer", "ru": "⚙️ Сменить аэрогриль", "uk": "⚙️ Змінити аерогриль"}[lang],
+                callback_data="af_add",
+            )
+        )
+        bot.send_message(call.message.chat.id, msg, reply_markup=kb)
         return
 
     if action == "shop":
@@ -1969,6 +2388,46 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         )
         return
 
+    if pending and pending.startswith("awaiting_collection_rename:"):
+        col_id_str = pending.split(":", 1)[1]
+        if col_id_str.isdigit() and rename_user_collection(user["telegram_id"], int(col_id_str), text_val):
+            update_user_fields(user["telegram_id"], pending_action=None)
+            reply = {
+                "en": f"✅ Collection renamed to <b>«{html_lib.escape(text_val[:60])}»</b>!",
+                "ru": f"✅ Коллекция переименована в <b>«{html_lib.escape(text_val[:60])}»</b>!",
+                "uk": f"✅ Колекцію перейменовано на <b>«{html_lib.escape(text_val[:60])}»</b>!",
+            }[lang]
+            bot.send_message(
+                message.chat.id,
+                reply,
+                reply_markup=build_collections_keyboard(user["telegram_id"], lang),
+            )
+        else:
+            err = {
+                "en": "❌ Could not rename collection. Enter a non-empty name:",
+                "ru": "❌ Не удалось переименовать. Введите непустое название:",
+                "uk": "❌ Не вдалося перейменувати. Введіть непорожню назву:",
+            }[lang]
+            bot.send_message(message.chat.id, err)
+        return
+
+    if pending == "awaiting_airfryer_add" or (pending and pending.startswith("awaiting_airfryer_edit:")):
+        parsed_af = parse_airfryer_input(text_val)
+        if not parsed_af:
+            err = {
+                "en": "❌ Could not recognize parameters. Use format: <code>Model | Volume L | Power W</code>",
+                "ru": "❌ Не удалось распознать параметры. Формат: <code>Модель | Объём л | Мощность Вт</code>",
+                "uk": "❌ Не вдалося розпізнати параметри. Формат: <code>Модель | Об'єм л | Потужність Вт</code>",
+            }[lang]
+            bot.send_message(message.chat.id, err)
+            return
+        af_id = int(pending.split(":", 1)[1]) if pending.startswith("awaiting_airfryer_edit:") else None
+        add_or_update_airfryer(user["telegram_id"], parsed_af[0], parsed_af[1], parsed_af[2], af_id=af_id)
+        update_user_fields(user["telegram_id"], pending_action=None)
+        txt, kb = build_airfryers_view(user["telegram_id"], lang)
+        bot.send_message(message.chat.id, txt, reply_markup=kb)
+        return
+
     fact = get_random_culinary_fact(lang)
     wait_msg = {
         "en": f"⏳ Generating recipe & macros...\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
@@ -1978,7 +2437,7 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
     bot.send_message(message.chat.id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
 
     try:
-        recipe = generate_recipe_structured(text_val, lang=lang)
+        recipe = generate_recipe_structured(text_val, lang=lang, active_af=get_active_airfryer(user['telegram_id']))
     except Exception as exc:
         bot.send_message(message.chat.id, format_generation_error(exc, lang))
         return
@@ -2160,6 +2619,10 @@ MINI_APP_HTML = """<!DOCTYPE html>
         <button id="btn-create-col" class="action" onclick="createCollectionInApp()">➕ Створити</button>
       </div>
       <div id="collections-chips" class="row"></div>
+      <div id="selected-col-actions" class="row hidden" style="margin-top:10px; padding-top:8px; border-top:1px solid #eee6da;">
+        <button id="btn-rename-col" class="action sec" onclick="renameSelectedCollectionInApp()">✏️ Перейменувати</button>
+        <button id="btn-delete-col" class="action sec" onclick="deleteSelectedCollectionInApp()">🗑 Видалити колекцію</button>
+      </div>
     </div>
     <div class="card">
       <div id="lbl-saved-recipes" style="font-weight:700; margin-bottom:8px;">⭐ Збережені та улюблені рецепти</div>
@@ -2170,8 +2633,28 @@ MINI_APP_HTML = """<!DOCTYPE html>
   <!-- Вкладка 3: Аерогрилі -->
   <div id="tab-airfryers" class="hidden">
     <div class="card">
+      <div id="lbl-add-airfryer" style="font-weight:700; margin-bottom:6px;">➕ Додати або змінити аерогриль</div>
+      <div class="row">
+        <div class="col">
+          <input id="inp-af-model" type="text" placeholder="Модель (напр. Cosori Dual Blaze)" />
+        </div>
+      </div>
+      <div class="row">
+        <div class="col">
+          <input id="inp-af-vol" type="number" step="0.1" min="1" max="30" placeholder="Об'єм чаші, л (напр. 6.4)" />
+        </div>
+        <div class="col">
+          <input id="inp-af-pwr" type="number" step="50" min="500" max="4000" placeholder="Потужність, Вт (напр. 1750)" />
+        </div>
+      </div>
+      <div class="row">
+        <button id="btn-save-af" class="action" onclick="saveAirfryerInApp()">💾 Зберегти аерогриль</button>
+        <button id="btn-cancel-af" class="action sec hidden" onclick="cancelEditAirfryerInApp()">✖ Скасувати</button>
+      </div>
+    </div>
+    <div class="card">
       <div id="lbl-my-airfryers" style="font-weight:700; margin-bottom:8px;">🍟 Мої аерогрилі</div>
-      <div id="airfryers-feed" class="muted">Philips Airfryer XL (6.2 L, 2000 W)</div>
+      <div id="airfryers-feed" class="muted">Завантаження...</div>
     </div>
   </div>
 
@@ -2229,6 +2712,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
     let lastStores = null;
     let lastRecipes = null;
     let lastCollections = [];
+    let lastAirfryers = [];
+    let editingAirfryerId = null;
     let selectedCollectionFilter = "ALL";
 
     const I18N = {
@@ -2586,10 +3071,19 @@ MINI_APP_HTML = """<!DOCTYPE html>
         : "";
 
       const airHtml = r.airfryer_tip
-        ? `<div class="recipe-block"><strong>${esc(t("airTipLabel"))}</strong> ${esc(r.airfryer_tip)}</div>`
+        ? `<div class="recipe-block"><strong>${esc(t("airTipLabel"))}</strong><br/>${r.airfryer_tip}</div>`
         : "";
 
       const favLabel = r.is_favorite ? t("favSavedBtn") : t("favBtn");
+      const adaptLbl = currentLang === "en" ? "🍟 Adapt to air fryer" : (currentLang === "ru" ? "🍟 Под мой аэрогриль" : "🍟 Під мій аерогриль");
+      const noColLbl = currentLang === "en" ? "— No collection —" : (currentLang === "ru" ? "— Без коллекции —" : "— Без колекції —");
+      const curCol = String(r.collection_name || "").trim();
+      const colOpts = [`<option value="">${esc(noColLbl)}</option>`]
+        .concat((lastCollections || []).map(c => {
+          const sel = curCol.toLowerCase() === String(c.name || "").trim().toLowerCase() ? "selected" : "";
+          return `<option value="${esc(c.name)}" ${sel}>📁 ${esc(c.name)}</option>`;
+        }))
+        .join("");
 
       div.innerHTML = `
         <div style="font-size:15px;"><strong>🍳 ${esc(r.title)}</strong> (${esc(r.servings || 2)} ${esc(t("servingsUnit"))})${srcHtml}</div>
@@ -2597,8 +3091,12 @@ MINI_APP_HTML = """<!DOCTYPE html>
         ${stepItems ? `<div class="recipe-block"><strong>${esc(t("stepsTitle"))}</strong><br/>${stepItems}</div>` : ""}
         <div>${nutServHtml}${nut100Html}</div>
         ${airHtml}
-        <div class="row">
+        <div class="row" style="align-items:center;">
           <button class="action sec" onclick="toggleFavoriteInApp('${esc(r.recipe_uid)}')">${esc(favLabel)}</button>
+          <button class="action sec" onclick="adaptRecipeAirfryerInApp('${esc(r.recipe_uid)}', this)">${esc(adaptLbl)}</button>
+          <select style="padding:9px 10px; border-radius:10px; border:1px solid #cfd6df; font-size:13px; background:#fff;" onchange="changeRecipeCollectionInApp('${esc(r.recipe_uid)}', this.value)">
+            ${colOpts}
+          </select>
         </div>
       `;
       return div;
@@ -2606,6 +3104,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
     function renderCollectionsChips(collections) {
       const box = document.getElementById("collections-chips");
+      const actionsBox = document.getElementById("selected-col-actions");
       if (!box) return;
       lastCollections = collections || [];
       box.innerHTML = "";
@@ -2620,9 +3119,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
       };
       box.appendChild(allBtn);
 
+      let activeColObj = null;
       lastCollections.forEach(c => {
         const b = document.createElement("button");
         const isSel = selectedCollectionFilter.toLowerCase() === String(c.name || "").toLowerCase();
+        if (isSel) activeColObj = c;
         b.className = "action " + (isSel ? "active-lang" : "sec");
         b.textContent = `📁 ${c.name} (${c.count})`;
         b.onclick = () => {
@@ -2631,6 +3132,43 @@ MINI_APP_HTML = """<!DOCTYPE html>
           renderRecipesList(lastRecipes);
         };
         box.appendChild(b);
+      });
+
+      if (actionsBox) {
+        actionsBox.classList.toggle("hidden", !activeColObj);
+      }
+    }
+
+    function renderAirfryersList(airfryers) {
+      const feed = document.getElementById("airfryers-feed");
+      if (!feed) return;
+      lastAirfryers = airfryers || [];
+      if (!lastAirfryers.length) {
+        feed.textContent = currentLang === "en"
+          ? "No air fryer added yet. Fill in your model, volume (L), and power (W) above."
+          : (currentLang === "ru"
+            ? "Аэрогриль пока не добавлен. Укажите вашу модель, объём (л) и мощность (Вт) выше."
+            : "Аерогриль поки не додано. Вкажіть вашу модель, об'єм (л) та потужність (Вт) вище.");
+        return;
+      }
+      feed.innerHTML = "";
+      lastAirfryers.forEach(af => {
+        const row = document.createElement("div");
+        row.className = "recipe-item";
+        const isAct = Number(af.is_active) === 1;
+        const badge = isAct ? "✅" : "⚪";
+        const useLbl = currentLang === "en" ? "Use" : (currentLang === "ru" ? "Выбрать" : "Обрати");
+        row.innerHTML = `
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <div><strong>${badge} ${esc(af.model_name)}</strong> (${esc(af.volume_l)} L, ${esc(af.power_w)} W)</div>
+            <div style="display:flex; gap:6px;">
+              ${!isAct ? `<button class="action sec" onclick="activateAirfryerInApp(${af.id})">${esc(useLbl)}</button>` : ""}
+              <button class="action sec" onclick="startEditAirfryerInApp(${af.id})">✏️</button>
+              <button class="action sec" onclick="deleteAirfryerInApp(${af.id})">🗑</button>
+            </div>
+          </div>
+        `;
+        feed.appendChild(row);
       });
     }
 
@@ -2697,6 +3235,99 @@ MINI_APP_HTML = """<!DOCTYPE html>
       setTxt("status-text", t("syncedStatus"));
     }
 
+    async function renameSelectedCollectionInApp() {
+      const col = (lastCollections || []).find(c => String(c.name || "").toLowerCase() === selectedCollectionFilter.toLowerCase());
+      if (!col) return;
+      const promptTxt = currentLang === "en" ? "New collection name:" : (currentLang === "ru" ? "Новое название коллекции:" : "Нова назва колекції:");
+      const nextName = window.prompt(promptTxt, col.name);
+      if (!nextName || !nextName.trim()) return;
+      const data = await callApi("/api/collections/rename", "POST", { id: col.id, name: nextName.trim() });
+      if (data && data.ok) {
+        selectedCollectionFilter = nextName.trim();
+        refreshAccount();
+      }
+    }
+
+    async function deleteSelectedCollectionInApp() {
+      const col = (lastCollections || []).find(c => String(c.name || "").toLowerCase() === selectedCollectionFilter.toLowerCase());
+      if (!col) return;
+      const data = await callApi("/api/collections/delete", "POST", { id: col.id });
+      if (data && data.ok) {
+        selectedCollectionFilter = "ALL";
+        refreshAccount();
+      }
+    }
+
+    async function changeRecipeCollectionInApp(recipeUid, collectionName) {
+      const data = await callApi("/api/recipes/collection", "POST", {
+        recipe_uid: recipeUid,
+        collection_name: collectionName
+      });
+      if (data && data.ok) {
+        refreshAccount();
+      }
+    }
+
+    async function adaptRecipeAirfryerInApp(recipeUid, btnEl) {
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const data = await callApi("/api/recipes/adapt_airfryer", "POST", { recipe_uid: recipeUid });
+        if (data && data.ok) {
+          refreshAccount();
+        }
+      } finally {
+        if (btnEl) btnEl.disabled = false;
+      }
+    }
+
+    async function saveAirfryerInApp() {
+      const modelEl = document.getElementById("inp-af-model");
+      const volEl = document.getElementById("inp-af-vol");
+      const pwrEl = document.getElementById("inp-af-pwr");
+      const model = modelEl ? modelEl.value.trim() : "";
+      if (!model) return;
+      const payload = {
+        action: editingAirfryerId ? "update" : "add",
+        id: editingAirfryerId || undefined,
+        model_name: model,
+        volume_l: volEl && volEl.value ? Number(volEl.value) : 5.0,
+        power_w: pwrEl && pwrEl.value ? Number(pwrEl.value) : 1700
+      };
+      const data = await callApi("/api/airfryers", "POST", payload);
+      if (data && data.ok) {
+        cancelEditAirfryerInApp();
+        renderAirfryersList(data.airfryers || []);
+      }
+    }
+
+    function startEditAirfryerInApp(afId) {
+      const af = (lastAirfryers || []).find(x => Number(x.id) === Number(afId));
+      if (!af) return;
+      editingAirfryerId = af.id;
+      document.getElementById("inp-af-model").value = af.model_name;
+      document.getElementById("inp-af-vol").value = af.volume_l;
+      document.getElementById("inp-af-pwr").value = af.power_w;
+      document.getElementById("btn-cancel-af").classList.remove("hidden");
+    }
+
+    function cancelEditAirfryerInApp() {
+      editingAirfryerId = null;
+      document.getElementById("inp-af-model").value = "";
+      document.getElementById("inp-af-vol").value = "";
+      document.getElementById("inp-af-pwr").value = "";
+      document.getElementById("btn-cancel-af").classList.add("hidden");
+    }
+
+    async function activateAirfryerInApp(afId) {
+      const data = await callApi("/api/airfryers", "POST", { action: "activate", id: afId });
+      if (data && data.ok) renderAirfryersList(data.airfryers || []);
+    }
+
+    async function deleteAirfryerInApp(afId) {
+      const data = await callApi("/api/airfryers", "POST", { action: "delete", id: afId });
+      if (data && data.ok) renderAirfryersList(data.airfryers || []);
+    }
+
     async function callApi(url, method, payload) {
       const ctx = getAuthContext();
       const headers = { "Content-Type": "application/json" };
@@ -2733,6 +3364,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         const data = await callApi("/api/user/profile", "GET", null);
         if (data && data.ok && data.user) {
           renderProfile(data.user, data.city_stores, data.recipes, data.collections);
+          if (data.airfryers) renderAirfryersList(data.airfryers);
         } else {
           setTxt("status-text", (data && data.error) || "Error");
         }
@@ -2905,7 +3537,7 @@ def api_generate_recipe():
     if not prompt:
         return jsonify({"ok": False, "error": "Enter a dish or URL"}), 400
     try:
-        rec = generate_recipe_structured(prompt, lang=user["lang"])
+        rec = generate_recipe_structured(prompt, lang=user["lang"], active_af=get_active_airfryer(user['telegram_id']))
     except Exception as exc:
         clean_err = re.sub(r"<[^>]+>", "", format_generation_error(exc, user["lang"]))
         return jsonify({"ok": False, "error": clean_err}), 502
@@ -2956,6 +3588,90 @@ def api_collections():
     })
 
 
+@app.route("/api/collections/rename", methods=["POST"])
+def api_rename_collection():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    col_id = int(body.get("id") or 0)
+    name = str(body.get("name") or "").strip()
+    if not col_id or not name:
+        return jsonify({"ok": False, "error": "Invalid parameters"}), 400
+    ok = rename_user_collection(user["telegram_id"], col_id, name)
+    return jsonify({"ok": ok, "collections": get_user_collections(user["telegram_id"], lang=user["lang"])})
+
+
+@app.route("/api/collections/delete", methods=["POST"])
+def api_delete_collection():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    col_id = int(body.get("id") or 0)
+    if not col_id:
+        return jsonify({"ok": False, "error": "Invalid id"}), 400
+    ok = delete_user_collection(user["telegram_id"], col_id)
+    return jsonify({"ok": ok, "collections": get_user_collections(user["telegram_id"], lang=user["lang"])})
+
+
+@app.route("/api/recipes/collection", methods=["POST"])
+def api_set_recipe_collection():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    recipe_uid = str(body.get("recipe_uid") or "").strip()
+    collection_name = str(body.get("collection_name") or "").strip()
+    if not recipe_uid:
+        return jsonify({"ok": False, "error": "Missing recipe_uid"}), 400
+    if collection_name:
+        assign_recipe_to_collection(user["telegram_id"], recipe_uid, collection_name)
+    else:
+        remove_recipe_from_collection(user["telegram_id"], recipe_uid)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/recipes/adapt_airfryer", methods=["POST"])
+def api_adapt_recipe_airfryer():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    recipe_uid = str(body.get("recipe_uid") or "").strip()
+    recipe = get_recipe_by_uid(recipe_uid)
+    if not recipe:
+        return jsonify({"ok": False, "error": "Recipe not found"}), 404
+    tip = adapt_recipe_for_airfryer(recipe, get_active_airfryer(user["telegram_id"]), lang=user["lang"])
+    update_recipe_airfryer_tip(recipe_uid, tip)
+    return jsonify({"ok": True, "airfryer_tip": tip})
+
+
+@app.route("/api/airfryers", methods=["GET", "POST"])
+def api_airfryers():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    uid = user["telegram_id"]
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        action = str(body.get("action") or "add").strip()
+        if action == "activate":
+            set_active_airfryer(uid, int(body.get("id") or 0))
+        elif action == "delete":
+            delete_user_airfryer(uid, int(body.get("id") or 0))
+        elif action in ("add", "update"):
+            af_id = int(body.get("id") or 0) if action == "update" else None
+            add_or_update_airfryer(
+                uid,
+                str(body.get("model_name") or "Air Fryer"),
+                float(body.get("volume_l") or 5.0),
+                int(body.get("power_w") or 1700),
+                af_id=af_id,
+            )
+    return jsonify({"ok": True, "airfryers": get_user_airfryers(uid)})
+
+
 @app.route("/api/bootstrap", methods=["GET"])
 @app.route("/api/auth/telegram", methods=["POST"])
 @app.route("/api/user/profile", methods=["GET"])
@@ -2968,6 +3684,7 @@ def api_get_profile():
         "city_stores": build_city_stores(user["city"], lang=user["lang"]),
         "recipes": get_user_recipes_list(user["telegram_id"]),
         "collections": get_user_collections(user["telegram_id"], lang=user["lang"]),
+        "airfryers": get_user_airfryers(user["telegram_id"]),
         "user": {
             "telegram_id": user["telegram_id"],
             "name": user["display_name"],

@@ -66,6 +66,13 @@ BASE_DIR = Path(__file__).resolve().parent
 DB_DIR = "/data" if os.path.isdir("/data") else str(BASE_DIR)
 DB_FILE = os.path.join(DB_DIR, "recipes_lab.db")
 
+
+def _connect_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_FILE, timeout=15.0)
+    conn.execute("PRAGMA busy_timeout=15000;")
+    return conn
+
+
 I18N = {
     "uk": {
         "btn_fav": "⭐ Улюблені рецепти",
@@ -109,6 +116,7 @@ I18N = {
             "📅 Діє до: `{exp}`\n\n"
             "✨ *Ваші активні переваги:*\n"
             "• ♾️ Безлімітна генерація та розбір рецептів без тижневих обмежень.\n"
+            "• 🛒 *Покупки та розумні списки:* швидкий пошук інгредієнтів у *Сільпо, VARUS та АТБ* під ваше місто та кількість порцій.\n"
             "• 📁 Необмежена кількість власних колекцій рецептів.\n"
             "• 🍟 Персональні профілі ваших аерогрилів з адаптацією температури й часу.\n"
             "• ⚡ Пріоритетна обробка запитів та повна синхронізація з Mini App."
@@ -117,18 +125,26 @@ I18N = {
             "💎 *ЇжLab Преміум — максимум можливостей для вашої кухні!* 🚀\n\n"
             "✨ *Усі переваги Преміум-підписки:*\n"
             "• ♾️ *Безлімітні рецепти:* жодних обмежень у 10 рецептів на тиждень — генеруйте та розбирайте скільки завгодно посилань і страв.\n"
+            "• 🛒 *Покупки та списки продуктів:* миттєве формування списку покупок під обрані порції з прямими посиланнями на пошук у *Сільпо, VARUS та АТБ* з урахуванням вашого міста.\n"
             "• 🍟 *Профілі ваших аерогрилів (мультипечей):* додавайте свої моделі (наприклад, *Tefal, Philips, Cosori*) та в один клік адаптуйте будь-який рецепт під температуру й таймер вашого пристрою.\n"
             "• 📁 *Необмежені колекції:* створюйте будь-яку кількість тематичних папок (*Сніданки, ПП, Святкове, Аерогриль*).\n"
-            "• 🔄 *Миттєва синхронізація:* усі рецепти, адаптації та налаштування одразу доступні як у чаті бота, так і в Mini App.\n"
+            "• 🔄 *Миттєва синхронізація:* усі рецепти, покупки, адаптації та налаштування одразу доступні як у чаті бота, так і в Mini App.\n"
             "• 🔒 *Персональна прив'язка:* підписка закріплюється за вашим Telegram ID `{user_id}`.\n\n"
-            "💳 *Вартість:* *150 Telegram Stars* на 30 днів. Натисніть кнопку нижче для активації:"
+            "💳 *Тарифи Telegram Stars:*\n"
+            "• *150 ⭐️* — на *30 днів* (місяць)\n"
+            "• *1299 ⭐️* — на *365 днів (1 рік)* — *вигідніше!* Економите *501 ⭐️* (~28%) порівняно з помісячною оплатою."
         ),
-        "prem_buy_btn": "⭐ Оформити на 30 днів (150 Stars)",
-        "inv_title": "ЇжLab Преміум (30 днів)",
-        "inv_desc": "Персональна підписка ЇжLab для Telegram ID {user_id}",
-        "inv_label": "ЇжLab Преміум 30 днів",
+        "prem_buy_month_btn": "⭐ 30 днів — 150 Stars",
+        "prem_buy_year_btn": "🔥 1 рік (365 днів) — 1299 Stars · Вигідніше!",
+        "inv_month_title": "ЇжLab Преміум (30 днів)",
+        "inv_month_desc": "Персональна підписка ЇжLab (рецепти, покупки, аерогрилі) на 30 днів для ID {user_id}",
+        "inv_month_label": "ЇжLab Преміум 30 днів",
+        "inv_year_title": "ЇжLab Преміум (1 рік — 365 днів)",
+        "inv_year_desc": "Вигідна річна підписка ЇжLab (рецепти, покупки, аерогрилі) на 365 днів для ID {user_id}",
+        "inv_year_label": "ЇжLab Преміум 1 рік (365 днів)",
         "pay_mismatch": "Невідповідність акаунту платника. Спробуйте створити рахунок заново.",
-        "pay_success": "🎉 Оплата успішна! Преміум активовано персонально для акаунту `{user_id}` на 30 днів.",
+        "pay_success_month": "🎉 Оплата успішна! Преміум активовано персонально для акаунту `{user_id}` на *30 днів*.",
+        "pay_success_year": "🎉 Оплата успішна! Річний Преміум активовано персонально для акаунту `{user_id}` на *365 днів*.",
         "rec_save_btn": "⭐ Зберегти в колекцію",
         "rec_shop_btn": "🛍 Список покупок (магазини)",
         "rec_af_btn": "🍟 Адаптувати під аерогриль",
@@ -229,6 +245,7 @@ I18N = {
             "📅 Valid until: `{exp}`\n\n"
             "✨ *Your active benefits:*\n"
             "• ♾️ Unlimited recipe generation and link parsing with zero weekly caps.\n"
+            "• 🛒 *Shopping lists:* quick ingredient search in *Silpo, VARUS, and ATB* tailored to your city and serving count.\n"
             "• 📁 Unlimited custom recipe collections.\n"
             "• 🍟 Custom Air Fryer profiles with tailored temperature and cooking time adaptation.\n"
             "• ⚡ Priority processing and instant sync with the Mini App."
@@ -237,18 +254,26 @@ I18N = {
             "💎 *ЇжLab Premium — Unlock the Full Kitchen Experience!* 🚀\n\n"
             "✨ *All Premium Benefits:*\n"
             "• ♾️ *Unlimited Recipes:* remove the 10-recipes/week limit — generate and parse as many dishes and links as you want.\n"
+            "• 🛒 *Shopping Lists:* instant shopping lists for your chosen servings with quick search links for *Silpo, VARUS, and ATB* tailored to your city.\n"
             "• 🍟 *Custom Air Fryer Profiles:* save your exact air fryer models (e.g., *Tefal, Philips, Cosori*) and adapt any recipe's temperature and timer in one tap.\n"
             "• 📁 *Unlimited Collections:* create as many folders as you need (*Breakfast, High-Protein, Holiday, Air Fryer*).\n"
-            "• 🔄 *Instant Sync:* all recipes, air fryer adaptations, and settings stay synced between the Telegram chat and Mini App.\n"
+            "• 🔄 *Instant Sync:* all recipes, shopping lists, air fryer adaptations, and settings stay synced between the Telegram chat and Mini App.\n"
             "• 🔒 *Personal Account Binding:* tied directly to your Telegram ID `{user_id}`.\n\n"
-            "💳 *Price:* *150 Telegram Stars* for 30 days. Tap below to activate:"
+            "💳 *Telegram Stars Plans:*\n"
+            "• *150 ⭐️* — for *30 days* (1 month)\n"
+            "• *1299 ⭐️* — for *365 days (1 year)* — *Best Value!* Save *501 ⭐️* (~28%) vs monthly billing."
         ),
-        "prem_buy_btn": "⭐ Subscribe for 30 days (150 Stars)",
-        "inv_title": "ЇжLab Premium (30 days)",
-        "inv_desc": "Personal ЇжLab subscription for Telegram ID {user_id}",
-        "inv_label": "ЇжLab Premium 30 days",
+        "prem_buy_month_btn": "⭐ 30 days — 150 Stars",
+        "prem_buy_year_btn": "🔥 1 year (365 days) — 1299 Stars · Best Value!",
+        "inv_month_title": "ЇжLab Premium (30 days)",
+        "inv_month_desc": "Personal ЇжLab subscription (recipes, shopping lists, air fryers) for 30 days, ID {user_id}",
+        "inv_month_label": "ЇжLab Premium 30 days",
+        "inv_year_title": "ЇжLab Premium (1 year — 365 days)",
+        "inv_year_desc": "Best-value annual ЇжLab subscription (recipes, shopping lists, air fryers) for 365 days, ID {user_id}",
+        "inv_year_label": "ЇжLab Premium 1 year (365 days)",
         "pay_mismatch": "Payer account mismatch. Please create a new invoice.",
-        "pay_success": "🎉 Payment successful! Premium has been activated personally for account `{user_id}` for 30 days.",
+        "pay_success_month": "🎉 Payment successful! Premium has been activated personally for account `{user_id}` for *30 days*.",
+        "pay_success_year": "🎉 Payment successful! Annual Premium has been activated personally for account `{user_id}` for *365 days*.",
         "rec_save_btn": "⭐ Save to collection",
         "rec_shop_btn": "🛍 Shopping list (stores)",
         "rec_af_btn": "🍟 Adapt for air fryer",
@@ -337,7 +362,7 @@ def tr(lang: str, key: str, **kwargs) -> str:
 def save_recipe_token(token: str, recipe: dict, source_url: str = "", user_id: int = 0):
     PENDING_RECIPE_BY_TOKEN[token] = {"recipe": recipe, "url": source_url}
     try:
-        conn = sqlite3.connect(DB_FILE)
+        conn = _connect_db()
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -430,7 +455,7 @@ def get_recipe_token(token: str, user_id: int = 0, fallback_msg_text: str = "") 
     if token in PENDING_RECIPE_BY_TOKEN:
         return PENDING_RECIPE_BY_TOKEN[token]
     try:
-        conn = sqlite3.connect(DB_FILE)
+        conn = _connect_db()
         cursor = conn.cursor()
         cursor.execute("SELECT recipe_json, source_url FROM recipe_tokens WHERE token = ?", (token,))
         row = cursor.fetchone()
@@ -551,7 +576,7 @@ def clear_all_waiting_states(user_id: int):
 
 
 def init_db():
-    conn = sqlite3.connect(DB_FILE, timeout=15.0)
+    conn = _connect_db()
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     cursor = conn.cursor()
@@ -692,7 +717,7 @@ def verify_and_extract_tg_user(init_data: str, bot_token: str, max_age_sec: int 
 
 
 def get_user_profile(user_id: int):
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute("SELECT name, city, theme, auto_season, lang FROM user_profiles WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
@@ -716,7 +741,7 @@ def get_user_lang(user_id: int) -> str:
 
 def set_user_lang(user_id: int, lang: str) -> str:
     safe_lang = lang if lang in ALLOWED_LANGS else "uk"
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -732,7 +757,7 @@ def set_user_lang(user_id: int, lang: str) -> str:
 
 
 def set_user_name(user_id: int, name: str):
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -747,7 +772,7 @@ def set_user_name(user_id: int, name: str):
 
 
 def set_user_city(user_id: int, city: str):
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -763,7 +788,7 @@ def set_user_city(user_id: int, city: str):
 
 def set_user_theme_prefs(user_id: int, theme: str, auto_season: bool):
     safe_theme = theme if theme in ALLOWED_THEMES else "terracotta"
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -783,7 +808,7 @@ def is_user_premium(user_id: int) -> bool:
     user_id = int(user_id)
     if user_id == ADMIN_ID and ADMIN_ID != 0:
         return True
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute("SELECT expires_at, is_active FROM user_subscriptions WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
@@ -802,7 +827,7 @@ def is_user_premium(user_id: int) -> bool:
 def get_premium_expires_at(user_id: int, lang: str = "uk") -> str:
     if user_id == ADMIN_ID and ADMIN_ID != 0:
         return "Unlimited (Admin)" if lang == "en" else "Безстроково (Admin)"
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute("SELECT expires_at, is_active FROM user_subscriptions WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
@@ -814,7 +839,7 @@ def get_premium_expires_at(user_id: int, lang: str = "uk") -> str:
 
 def activate_user_premium(user_id: int, days: int = 30, charge_id: str = "", amount: int = 0, currency: str = "XTR"):
     user_id = int(user_id)
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
 
     if charge_id:
@@ -858,7 +883,7 @@ def activate_user_premium(user_id: int, days: int = 30, charge_id: str = "", amo
 def db_add_airfryer(user_id: int, model_name: str):
     if not is_user_premium(user_id):
         return None
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute("INSERT INTO user_appliances (user_id, airfryer_model) VALUES (?, ?)", (user_id, model_name.strip()))
     af_id = cursor.lastrowid
@@ -868,7 +893,7 @@ def db_add_airfryer(user_id: int, model_name: str):
 
 
 def db_get_airfryers(user_id: int):
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute("SELECT id, airfryer_model FROM user_appliances WHERE user_id = ?", (user_id,))
     rows = cursor.fetchall()
@@ -878,7 +903,7 @@ def db_get_airfryers(user_id: int):
 
 def get_weekly_usage(user_id: int) -> int:
     week_str = datetime.now().strftime("%Y-%W")
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute("SELECT count FROM recipe_usage WHERE user_id = ? AND week_str = ?", (user_id, week_str))
     row = cursor.fetchone()
@@ -890,7 +915,7 @@ def check_and_increment_recipe_limit(user_id: int) -> bool:
     if is_user_premium(user_id):
         return True
     week_str = datetime.now().strftime("%Y-%W")
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute("SELECT count FROM recipe_usage WHERE user_id = ? AND week_str = ?", (user_id, week_str))
     row = cursor.fetchone()
@@ -909,7 +934,7 @@ def check_and_increment_recipe_limit(user_id: int) -> bool:
 
 
 def db_add_favorite(user_id: int, title: str, url: str = "", collection_id: int = 0, recipe_data: str = ""):
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     fav_id = None
     try:
@@ -936,7 +961,7 @@ def db_add_favorite(user_id: int, title: str, url: str = "", collection_id: int 
 
 
 def db_move_favorite(user_id: int, fav_id: int, target_collection_id: int) -> bool:
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     try:
         cursor.execute(
@@ -953,7 +978,7 @@ def db_move_favorite(user_id: int, fav_id: int, target_collection_id: int) -> bo
 
 
 def db_get_favorites(user_id: int, collection_id: int = None):
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     if collection_id is None:
         cursor.execute(
@@ -986,7 +1011,7 @@ def db_get_favorites(user_id: int, collection_id: int = None):
 
 
 def db_delete_favorite(user_id: int, fav_id: int) -> bool:
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute("DELETE FROM favorites WHERE user_id = ? AND rowid = ?", (user_id, fav_id))
     conn.commit()
@@ -996,7 +1021,7 @@ def db_delete_favorite(user_id: int, fav_id: int) -> bool:
 
 
 def db_get_collections(user_id: int):
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     cursor.execute("SELECT id, name FROM user_collections WHERE user_id = ? ORDER BY id ASC", (user_id,))
     rows = cursor.fetchall()
@@ -1008,7 +1033,7 @@ def db_add_collection(user_id: int, name: str):
     cols = db_get_collections(user_id)
     if not is_user_premium(user_id) and len(cols) >= 3:
         return None
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect_db()
     cursor = conn.cursor()
     try:
         cursor.execute("INSERT INTO user_collections (user_id, name) VALUES (?, ?)", (user_id, name.strip()))
@@ -1062,7 +1087,8 @@ def build_favorites_message(user_id: int, collection_id: int = 0, lang: str = "u
             builder.button(text=tr(lang, "del_btn", idx=idx), callback_data=f"del_fav:{fav_id}:{collection_id}")
             row_sizes.append(2)
         else:
-            builder.button(text=f"{tr(lang, 'del_btn', idx=idx)}. {title[:14]}", callback_data=f"del_fav:{fav_id}:{collection_id}")
+            del_lbl = tr(lang, "del_btn", idx=idx)
+            builder.button(text=f"{del_lbl}. {title[:14]}", callback_data=f"del_fav:{fav_id}:{collection_id}")
             row_sizes.append(1)
 
     if cols:
@@ -1202,9 +1228,9 @@ async def fetch_link_context(url: str) -> dict:
                 ct = resp.headers.get("Content-Type", "").lower()
                 if resp.status == 200 and ("text/html" in ct or "application/xhtml" in ct):
                     raw = await resp.text(errors="ignore")
-                    og_title = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', raw, re.I)
-                    og_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', raw, re.I)
-                    name_desc = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']', raw, re.I)
+                    og_title = re.search(r"""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""", raw, re.I)
+                    og_desc = re.search(r"""<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']""", raw, re.I)
+                    name_desc = re.search(r"""<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']""", raw, re.I)
                     title_tag = re.search(r'<title[^>]*>([^<]+)</title>', raw, re.I)
 
                     if og_title and not meta["title"]:
@@ -1551,7 +1577,7 @@ async def generate_recipe_payload(query_text: str, user_id: int) -> tuple[dict, 
         '  "sodium_mg": 520,\n'
         '  "ingredients": [\n'
         '    {"name": "Ingredient name", "amount": 200, "unit": "g"}\n'
-        "  ],\n"
+        '  ],\n'
         '  "steps": ["Step 1", "Step 2"]\n'
         "}\n"
         f"Rules: if the link title or description specifies a particular dish, generate the authentic recipe for THAT exact dish. {target_lang_rule}"
@@ -1579,7 +1605,7 @@ async def adapt_recipe_for_airfryer(recipe: dict, airfryer_models: list[str], la
 
     af_str = ", ".join(airfryer_models) if airfryer_models else "аерогриль (мультипіч)"
     prompt = (
-        f"Адаптуй цей рецепт під {af_str}. Поверни ВИКЛЮЧНО валідний JSON у тій самій струкрі, що й вхідний рецепт, "
+        f"Адаптуй цей рецепт під {af_str}. Поверни ВИКЛЮЧНО валідний JSON у тій самій структурі, що й вхідний рецепт, "
         f"із зазначенням температури та часу приготування в аерогрилі в кроках українською мовою:\n{json.dumps(recipe, ensure_ascii=False)}"
     )
     raw = await asyncio.to_thread(generate_with_fallback, prompt, False)
@@ -1588,8 +1614,6 @@ async def adapt_recipe_for_airfryer(recipe: dict, airfryer_models: list[str], la
         adapted["title"] = f"{adapted['title']} в аерогрилі"
     return adapted
 
-
-# ===================== MINI APP (WEBAPP) HTML + BILINGUAL + SEASONAL ORNAMENTS =====================
 
 WEBAPP_HTML = """<!DOCTYPE html>
 <html lang="uk">
@@ -1813,6 +1837,11 @@ WEBAPP_HTML = """<!DOCTYPE html>
     .list-chip.active {
       background: var(--accent); color: var(--accent-text); border-color: var(--accent);
     }
+    .prem-perks-box {
+      margin-top: 12px; padding: 12px; border-radius: 12px;
+      background: var(--card-soft); border: 1px solid var(--border);
+      font-size: 13px; line-height: 1.5;
+    }
 
     .nutrition-header-btn {
       width: 100%; background: transparent; border: none; padding: 6px 0;
@@ -1990,9 +2019,10 @@ WEBAPP_HTML = """<!DOCTYPE html>
     <div class="card">
       <h2 id="userTitle" style="margin-top:0;">Завантаження профілю...</h2>
       <div id="userIdLine" class="muted"></div>
-      <p><span id="premBadge" class="badge free">Перевірка статусу...</span></p>
+      <p><span id="premBadge" class="badge free">Базовий тариф</span></p>
       <div id="premExpiry" class="muted"></div>
-      <div id="statsInfo" style="margin-top:12px;">Завантаження...</div>
+      <div id="statsInfo" style="margin-top:12px;"></div>
+      <div id="premPerksBox" class="prem-perks-box"></div>
       <div class="switch-row" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
         <div>
           <strong id="lblProfileLangTitle" style="font-size:15px;">🌐 Мова додатку та бота</strong>
@@ -2080,6 +2110,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
         validUntil: "Діє до: {dt}",
         weeklyUsed: "Використано рецептів цього тижня: {used}/10",
         statsFmt: "Улюблених: {fav} | Колекцій: {col} | Аерогрилів: {af}",
+        premPerksHtml: "<b>💎 Преміум (150 ⭐️ / міс · 1299 ⭐️ / рік — вигідніше на 501 ⭐️):</b><br>• ♾️ Безлімітні рецепти<br>• 🛒 Списки покупок у Сільпо, VARUS та АТБ<br>• 🍟 Профілі аерогрилів та безлімітні колекції",
         lblProfLang: "🌐 Мова додатку та бота",
         lblProfLangDesc: "Синхронізується з ботом автоматично",
         profLangBtn: "🇺🇦 Українська",
@@ -2163,6 +2194,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
         validUntil: "Valid until: {dt}",
         weeklyUsed: "Recipes used this week: {used}/10",
         statsFmt: "Favorites: {fav} | Collections: {col} | Air Fryers: {af}",
+        premPerksHtml: "<b>💎 Premium (150 ⭐️ / mo · 1299 ⭐️ / yr — save 501 ⭐️):</b><br>• ♾️ Unlimited recipes<br>• 🛒 Shopping lists for Silpo, VARUS & ATB<br>• 🍟 Air fryer profiles & unlimited collections",
         lblProfLang: "🌐 App & Bot Language",
         lblProfLangDesc: "Syncs automatically with the bot",
         profLangBtn: "🇬🇧 English",
@@ -2382,7 +2414,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
       document.getElementById("btnAddShoppingList").textContent = t("btnShoppingList");
 
       document.getElementById("lblNutritionTitle").textContent = t("lblNutrition");
-      document.getElementById("lblKcalServing").textContent = t("lblKcalServing");
+      document.getElementById("lblKcalPerServing").textContent = t("lblKcalServing");
       document.getElementById("lblColMetric").textContent = t("lblMetric");
       document.getElementById("lblCol100g").textContent = t("lbl100g");
       document.getElementById("lblColServing").textContent = t("lblServing");
@@ -2399,6 +2431,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
       document.getElementById("lblAutoSeasonTitle").textContent = t("lblAutoSeason");
       document.getElementById("lblAutoSeasonDesc").textContent = t("lblAutoSeasonDesc");
 
+      document.getElementById("premPerksBox").innerHTML = t("premPerksHtml");
       document.getElementById("lblProfileLangTitle").textContent = t("lblProfLang");
       document.getElementById("lblProfileLangDesc").textContent = t("lblProfLangDesc");
       document.getElementById("profileLangBtn").textContent = t("profLangBtn");
@@ -2868,25 +2901,40 @@ WEBAPP_HTML = """<!DOCTYPE html>
       if (!initData) {
         throw new Error(t("openInsideTg"));
       }
-      const headers = Object.assign({}, options.headers || {}, {
-        "Content-Type": "application/json",
-        "X-Telegram-Init-Data": initData
-      });
-      const response = await fetch(url, Object.assign({}, options, { headers, cache: "no-store" }));
-      const rawText = await response.text();
-      let data = {};
+      const controller = new AbortController();
+      const timerId = setTimeout(() => controller.abort(), 6000);
       try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch (_) {
-        if (!response.ok) {
-          throw new Error(`Server error (${response.status})`);
+        const headers = Object.assign({}, options.headers || {}, {
+          "Content-Type": "application/json",
+          "X-Telegram-Init-Data": initData
+        });
+        const response = await fetch(url, Object.assign({}, options, {
+          headers,
+          cache: "no-store",
+          signal: controller.signal
+        }));
+        const rawText = await response.text();
+        let data = {};
+        try {
+          data = rawText ? JSON.parse(rawText) : {};
+        } catch (_) {
+          if (!response.ok) {
+            throw new Error(`Server error (${response.status})`);
+          }
+          throw new Error("Invalid server response");
         }
-        throw new Error("Invalid server response");
+        if (!response.ok) {
+          throw new Error(data.error || `Request error (${response.status})`);
+        }
+        return data;
+      } catch (e) {
+        if (e && e.name === "AbortError") {
+          throw new Error("Timeout");
+        }
+        throw e;
+      } finally {
+        clearTimeout(timerId);
       }
-      if (!response.ok) {
-        throw new Error(data.error || `Request error (${response.status})`);
-      }
-      return data;
     }
 
     async function createCollection() {
@@ -2943,7 +2991,10 @@ WEBAPP_HTML = """<!DOCTYPE html>
       });
     }
 
+    let isLoadingUserState = false;
     async function loadUserState() {
+      if (isLoadingUserState) return;
+      isLoadingUserState = true;
       try {
         const data = await apiRequest("/api/me");
         lastProfilePayload = data;
@@ -2986,8 +3037,13 @@ WEBAPP_HTML = """<!DOCTYPE html>
 
         renderProfileData(data);
       } catch (err) {
-        document.getElementById("userTitle").textContent = t("accessErr");
-        document.getElementById("statsInfo").textContent = err.message;
+        const uid = getActiveUserId();
+        document.getElementById("userTitle").textContent = uid ? t("userNum", { id: uid }) : t("accessErr");
+        document.getElementById("premBadge").textContent = t("freeBadge");
+        document.getElementById("premBadge").className = "badge free";
+        document.getElementById("statsInfo").textContent = err.message || "";
+      } finally {
+        isLoadingUserState = false;
       }
     }
 
@@ -2995,6 +3051,12 @@ WEBAPP_HTML = """<!DOCTYPE html>
       if (document.visibilityState === "visible") {
         loadUserState();
       }
+    });
+    window.addEventListener("pageshow", () => {
+      loadUserState();
+    });
+    window.addEventListener("focus", () => {
+      loadUserState();
     });
 
     allRecipes = getSampleRecipes();
@@ -3004,9 +3066,9 @@ WEBAPP_HTML = """<!DOCTYPE html>
     renderRecipeSelector();
     renderRecipe();
     (async () => {
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < 4; i++) {
         if (tg && tg.initData) break;
-        await new Promise((r) => setTimeout(r, 150));
+        await new Promise((r) => setTimeout(r, 100));
       }
       await loadUserState();
     })();
@@ -3074,38 +3136,81 @@ async def api_me(request: web.Request) -> web.Response:
         return web.json_response({"error": "Invalid Telegram initData signature"}, status=401)
 
     user_id = int(tg_user["id"])
-    is_prem = is_user_premium(user_id)
-    profile = get_user_profile(user_id)
-    lang = profile["lang"]
-    favs = db_get_favorites(user_id)
-    cols = db_get_collections(user_id)
-    afs = db_get_airfryers(user_id)
+    week_str = datetime.now().strftime("%Y-%W")
+    now_dt = datetime.now()
+
+    conn = _connect_db()
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT name, city, theme, auto_season, lang FROM user_profiles WHERE user_id = ?", (user_id,))
+    prow = cursor.fetchone()
+    if prow:
+        theme = prow[2] if prow[2] in ALLOWED_THEMES else "terracotta"
+        lang = prow[4] if prow[4] in ALLOWED_LANGS else "uk"
+        profile = {"name": prow[0] or "", "city": prow[1] or "", "theme": theme, "auto_season": bool(prow[3]), "lang": lang}
+    else:
+        profile = {"name": "", "city": "", "theme": "terracotta", "auto_season": False, "lang": "uk"}
+        lang = "uk"
+
+    is_prem = bool(user_id == ADMIN_ID and ADMIN_ID != 0)
+    expires_at = "Безстроково (Admin)" if (is_prem and lang != "en") else ("Unlimited (Admin)" if is_prem else "")
+    if not is_prem:
+        cursor.execute("SELECT expires_at, is_active FROM user_subscriptions WHERE user_id = ?", (user_id,))
+        srow = cursor.fetchone()
+        if srow and srow[1] and srow[0]:
+            try:
+                exp_dt = datetime.strptime(srow[0], "%Y-%m-%d %H:%M:%S")
+                if now_dt < exp_dt:
+                    is_prem = True
+                    expires_at = srow[0]
+            except Exception:
+                pass
+
+    cursor.execute("SELECT count FROM recipe_usage WHERE user_id = ? AND week_str = ?", (user_id, week_str))
+    urow = cursor.fetchone()
+    weekly_used = urow[0] if urow else 0
+
+    cursor.execute("SELECT rowid, title, url, collection_id, recipe_data FROM favorites WHERE user_id = ? ORDER BY rowid DESC", (user_id,))
+    frows = cursor.fetchall()
+
+    cursor.execute("SELECT id, name FROM user_collections WHERE user_id = ? ORDER BY id ASC", (user_id,))
+    cols = [{"id": r[0], "name": r[1]} for r in cursor.fetchall()]
+
+    cursor.execute("SELECT id, airfryer_model FROM user_appliances WHERE user_id = ?", (user_id,))
+    afs = [{"id": r[0], "model": r[1]} for r in cursor.fetchall()]
+
+    conn.close()
 
     saved_recipes = []
-    for f in favs:
-        d = f.get("data") or {}
-        if isinstance(d.get("ingredients"), list) and d["ingredients"]:
+    for row in frows:
+        parsed_data = {}
+        if row[4]:
+            try:
+                parsed_data = json.loads(row[4])
+            except Exception:
+                pass
+        if isinstance(parsed_data.get("ingredients"), list) and parsed_data["ingredients"]:
             saved_recipes.append({
-                "id": f"fav_{f['id']}",
-                "title": f["title"],
-                "collectionId": f.get("collection_id") or 0,
-                "baseServings": int(d.get("servings") or 2),
-                "kcalPerServing": d.get("kcal_per_serving") or 0,
-                "proteinG": d.get("protein_g") or 0,
-                "fatG": d.get("fat_g") or 0,
-                "carbsG": d.get("carbs_g") or 0,
-                "gramsPerServing": d.get("grams_per_serving") or 250,
-                "kcalPer100g": d.get("kcal_per_100g") or 0,
-                "proteinPer100g": d.get("protein_per_100g") or 0,
-                "fatPer100g": d.get("fat_per_100g") or 0,
-                "carbsPer100g": d.get("carbs_per_100g") or 0,
-                "saturatedFatG": d.get("saturated_fat_g") or 0,
-                "sugarsG": d.get("sugars_g") or 0,
-                "fiberG": d.get("fiber_g") or 0,
-                "sodiumMg": d.get("sodium_mg") or 0,
-                "chefTip": d.get("chef_tip") or "",
-                "steps": d.get("steps") or [],
-                "ingredients": d["ingredients"],
+                "id": f"fav_{row[0]}",
+                "title": row[1],
+                "collectionId": row[3] or 0,
+                "baseServings": int(parsed_data.get("servings") or 2),
+                "kcalPerServing": parsed_data.get("kcal_per_serving") or 0,
+                "proteinG": parsed_data.get("protein_g") or 0,
+                "fatG": parsed_data.get("fat_g") or 0,
+                "carbsG": parsed_data.get("carbs_g") or 0,
+                "gramsPerServing": parsed_data.get("grams_per_serving") or 250,
+                "kcalPer100g": parsed_data.get("kcal_per_100g") or 0,
+                "proteinPer100g": parsed_data.get("protein_per_100g") or 0,
+                "fatPer100g": parsed_data.get("fat_per_100g") or 0,
+                "carbsPer100g": parsed_data.get("carbs_per_100g") or 0,
+                "saturatedFatG": parsed_data.get("saturated_fat_g") or 0,
+                "sugarsG": parsed_data.get("sugars_g") or 0,
+                "fiberG": parsed_data.get("fiber_g") or 0,
+                "sodiumMg": parsed_data.get("sodium_mg") or 0,
+                "chefTip": parsed_data.get("chef_tip") or "",
+                "steps": parsed_data.get("steps") or [],
+                "ingredients": parsed_data["ingredients"],
             })
 
     return web.json_response(
@@ -3117,9 +3222,9 @@ async def api_me(request: web.Request) -> web.Response:
             "theme": profile["theme"],
             "auto_season": profile["auto_season"],
             "is_premium": is_prem,
-            "expires_at": get_premium_expires_at(user_id, lang=lang) if is_prem else "",
-            "weekly_used": get_weekly_usage(user_id),
-            "favorites_count": len(favs),
+            "expires_at": expires_at if is_prem else "",
+            "weekly_used": weekly_used,
+            "favorites_count": len(frows),
             "collections_count": len(cols),
             "collections": cols,
             "airfryers_count": len(afs),
@@ -3612,7 +3717,8 @@ async def handle_premium_menu(message: types.Message):
         return
 
     builder = InlineKeyboardBuilder()
-    builder.button(text=tr(lang, "prem_buy_btn"), callback_data="buy_premium_stars")
+    builder.button(text=tr(lang, "prem_buy_year_btn"), callback_data="buy_premium_stars_year")
+    builder.button(text=tr(lang, "prem_buy_month_btn"), callback_data="buy_premium_stars")
     builder.adjust(1)
     await message.answer(
         tr(lang, "prem_offer_msg", user_id=user_id),
@@ -3627,11 +3733,26 @@ async def cb_buy_premium_stars(callback: types.CallbackQuery):
     lang = get_user_lang(user_id)
     await bot.send_invoice(
         chat_id=callback.message.chat.id,
-        title=tr(lang, "inv_title"),
-        description=tr(lang, "inv_desc", user_id=user_id),
+        title=tr(lang, "inv_month_title"),
+        description=tr(lang, "inv_month_desc", user_id=user_id),
         payload=f"premium_30d:{user_id}",
         currency="XTR",
-        prices=[LabeledPrice(label=tr(lang, "inv_label"), amount=150)],
+        prices=[LabeledPrice(label=tr(lang, "inv_month_label"), amount=150)],
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "buy_premium_stars_year")
+async def cb_buy_premium_stars_year(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    lang = get_user_lang(user_id)
+    await bot.send_invoice(
+        chat_id=callback.message.chat.id,
+        title=tr(lang, "inv_year_title"),
+        description=tr(lang, "inv_year_desc", user_id=user_id),
+        payload=f"premium_365d:{user_id}",
+        currency="XTR",
+        prices=[LabeledPrice(label=tr(lang, "inv_year_label"), amount=1299)],
     )
     await callback.answer()
 
@@ -3641,8 +3762,8 @@ async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
     user_id = pre_checkout_query.from_user.id
     lang = get_user_lang(user_id)
     payload = pre_checkout_query.invoice_payload or ""
-    expected_prefix = f"premium_30d:{user_id}"
-    if payload != expected_prefix:
+    allowed_payloads = {f"premium_30d:{user_id}", f"premium_365d:{user_id}"}
+    if payload not in allowed_payloads:
         await bot.answer_pre_checkout_query(
             pre_checkout_query.id,
             ok=False,
@@ -3657,20 +3778,27 @@ async def process_successful_payment(message: types.Message):
     payment = message.successful_payment
     payer_id = message.from_user.id
     lang = get_user_lang(payer_id)
-    if payment.invoice_payload != f"premium_30d:{payer_id}":
-        logging.warning("Невідповідність payload при оплаті: payer=%s payload=%s", payer_id, payment.invoice_payload)
+    payload = payment.invoice_payload or ""
+    if payload == f"premium_30d:{payer_id}":
+        days_count = 30
+        success_key = "pay_success_month"
+    elif payload == f"premium_365d:{payer_id}":
+        days_count = 365
+        success_key = "pay_success_year"
+    else:
+        logging.warning("Невідповідність payload при оплаті: payer=%s payload=%s", payer_id, payload)
         return
 
     activated = activate_user_premium(
         user_id=payer_id,
-        days=30,
+        days=days_count,
         charge_id=payment.telegram_payment_charge_id,
         amount=payment.total_amount,
         currency=payment.currency,
     )
     if activated:
         await message.answer(
-            tr(lang, "pay_success", user_id=payer_id),
+            tr(lang, success_key, user_id=payer_id),
             parse_mode="Markdown",
             reply_markup=get_main_keyboard(is_prem=True, lang=lang),
         )

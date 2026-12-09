@@ -647,9 +647,7 @@ def generate_recipe_structured(prompt_text: str, lang: str = "uk") -> Dict[str, 
             )
             payload = {
                 "contents": [
-                    {"parts": [{"text": f"{sys_prompt}
-
-User request or link: {prompt_text}"}]}
+                    {"parts": [{"text": f"{sys_prompt}\n\nUser request or link: {prompt_text}"}]}
                 ],
                 "generationConfig": {"responseMimeType": "application/json"},
             }
@@ -795,67 +793,38 @@ def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
     nps = recipe.get("nutrition_per_serving", {})
     n100 = recipe.get("nutrition_per_100g", {})
 
-    ing_lines = "
-".join(
+    ing_lines = "\n".join(
         f"• {i.get('name')} — {i.get('amount')}" if i.get("amount") else f"• {i.get('name')}"
         for i in ings
     )
-    step_lines = "
-".join(f"{idx}. {st}" for idx, st in enumerate(steps, 1))
+    step_lines = "\n".join(f"{idx}. {st}" for idx, st in enumerate(steps, 1))
 
     if lang == "en":
         return (
-            f"🍳 <b>{title}</b> ({servings} serv.)
-
-"
-            f"<b>Ingredients:</b>
-{ing_lines}
-
-"
-            f"<b>Instructions:</b>
-{step_lines}
-
-"
+            f"🍳 <b>{title}</b> ({servings} serv.)\n\n"
+            f"<b>Ingredients:</b>\n{ing_lines}\n\n"
+            f"<b>Instructions:</b>\n{step_lines}\n\n"
             f"🔥 <b>Nutrition per serving:</b> {nps.get('kcal', 300)} kcal (~{nps.get('weight_g', 250)} g) "
-            f"(🥩 P: {nps.get('p', 20)} g, 🧈 F: {nps.get('f', 10)} g, 🌾 C: {nps.get('c', 25)} g)
-"
+            f"(🥩 P: {nps.get('p', 20)} g, 🧈 F: {nps.get('f', 10)} g, 🌾 C: {nps.get('c', 25)} g)\n"
             f"⚖️ <b>Nutrition per 100 g:</b> {n100.get('kcal', 120)} kcal "
             f"(🥩 P: {n100.get('p', 8)} g, 🧈 F: {n100.get('f', 4)} g, 🌾 C: {n100.get('c', 10)} g)"
         )
     if lang == "ru":
         return (
-            f"🍳 <b>{title}</b> ({servings} порц.)
-
-"
-            f"<b>Ингредиенты:</b>
-{ing_lines}
-
-"
-            f"<b>Приготовление:</b>
-{step_lines}
-
-"
+            f"🍳 <b>{title}</b> ({servings} порц.)\n\n"
+            f"<b>Ингредиенты:</b>\n{ing_lines}\n\n"
+            f"<b>Приготовление:</b>\n{step_lines}\n\n"
             f"🔥 <b>КБЖУ на порцию:</b> {nps.get('kcal', 300)} ккал (~{nps.get('weight_g', 250)} г) "
-            f"(🥩 Б: {nps.get('p', 20)} г, 🧈 Ж: {nps.get('f', 10)} г, 🌾 У: {nps.get('c', 25)} г)
-"
+            f"(🥩 Б: {nps.get('p', 20)} г, 🧈 Ж: {nps.get('f', 10)} г, 🌾 У: {nps.get('c', 25)} г)\n"
             f"⚖️ <b>КБЖУ на 100 г:</b> {n100.get('kcal', 120)} ккал "
             f"(🥩 Б: {n100.get('p', 8)} г, 🧈 Ж: {n100.get('f', 4)} г, 🌾 У: {n100.get('c', 10)} г)"
         )
     return (
-        f"🍳 <b>{title}</b> ({servings} порц.)
-
-"
-        f"<b>Інгредієнти:</b>
-{ing_lines}
-
-"
-        f"<b>Приготування:</b>
-{step_lines}
-
-"
+        f"🍳 <b>{title}</b> ({servings} порц.)\n\n"
+        f"<b>Інгредієнти:</b>\n{ing_lines}\n\n"
+        f"<b>Приготування:</b>\n{step_lines}\n\n"
         f"🔥 <b>КБЖВ на порцію:</b> {nps.get('kcal', 300)} ккал (~{nps.get('weight_g', 250)} г) "
-        f"(🥩 Б: {nps.get('p', 20)} г, 🧈 Ж: {nps.get('f', 10)} г, 🌾 В: {nps.get('c', 25)} г)
-"
+        f"(🥩 Б: {nps.get('p', 20)} г, 🧈 Ж: {nps.get('f', 10)} г, 🌾 В: {nps.get('c', 25)} г)\n"
         f"⚖️ <b>КБЖВ на 100 г:</b> {n100.get('kcal', 120)} ккал "
         f"(🥩 Б: {n100.get('p', 8)} г, 🧈 Ж: {n100.get('f', 4)} г, 🌾 В: {n100.get('c', 10)} г)"
     )
@@ -911,8 +880,7 @@ def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: 
         try:
             auth_date = int(parsed.get("auth_date", "0"))
             if auth_date > 0 and (int(time.time()) - auth_date) <= max_age_seconds:
-                data_check_string = "
-".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+                data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
                 secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
                 computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
                 if hmac.compare_digest(computed_hash, received_hash):
@@ -1082,54 +1050,33 @@ def format_profile_text(user: Dict[str, Any]) -> str:
     if lang == "en":
         prem = f"Premium ({until})" if user.get("is_premium") else "Basic"
         return (
-            f"👤 <b>Profile</b>
-"
-            f"ID: <code>{user['telegram_id']}</code>
-"
-            f"Name: <b>{user['display_name']}</b>
-"
-            f"City: <b>{user['city']}</b>
-"
-            f"Language: <b>{LANG_LABELS.get(lang, 'English 🇬🇧')}</b>
-"
-            f"Plan: <b>{prem}</b>
-
-"
+            f"👤 <b>Profile</b>\n"
+            f"ID: <code>{user['telegram_id']}</code>\n"
+            f"Name: <b>{user['display_name']}</b>\n"
+            f"City: <b>{user['city']}</b>\n"
+            f"Language: <b>{LANG_LABELS.get(lang, 'English 🇬🇧')}</b>\n"
+            f"Plan: <b>{prem}</b>\n\n"
             f"Choose what you want to change:"
         )
     if lang == "ru":
         prem = f"Премиум ({until})" if user.get("is_premium") else "Базовый"
         return (
-            f"👤 <b>Профиль</b>
-"
-            f"ID: <code>{user['telegram_id']}</code>
-"
-            f"Имя: <b>{user['display_name']}</b>
-"
-            f"Город: <b>{user['city']}</b>
-"
-            f"Язык: <b>{LANG_LABELS.get(lang, 'Русский 🇷🇺')}</b>
-"
-            f"Тариф: <b>{prem}</b>
-
-"
+            f"👤 <b>Профиль</b>\n"
+            f"ID: <code>{user['telegram_id']}</code>\n"
+            f"Имя: <b>{user['display_name']}</b>\n"
+            f"Город: <b>{user['city']}</b>\n"
+            f"Язык: <b>{LANG_LABELS.get(lang, 'Русский 🇷🇺')}</b>\n"
+            f"Тариф: <b>{prem}</b>\n\n"
             f"Выберите, что хотите изменить:"
         )
     prem = f"Преміум ({until})" if user.get("is_premium") else "Базовий"
     return (
-        f"👤 <b>Профіль</b>
-"
-        f"ID: <code>{user['telegram_id']}</code>
-"
-        f"Ім'я: <b>{user['display_name']}</b>
-"
-        f"Місто: <b>{user['city']}</b>
-"
-        f"Мова: <b>{LANG_LABELS.get(lang, 'Українська 🇺🇦')}</b>
-"
-        f"Тариф: <b>{prem}</b>
-
-"
+        f"👤 <b>Профіль</b>\n"
+        f"ID: <code>{user['telegram_id']}</code>\n"
+        f"Ім'я: <b>{user['display_name']}</b>\n"
+        f"Місто: <b>{user['city']}</b>\n"
+        f"Мова: <b>{LANG_LABELS.get(lang, 'Українська 🇺🇦')}</b>\n"
+        f"Тариф: <b>{prem}</b>\n\n"
         f"Оберіть, що хочете змінити:"
     )
 
@@ -1138,55 +1085,31 @@ def format_premium_text(user: Dict[str, Any]) -> str:
     lang = user.get("lang", DEFAULT_LANG)
     if lang == "en":
         return (
-            f"💎 <b>ЇжLab Premium</b> 🚀
-
-"
-            f"• ♾️ Unlimited recipes & calorie/macro breakdown
-"
-            f"• 🍟 Air fryer profiles & recipe adaptation
-"
-            f"• 🗺 Finds grocery stores, supermarkets & markets on the map of your city (including Google Maps worldwide)
-"
-            f"• 🔄 Full sync between bot & Mini App
-
-"
-            f"• 30 days — <b>{PRICE_30_DAYS_STARS} Stars</b>
-"
+            f"💎 <b>ЇжLab Premium</b> 🚀\n\n"
+            f"• ♾️ Unlimited recipes & calorie/macro breakdown\n"
+            f"• 🍟 Air fryer profiles & recipe adaptation\n"
+            f"• 🗺 Finds grocery stores, supermarkets & markets on the map of your city (including Google Maps worldwide)\n"
+            f"• 🔄 Full sync between bot & Mini App\n\n"
+            f"• 30 days — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
             f"• 1 year (365 days) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
         )
     if lang == "ru":
         return (
-            f"💎 <b>ЇжLab Премиум</b> 🚀
-
-"
-            f"• ♾️ Безлимитные рецепты и расчёт КБЖУ
-"
-            f"• 🍟 Профили аэрогрилей и адаптация рецептов
-"
-            f"• 🗺 Находит продуктовые магазины, супермаркеты и рынки на карте вашего города (через Google Карты по всему миру)
-"
-            f"• 🔄 Полная синхронизация бота и Mini App
-
-"
-            f"• 30 дней — <b>{PRICE_30_DAYS_STARS} Stars</b>
-"
+            f"💎 <b>ЇжLab Премиум</b> 🚀\n\n"
+            f"• ♾️ Безлимитные рецепты и расчёт КБЖУ\n"
+            f"• 🍟 Профили аэрогрилей и адаптация рецептов\n"
+            f"• 🗺 Находит продуктовые магазины, супермаркеты и рынки на карте вашего города (через Google Карты по всему миру)\n"
+            f"• 🔄 Полная синхронизация бота и Mini App\n\n"
+            f"• 30 дней — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
             f"• 1 год (365 дней) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
         )
     return (
-        f"💎 <b>ЇжLab Преміум</b> 🚀
-
-"
-        f"• ♾️ Безлімітні рецепти та розрахунок КБЖВ
-"
-        f"• 🍟 Профілі аерогрилів та адаптація рецептів
-"
-        f"• 🗺 Знаходить продуктові магазини, супермаркети та ринки на карті вашого міста (через Google Карти по всьому світу)
-"
-        f"• 🔄 Повна синхронізація бота та Mini App
-
-"
-        f"• 30 днів — <b>{PRICE_30_DAYS_STARS} Stars</b>
-"
+        f"💎 <b>ЇжLab Преміум</b> 🚀\n\n"
+        f"• ♾️ Безлімітні рецепти та розрахунок КБЖВ\n"
+        f"• 🍟 Профілі аерогрилів та адаптація рецептів\n"
+        f"• 🗺 Знаходить продуктові магазини, супермаркети та ринки на карті вашого міста (через Google Карти по всьому світу)\n"
+        f"• 🔄 Повна синхронізація бота та Mini App\n\n"
+        f"• 30 днів — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
         f"• 1 рік (365 днів) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
     )
 
@@ -1204,12 +1127,9 @@ def handle_start(message: types.Message) -> None:
     update_user_fields(user["telegram_id"], pending_action=None)
     lang = user["lang"]
     text = {
-        "en": f"Welcome to <b>ЇжLab</b>, {user['display_name']}! 🍳
-Send a dish name or paste a recipe video/page link.",
-        "ru": f"Добро пожаловать в <b>ЇжLab</b>, {user['display_name']}! 🍳
-Напишите название блюда или вставьте ссылку на видео/рецепт.",
-        "uk": f"Вітаємо у <b>ЇжLab</b>, {user['display_name']}! 🍳
-Напишіть назву страви або вставте посилання на відео/рецепт.",
+        "en": f"Welcome to <b>ЇжLab</b>, {user['display_name']}! 🍳\nSend a dish name or paste a recipe video/page link.",
+        "ru": f"Добро пожаловать в <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишите название блюда или вставьте ссылку на видео/рецепт.",
+        "uk": f"Вітаємо у <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишіть назву страви або вставте посилання на відео/рецепт.",
     }[lang]
     bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
 
@@ -1287,11 +1207,8 @@ def handle_collections_menu(message: types.Message) -> None:
         "ru": "📁 <b>Ваши коллекции рецептов:</b>",
         "uk": "📁 <b>Ваші колекції рецептів:</b>",
     }[lang]
-    lines = "
-".join(f"• <b>{r['collection_name']}</b> — {r['cnt']} {unit_lbl}" for r in rows)
-    bot.send_message(message.chat.id, f"{header_lbl}
-
-{lines}")
+    lines = "\n".join(f"• <b>{r['collection_name']}</b> — {r['cnt']} {unit_lbl}" for r in rows)
+    bot.send_message(message.chat.id, f"{header_lbl}\n\n{lines}")
 
 
 @bot.message_handler(func=lambda m: m.text in (
@@ -1307,11 +1224,8 @@ def handle_airfryers_menu(message: types.Message) -> None:
         "ru": "🍟 <b>Ваши профили аэрогрилей:</b>",
         "uk": "🍟 <b>Ваші профілі аерогрилів:</b>",
     }[lang]
-    lines = "
-".join(f"• <b>{r['model_name']}</b> ({r['volume_l']} L, {r['power_w']} W)" for r in rows)
-    bot.send_message(message.chat.id, f"{header_lbl}
-
-{lines}")
+    lines = "\n".join(f"• <b>{r['model_name']}</b> ({r['volume_l']} L, {r['power_w']} W)" for r in rows)
+    bot.send_message(message.chat.id, f"{header_lbl}\n\n{lines}")
 
 
 @bot.message_handler(func=lambda m: m.text in (
@@ -1359,39 +1273,24 @@ def handle_help_menu(message: types.Message) -> None:
     lang = user["lang"]
     help_text = {
         "en": (
-            "ℹ️ <b>How ЇжLab works</b>
-
-"
-            "• Send any dish prompt or recipe link — get ingredients, steps, and exact calories/macros.
-"
-            "• Set your <b>City</b> in Profile (Ukraine or any city abroad).
-"
-            "• For Ukrainian cities, Shopping List shows local stores + Google Maps.
-"
+            "ℹ️ <b>How ЇжLab works</b>\n\n"
+            "• Send any dish prompt or recipe link — get ingredients, steps, and exact calories/macros.\n"
+            "• Set your <b>City</b> in Profile (Ukraine or any city abroad).\n"
+            "• For Ukrainian cities, Shopping List shows local stores + Google Maps.\n"
             "• For any city abroad (like New York), Shopping List automatically opens <b>Google Maps</b> with nearby stores and markets for every ingredient."
         ),
         "ru": (
-            "ℹ️ <b>Как работает ЇжLab</b>
-
-"
-            "• Отправьте название блюда или ссылку на рецепт — получите ингредиенты, шаги и расчёт КБЖУ.
-"
-            "• Укажите свой <b>Город</b> в Профиле (Украина или любой город за рубежом).
-"
-            "• Для городов Украины доступны локальные сети + Google Карты.
-"
+            "ℹ️ <b>Как работает ЇжLab</b>\n\n"
+            "• Отправьте название блюда или ссылку на рецепт — получите ингредиенты, шаги и расчёт КБЖУ.\n"
+            "• Укажите свой <b>Город</b> в Профиле (Украина или любой город за рубежом).\n"
+            "• Для городов Украины доступны локальные сети + Google Карты.\n"
             "• Для зарубежных городов (например, New York) автоматически подтягиваются <b>Google Карты</b> с ближайшими магазинами и рынками под каждый ингредиент."
         ),
         "uk": (
-            "ℹ️ <b>Як працює ЇжLab</b>
-
-"
-            "• Надішліть назву страви або посилання на рецепт — отримайте інгредієнти, кроки та точний розрахунок КБЖВ.
-"
-            "• Вкажіть своє <b>Місто</b> у Профілі (Україна або будь-яке місто за кордоном).
-"
-            "• Для міст України доступні локальні мережі + Google Карти.
-"
+            "ℹ️ <b>Як працює ЇжLab</b>\n\n"
+            "• Надішліть назву страви або посилання на рецепт — отримайте інгредієнти, кроки та точний розрахунок КБЖВ.\n"
+            "• Вкажіть своє <b>Місто</b> у Профілі (Україна або будь-яке місто за кордоном).\n"
+            "• Для міст України доступні локальні мережі + Google Карти.\n"
             "• Для закордонних міст (наприклад, New York) автоматично підтягуються <b>Google Карти</b> з найближчими магазинами та ринками під кожен інгредієнт."
         ),
     }[lang]
@@ -1431,12 +1330,9 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
             "uk": "190°C на 12–15 хвилин.",
         }[lang]
         msg = {
-            "en": f"🍟 <b>Air Fryer Adaptation ({recipe['title']}):</b>
-{tip}",
-            "ru": f"🍟 <b>Адаптация для аэрогриля ({recipe['title']}):</b>
-{tip}",
-            "uk": f"🍟 <b>Оптимізація для аерогрилю ({recipe['title']}):</b>
-{tip}",
+            "en": f"🍟 <b>Air Fryer Adaptation ({recipe['title']}):</b>\n{tip}",
+            "ru": f"🍟 <b>Адаптация для аэрогриля ({recipe['title']}):</b>\n{tip}",
+            "uk": f"🍟 <b>Оптимізація для аерогрилю ({recipe['title']}):</b>\n{tip}",
         }[lang]
         bot.answer_callback_query(call.id)
         bot.send_message(call.message.chat.id, msg)
@@ -1451,8 +1347,7 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
             amount = ing.get("amount", "")
             links_html = format_ingredient_store_links_html(name, city, lang=lang)
             amt_part = f" — {amount}" if amount else ""
-            item_blocks.append(f"◻️ {name}{amt_part}
-{links_html}")
+            item_blocks.append(f"◻️ {name}{amt_part}\n{links_html}")
 
         city_stores_data = build_city_stores(city, lang=lang)
         general_links = " · ".join(
@@ -1460,38 +1355,19 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
         )
 
         if lang == "en":
-            header = f"🛍 <b>Shopping List — {recipe['title']} ({recipe['servings']} serv.):</b>
-📍 City: <b>{city}</b>
-
-"
-            footer = f"
-
-🔎 <b>Quick store & map search in {city}:</b>
-• {general_links}"
+            header = f"🛍 <b>Shopping List — {recipe['title']} ({recipe['servings']} serv.):</b>\n📍 City: <b>{city}</b>\n\n"
+            footer = f"\n\n🔎 <b>Quick store & map search in {city}:</b>\n• {general_links}"
         elif lang == "ru":
-            header = f"🛍 <b>Список покупок — {recipe['title']} ({recipe['servings']} порц.):</b>
-📍 Город: <b>{city}</b>
-
-"
-            footer = f"
-
-🔎 <b>Быстрый поиск магазинов и рынков ({city}):</b>
-• {general_links}"
+            header = f"🛍 <b>Список покупок — {recipe['title']} ({recipe['servings']} порц.):</b>\n📍 Город: <b>{city}</b>\n\n"
+            footer = f"\n\n🔎 <b>Быстрый поиск магазинов и рынков ({city}):</b>\n• {general_links}"
         else:
-            header = f"🛍 <b>Список покупок — {recipe['title']} ({recipe['servings']} порц.):</b>
-📍 Місто: <b>{city}</b>
-
-"
-            footer = f"
-
-🔎 <b>Швидкий пошук магазинів і ринків ({city}):</b>
-• {general_links}"
+            header = f"🛍 <b>Список покупок — {recipe['title']} ({recipe['servings']} порц.):</b>\n📍 Місто: <b>{city}</b>\n\n"
+            footer = f"\n\n🔎 <b>Швидкий пошук магазинів і ринків ({city}):</b>\n• {general_links}"
 
         bot.answer_callback_query(call.id)
         bot.send_message(
             call.message.chat.id,
-            header + "
-".join(item_blocks) + footer,
+            header + "\n".join(item_blocks) + footer,
             disable_web_page_preview=True,
         )
 

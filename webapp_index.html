@@ -61,6 +61,8 @@
     .btn-green { background: var(--green); color: #fff; }
     .btn-danger { background: var(--danger); color: #fff; }
     .btn-sm { padding: 7px 10px; font-size: 12px; width: auto; border-radius: 9px; }
+    .row-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+    .row-btns .btn { flex: 1; min-width: 120px; }
     .mode-switch {
       display: flex; gap: 8px; margin-bottom: 12px; background: var(--bg); padding: 4px; border-radius: 12px;
     }
@@ -242,10 +244,26 @@
     <!-- TAB 4: ПРОФІЛЬ ТА АЕРОГРИЛІ -->
     <section id="tab-profile" class="hidden">
       <div class="card">
-        <div class="card-title">👤 Профіль та місто</div>
+        <div class="card-title">👤 Профіль, мова та місто</div>
+        <div style="font-size:12px; color:var(--hint); margin-bottom:8px;">
+          Мова: <b id="profLangLabel">UK</b>
+        </div>
+        <div class="row-btns" style="margin-bottom:10px;">
+          <button id="langBtnUk" class="btn btn-secondary btn-sm" onclick="setLanguage('uk')">🇺🇦 Українська</button>
+          <button id="langBtnEn" class="btn btn-secondary btn-sm" onclick="setLanguage('en')">🇬🇧 English</button>
+          <button id="langBtnRu" class="btn btn-secondary btn-sm" onclick="setLanguage('ru')">🇷🇺 Русский</button>
+        </div>
         <input id="profNameInput" type="text" placeholder="Ваше ім'я" />
         <input id="profCityInput" type="text" placeholder="Ваше місто (наприклад: Запоріжжя)" />
         <button class="btn" onclick="saveProfile()">💾 Зберегти профіль</button>
+      </div>
+
+      <div class="card">
+        <div class="card-title">💎 ЇжLab Преміум (Telegram Stars)</div>
+        <div class="row-btns">
+          <button class="btn btn-secondary" onclick="buyPremium('150')">⭐ 30 днів (150 Stars)</button>
+          <button class="btn" onclick="buyPremium('1299')">👑 1 рік / 365 днів (1299 Stars)</button>
+        </div>
       </div>
 
       <div class="card">
@@ -254,7 +272,10 @@
           <p style="font-size:13px; color:var(--hint); margin-top:0;">
             Додавання власних моделей мультипечей доступне лише у <b>ЇжLab Преміум</b>.
           </p>
-          <button class="btn" onclick="buyPremium('150')">💎 Підключити Преміум (150 Stars)</button>
+          <div class="row-btns">
+            <button class="btn btn-secondary" onclick="buyPremium('150')">⭐ 30 днів (150 Stars)</button>
+            <button class="btn" onclick="buyPremium('1299')">👑 1 рік (1299 Stars)</button>
+          </div>
         </div>
         <div id="airfryersManageBox" class="hidden">
           <div id="airfryersList"></div>
@@ -281,9 +302,30 @@
       tg.expand();
     }
 
+    function setTextSafe(id, val) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = val;
+    }
+
+    function setHtmlSafe(id, html) {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = html;
+    }
+
+    function toggleClassSafe(id, cls, force) {
+      const el = document.getElementById(id);
+      if (el) el.classList.toggle(cls, force);
+    }
+
+    function getInitData() {
+      return (tg && tg.initData) ? tg.initData : "";
+    }
+
     function resolveUserId() {
       if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
-        return Number(tg.initDataUnsafe.user.id);
+        const uid = Number(tg.initDataUnsafe.user.id);
+        localStorage.setItem("yizhlab_uid", String(uid));
+        return uid;
       }
       const params = new URLSearchParams(window.location.search);
       const qId = Number(params.get("user_id") || 0);
@@ -292,10 +334,10 @@
     }
 
     let USER_ID = resolveUserId();
-    if (USER_ID) localStorage.setItem("yizhlab_uid", String(USER_ID));
 
     let STATE = {
       is_premium: false,
+      lang: "uk",
       profile: { name: "", city: "" },
       airfryers: [],
       collections: [],
@@ -307,6 +349,13 @@
       baseIngredients: []
     };
 
+    function apiHeaders() {
+      const h = { "Content-Type": "application/json" };
+      const initData = getInitData();
+      if (initData) h["X-Telegram-Init-Data"] = initData;
+      return h;
+    }
+
     function notify(msg) {
       if (tg && tg.showAlert) {
         tg.showAlert(msg);
@@ -317,23 +366,23 @@
 
     function switchTab(tabName, btnEl) {
       ["recipe", "collections", "shopping", "profile"].forEach(t => {
-        document.getElementById("tab-" + t).classList.add("hidden");
+        toggleClassSafe("tab-" + t, "hidden", t !== tabName);
       });
-      document.getElementById("tab-" + tabName).classList.remove("hidden");
       document.querySelectorAll(".nav-item").forEach(b => b.classList.remove("active"));
       if (btnEl) btnEl.classList.add("active");
     }
 
     function switchCreateMode(mode) {
       const isAi = mode === "ai";
-      document.getElementById("aiCreateBox").classList.toggle("hidden", !isAi);
-      document.getElementById("manualCreateBox").classList.toggle("hidden", isAi);
-      document.getElementById("modeAiBtn").classList.toggle("active", isAi);
-      document.getElementById("modeManualBtn").classList.toggle("active", !isAi);
+      toggleClassSafe("aiCreateBox", "hidden", !isAi);
+      toggleClassSafe("manualCreateBox", "hidden", isAi);
+      toggleClassSafe("modeAiBtn", "active", isAi);
+      toggleClassSafe("modeManualBtn", "active", !isAi);
     }
 
     function addManualIngRow(name = "", amount = "", unit = "г") {
       const list = document.getElementById("manualIngredientsList");
+      if (!list) return;
       const row = document.createElement("div");
       row.className = "manual-ing-item";
       row.innerHTML = `
@@ -351,38 +400,62 @@
       list.appendChild(row);
     }
 
+    function updateLanguageUI(lang) {
+      STATE.lang = (lang || "uk").toLowerCase();
+      setTextSafe("profLangLabel", STATE.lang.toUpperCase());
+      ["uk", "en", "ru"].forEach(code => {
+        const btn = document.getElementById("langBtn" + code.charAt(0).toUpperCase() + code.slice(1));
+        if (btn) {
+          btn.classList.toggle("btn-secondary", STATE.lang !== code);
+        }
+      });
+    }
+
     async function bootstrapApp() {
-      addManualIngRow("Сир кисломолочний", "300", "г");
-      addManualIngRow("Яйце куряче", "1", "шт.");
+      const manList = document.getElementById("manualIngredientsList");
+      if (manList && manList.children.length === 0) {
+        addManualIngRow("Сир кисломолочний", "300", "г");
+        addManualIngRow("Яйце куряче", "1", "шт.");
+      }
 
       if (!USER_ID) {
-        document.getElementById("userBadge").textContent = "Відкрийте в Telegram";
+        setTextSafe("userBadge", "Відкрийте в Telegram");
         return;
       }
 
       try {
-        const res = await fetch(`/api/bootstrap?user_id=${USER_ID}`);
+        const res = await fetch(`/api/bootstrap?user_id=${USER_ID}`, {
+          headers: apiHeaders(),
+          cache: "no-store"
+        });
         const data = await res.json();
-        if (data.error) return;
+        if (!data || data.error) return;
 
         STATE.is_premium = Boolean(data.is_premium);
         STATE.profile = data.profile || { name: "", city: "" };
+        STATE.lang = data.lang || STATE.profile.lang || "uk";
         STATE.airfryers = data.airfryers || [];
         STATE.collections = data.collections || [];
         STATE.favorites = data.favorites || [];
         STATE.city_stores = data.city_stores || [];
 
         const badge = document.getElementById("userBadge");
-        if (STATE.is_premium) {
-          badge.className = "badge-prem";
-          badge.textContent = `👑 ${STATE.profile.name || "Преміум"}`;
-        } else {
-          badge.className = "badge-free";
-          badge.textContent = `${STATE.profile.name || "Базовий"} · ${data.weekly_used || 0}/10`;
+        if (badge) {
+          if (STATE.is_premium) {
+            badge.className = "badge-prem";
+            badge.textContent = `👑 ${STATE.profile.name || "Преміум"}`;
+          } else {
+            badge.className = "badge-free";
+            badge.textContent = `${STATE.profile.name || "Базовий"} · ${data.weekly_used || 0}/10`;
+          }
         }
 
-        document.getElementById("profNameInput").value = STATE.profile.name || "";
-        document.getElementById("profCityInput").value = STATE.profile.city || "";
+        updateLanguageUI(STATE.lang);
+
+        const nameInp = document.getElementById("profNameInput");
+        const cityInp = document.getElementById("profCityInput");
+        if (nameInp) nameInp.value = STATE.profile.name || "";
+        if (cityInp) cityInp.value = STATE.profile.city || "";
 
         renderAirfryersUI();
         renderCollectionsUI();
@@ -391,30 +464,59 @@
       }
     }
 
+    async function setLanguage(lang) {
+      updateLanguageUI(lang);
+      if (!USER_ID) return;
+      try {
+        await fetch("/api/user/lang", {
+          method: "POST",
+          headers: apiHeaders(),
+          body: JSON.stringify({ user_id: USER_ID, lang, initData: getInitData() })
+        }).catch(() => {});
+        await fetch("/api/profile", {
+          method: "POST",
+          headers: apiHeaders(),
+          body: JSON.stringify({
+            user_id: USER_ID,
+            name: STATE.profile.name || "",
+            city: STATE.profile.city || "",
+            lang,
+            initData: getInitData()
+          })
+        }).catch(() => {});
+        notify("✅ Мову оновлено!");
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
     function renderAirfryersUI() {
       const sel = document.getElementById("aiAirfryerSelect");
-      sel.innerHTML = `<option value="">🍳 Без аерогриля / стандартне приготування</option>`;
+      if (sel) {
+        sel.innerHTML = `<option value="">🍳 Без аерогриля / стандартне приготування</option>`;
+      }
       if (STATE.is_premium) {
-        STATE.airfryers.forEach(af => {
-          sel.innerHTML += `<option value="${af.model}">🍟 ${af.model}</option>`;
-        });
-        document.getElementById("airfryersLockedBox").classList.add("hidden");
-        document.getElementById("airfryersManageBox").classList.remove("hidden");
+        if (sel) {
+          STATE.airfryers.forEach(af => {
+            sel.innerHTML += `<option value="${af.model}">🍟 ${af.model}</option>`;
+          });
+        }
+        toggleClassSafe("airfryersLockedBox", "hidden", true);
+        toggleClassSafe("airfryersManageBox", "hidden", false);
 
-        const list = document.getElementById("airfryersList");
         if (!STATE.airfryers.length) {
-          list.innerHTML = `<div style="font-size:13px; color:var(--hint); margin-bottom:8px;">Поки немає збережених моделей.</div>`;
+          setHtmlSafe("airfryersList", `<div style="font-size:13px; color:var(--hint); margin-bottom:8px;">Поки немає збережених моделей.</div>`);
         } else {
-          list.innerHTML = STATE.airfryers.map(af => `
+          setHtmlSafe("airfryersList", STATE.airfryers.map(af => `
             <div class="ing-row">
               <div class="ing-name">🍟 ${af.model}</div>
               <button class="btn btn-danger btn-sm" onclick="deleteAirfryer(${af.id})">🗑</button>
             </div>
-          `).join("");
+          `).join(""));
         }
       } else {
-        document.getElementById("airfryersLockedBox").classList.remove("hidden");
-        document.getElementById("airfryersManageBox").classList.add("hidden");
+        toggleClassSafe("airfryersLockedBox", "hidden", false);
+        toggleClassSafe("airfryersManageBox", "hidden", true);
       }
     }
 
@@ -424,19 +526,19 @@
         return;
       }
       const inp = document.getElementById("newAirfryerInput");
-      const model = inp.value.trim();
+      const model = inp ? inp.value.trim() : "";
       if (!model) return;
       const res = await fetch("/api/airfryers", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: USER_ID, action: "add", model })
+        headers: apiHeaders(),
+        body: JSON.stringify({ user_id: USER_ID, action: "add", model, initData: getInitData() })
       });
       const data = await res.json();
       if (data.error) {
         notify(data.error);
         return;
       }
-      inp.value = "";
+      if (inp) inp.value = "";
       STATE.airfryers = data.airfryers || [];
       renderAirfryersUI();
     }
@@ -444,8 +546,8 @@
     async function deleteAirfryer(id) {
       const res = await fetch("/api/airfryers", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: USER_ID, action: "delete", id })
+        headers: apiHeaders(),
+        body: JSON.stringify({ user_id: USER_ID, action: "delete", id, initData: getInitData() })
       });
       const data = await res.json();
       STATE.airfryers = data.airfryers || [];
@@ -453,8 +555,10 @@
     }
 
     async function generateAiRecipe() {
-      const q = document.getElementById("aiQueryInput").value.trim();
-      const af = document.getElementById("aiAirfryerSelect").value;
+      const qInp = document.getElementById("aiQueryInput");
+      const afSel = document.getElementById("aiAirfryerSelect");
+      const q = qInp ? qInp.value.trim() : "";
+      const af = afSel ? afSel.value : "";
       if (!USER_ID) {
         notify("Відкрийте додаток через кнопку в Telegram боті.");
         return;
@@ -464,13 +568,15 @@
         return;
       }
       const btn = document.getElementById("btnGenerateAi");
-      btn.disabled = true;
-      btn.textContent = "⏳ AI-шеф готує рецепт...";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "⏳ AI-шеф готує рецепт...";
+      }
       try {
         const res = await fetch("/api/generate", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ user_id: USER_ID, query: q, airfryer: af })
+          headers: apiHeaders(),
+          body: JSON.stringify({ user_id: USER_ID, query: q, airfryer: af, initData: getInitData() })
         });
         const data = await res.json();
         if (data.error) {
@@ -481,8 +587,10 @@
       } catch (e) {
         notify("Помилка з'єднання з сервером");
       } finally {
-        btn.disabled = false;
-        btn.textContent = "✨ Створити рецепт";
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "✨ Створити рецепт";
+        }
       }
     }
 
@@ -491,8 +599,12 @@
         notify("Відкрийте додаток через кнопку в Telegram боті.");
         return;
       }
-      const title = document.getElementById("manualTitleInput").value.trim();
-      const servings = Number(document.getElementById("manualServingsInput").value || 2);
+      const titleEl = document.getElementById("manualTitleInput");
+      const servEl = document.getElementById("manualServingsInput");
+      const stepsEl = document.getElementById("manualStepsInput");
+
+      const title = titleEl ? titleEl.value.trim() : "";
+      const servings = Number(servEl ? servEl.value : 2) || 2;
       const rows = document.querySelectorAll(".manual-ing-item");
       const ingredients = [];
       rows.forEach(r => {
@@ -503,8 +615,9 @@
           ingredients.push({ name, amount, unit });
         }
       });
-      const stepsRaw = document.getElementById("manualStepsInput").value.trim();
-      const steps = stepsRaw ? stepsRaw.split("\n").map(s => s.trim()).filter(Boolean) : [];
+      const stepsRaw = stepsEl ? stepsEl.value.trim() : "";
+      const steps = stepsRaw ? stepsRaw.split("
+").map(s => s.trim()).filter(Boolean) : [];
 
       if (!title || !ingredients.length) {
         notify("Вкажіть назву страви та хоча б один інгредієнт з кількістю!");
@@ -512,13 +625,15 @@
       }
 
       const btn = document.getElementById("btnCreateManual");
-      btn.disabled = true;
-      btn.textContent = "⏳ Рахуємо КБЖВ...";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "⏳ Рахуємо КБЖВ...";
+      }
       try {
         const res = await fetch("/api/manual_recipe", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ user_id: USER_ID, title, servings, ingredients, steps })
+          headers: apiHeaders(),
+          body: JSON.stringify({ user_id: USER_ID, title, servings, ingredients, steps, initData: getInitData() })
         });
         const data = await res.json();
         if (data.error) {
@@ -529,40 +644,42 @@
       } catch (e) {
         notify("Помилка розрахунку рецепта");
       } finally {
-        btn.disabled = false;
-        btn.textContent = "🔥 Розрахувати КБЖВ і відкрити";
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "🔥 Розрахувати КБЖВ і відкрити";
+        }
       }
     }
 
     function openRecipeInViewer(recipe) {
+      if (!recipe) return;
       STATE.currentRecipe = JSON.parse(JSON.stringify(recipe));
       STATE.baseServings = recipe.servings || 2;
       STATE.baseIngredients = JSON.parse(JSON.stringify(recipe.ingredients || []));
 
-      document.getElementById("recipeResultCard").classList.remove("hidden");
-      document.getElementById("resTitle").textContent = recipe.title;
-      document.getElementById("resServingsBadge").textContent = `${recipe.servings || 2} порц.`;
-      document.getElementById("resChefTip").textContent = recipe.chef_tip ? `📝 ${recipe.chef_tip}` : "";
+      toggleClassSafe("recipeResultCard", "hidden", false);
+      setTextSafe("resTitle", recipe.title || "");
+      setTextSafe("resServingsBadge", `${recipe.servings || 2} порц.`);
+      setTextSafe("resChefTip", recipe.chef_tip ? `📝 ${recipe.chef_tip}` : "");
 
-      const afEl = document.getElementById("resAirfryer");
       if (recipe.airfryer_mode) {
-        afEl.classList.remove("hidden");
-        afEl.textContent = `🍟 Режим аерогриля: ${recipe.airfryer_mode}`;
+        toggleClassSafe("resAirfryer", "hidden", false);
+        setTextSafe("resAirfryer", `🍟 Режим аерогриля: ${recipe.airfryer_mode}`);
       } else {
-        afEl.classList.add("hidden");
+        toggleClassSafe("resAirfryer", "hidden", true);
       }
 
       renderRecipeIngredientsAndKbzhu();
 
-      const stepsDiv = document.getElementById("resStepsList");
-      stepsDiv.innerHTML = (recipe.steps || []).map((st, idx) => `
+      setHtmlSafe("resStepsList", (recipe.steps || []).map((st, idx) => `
         <div class="step-item"><b>${idx + 1}.</b> ${st}</div>
-      `).join("");
+      `).join(""));
 
       renderShoppingTab(recipe);
     }
 
     function adjustIngredientQty(idx, deltaFactor) {
+      if (!STATE.currentRecipe || !STATE.currentRecipe.ingredients) return;
       const ing = STATE.currentRecipe.ingredients[idx];
       if (!ing) return;
       const step = ing.unit === "г" || ing.unit === "мл" ? 25 : 0.5;
@@ -576,10 +693,9 @@
       const recipe = STATE.currentRecipe;
       if (!recipe) return;
 
-      const listDiv = document.getElementById("resIngredientsList");
       let totalKcal = 0, totalP = 0, totalF = 0, totalC = 0, totalGrams = 0;
 
-      listDiv.innerHTML = (recipe.ingredients || []).map((ing, idx) => {
+      const ingHtml = (recipe.ingredients || []).map((ing, idx) => {
         const em = ing.emoji || "🥗";
         const amt = Number.isInteger(ing.amount) ? ing.amount : Number(ing.amount.toFixed(1));
         const gramsApprox = (ing.unit === "г" || ing.unit === "мл") ? ing.amount : ing.amount * 50;
@@ -615,6 +731,8 @@
         `;
       }).join("");
 
+      setHtmlSafe("resIngredientsList", ingHtml);
+
       const servings = recipe.servings || 2;
       let pKcal, pP, pF, pC, gKcal, gP, gF, gC;
 
@@ -635,17 +753,17 @@
         gKcal = k100.kcal || 0; gP = k100.p || 0; gF = k100.f || 0; gC = k100.c || 0;
       }
 
-      document.getElementById("kbzhuPortionKcal").textContent = `${pKcal} ккал`;
-      document.getElementById("kbzhuPortionMacros").textContent = `🥩 Б: ${pP}г · 🥑 Ж: ${pF}г · 🌾 В: ${pC}г`;
+      setTextSafe("kbzhuPortionKcal", `${pKcal} ккал`);
+      setTextSafe("kbzhuPortionMacros", `🥩 Б: ${pP}г · 🥑 Ж: ${pF}г · 🌾 В: ${pC}г`);
 
-      document.getElementById("kbzhu100Kcal").textContent = `${gKcal} ккал`;
-      document.getElementById("kbzhu100Macros").textContent = `🥩 Б: ${gP}г · 🥑 Ж: ${gF}г · 🌾 В: ${gC}г`;
+      setTextSafe("kbzhu100Kcal", `${gKcal} ккал`);
+      setTextSafe("kbzhu100Macros", `🥩 Б: ${gP}г · 🥑 Ж: ${gF}г · 🌾 В: ${gC}г`);
     }
 
     function renderShoppingTab(recipe) {
-      document.getElementById("shoppingEmptyHint").classList.add("hidden");
-      const list = document.getElementById("shoppingItemsList");
-      list.innerHTML = (recipe.ingredients || []).map(ing => {
+      if (!recipe) return;
+      toggleClassSafe("shoppingEmptyHint", "hidden", true);
+      setHtmlSafe("shoppingItemsList", (recipe.ingredients || []).map(ing => {
         const em = ing.emoji || "🥗";
         const amt = Number.isInteger(ing.amount) ? ing.amount : Number(ing.amount.toFixed(1));
         const storeLink = STATE.is_premium
@@ -659,29 +777,38 @@
             <div>${storeLink}</div>
           </div>
         `;
-      }).join("");
+      }).join(""));
 
-      const storesBox = document.getElementById("cityStoresContainer");
       if (STATE.is_premium && recipe.city_stores && recipe.city_stores.length) {
-        storesBox.innerHTML = `<div style="font-size:12px; color:var(--hint); margin-bottom:4px;">🏪 Супермаркети вашого міста:</div>` +
-          recipe.city_stores.map(s => `<a class="store-pill" href="${s.url}" target="_blank">${s.name}</a>`).join("");
+        setHtmlSafe(
+          "cityStoresContainer",
+          `<div style="font-size:12px; color:var(--hint); margin-bottom:4px;">🏪 Супермаркети вашого міста:</div>` +
+          recipe.city_stores.map(s => `<a class="store-pill" href="${s.url}" target="_blank">${s.name}</a>`).join("")
+        );
       } else if (!STATE.is_premium) {
-        storesBox.innerHTML = `<button class="btn" style="margin-top:10px;" onclick="buyPremium('150')">💎 Відкрити магазини міста (Преміум)</button>`;
+        setHtmlSafe("cityStoresContainer", `
+          <div class="row-btns" style="margin-top:10px;">
+            <button class="btn btn-secondary" onclick="buyPremium('150')">⭐ 30 днів (150 Stars)</button>
+            <button class="btn" onclick="buyPremium('1299')">👑 1 рік (1299 Stars)</button>
+          </div>
+        `);
       }
     }
 
     async function saveCurrentRecipe() {
       if (!STATE.currentRecipe) return;
-      const colId = Number(document.getElementById("saveCollectionSelect").value || 0);
+      const sel = document.getElementById("saveCollectionSelect");
+      const colId = Number(sel ? sel.value : 0) || 0;
       const res = await fetch("/api/favorites/save", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: apiHeaders(),
         body: JSON.stringify({
           user_id: USER_ID,
           title: STATE.currentRecipe.title,
           url: STATE.currentRecipe.source_url || "",
           collection_id: colId,
-          recipe_data: STATE.currentRecipe
+          recipe_data: STATE.currentRecipe,
+          initData: getInitData()
         })
       });
       const data = await res.json();
@@ -693,26 +820,26 @@
     }
 
     function renderCollectionsUI() {
-      const sel = document.getElementById("saveCollectionSelect");
-      sel.innerHTML = `<option value="0">⭐ Загальні улюблені</option>` +
-        STATE.collections.map(c => `<option value="${c.id}">📁 ${c.name}</option>`).join("");
+      setHtmlSafe(
+        "saveCollectionSelect",
+        `<option value="0">⭐ Загальні улюблені</option>` +
+        STATE.collections.map(c => `<option value="${c.id}">📁 ${c.name}</option>`).join("")
+      );
 
-      const chips = document.getElementById("collectionsChips");
       let chipsHtml = `<span class="chip ${STATE.activeCollectionId === 0 ? "active" : ""}" onclick="selectCollection(0)">⭐ Загальні</span>`;
       STATE.collections.forEach(c => {
         chipsHtml += `<span class="chip ${STATE.activeCollectionId === c.id ? "active" : ""}" onclick="selectCollection(${c.id})">📁 ${c.name}</span>`;
       });
-      chips.innerHTML = chipsHtml;
+      setHtmlSafe("collectionsChips", chipsHtml);
 
       const filtered = STATE.favorites.filter(f => (f.collection_id || 0) === STATE.activeCollectionId);
-      const favDiv = document.getElementById("favoritesListContainer");
       if (!filtered.length) {
-        favDiv.innerHTML = `<div style="font-size:13px; color:var(--hint);">У цій колекції поки немає рецептів.</div>`;
-        document.getElementById("btnDeleteSelectedFavs").classList.add("hidden");
+        setHtmlSafe("favoritesListContainer", `<div style="font-size:13px; color:var(--hint);">У цій колекції поки немає рецептів.</div>`);
+        toggleClassSafe("btnDeleteSelectedFavs", "hidden", true);
         return;
       }
 
-      favDiv.innerHTML = filtered.map(f => `
+      setHtmlSafe("favoritesListContainer", filtered.map(f => `
         <div class="ing-row">
           <input type="checkbox" class="fav-chk" value="${f.id}" style="width:18px; height:18px; margin:0;" onchange="toggleDeleteFavBtn()" />
           <div class="ing-info" style="cursor:pointer;" onclick='openSavedFavorite(${f.id})'>
@@ -720,7 +847,7 @@
             <div class="ing-sub">Натисніть, щоб відкрити</div>
           </div>
         </div>
-      `).join("");
+      `).join(""));
       toggleDeleteFavBtn();
     }
 
@@ -735,7 +862,8 @@
         openRecipeInViewer(item.data);
         switchTab("recipe", document.querySelectorAll(".nav-item")[0]);
       } else if (item) {
-        document.getElementById("aiQueryInput").value = item.url || item.title;
+        const qInp = document.getElementById("aiQueryInput");
+        if (qInp) qInp.value = item.url || item.title;
         switchTab("recipe", document.querySelectorAll(".nav-item")[0]);
         generateAiRecipe();
       }
@@ -743,7 +871,7 @@
 
     function toggleDeleteFavBtn() {
       const checked = document.querySelectorAll(".fav-chk:checked").length;
-      document.getElementById("btnDeleteSelectedFavs").classList.toggle("hidden", checked === 0);
+      toggleClassSafe("btnDeleteSelectedFavs", "hidden", checked === 0);
     }
 
     async function deleteSelectedFavorites() {
@@ -751,8 +879,8 @@
       if (!ids.length) return;
       const res = await fetch("/api/favorites/delete", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: USER_ID, fav_ids: ids })
+        headers: apiHeaders(),
+        body: JSON.stringify({ user_id: USER_ID, fav_ids: ids, initData: getInitData() })
       });
       const data = await res.json();
       if (data.ok) {
@@ -763,34 +891,36 @@
 
     async function createCollection() {
       const inp = document.getElementById("newColNameInput");
-      const name = inp.value.trim();
+      const name = inp ? inp.value.trim() : "";
       if (!name) return;
       const res = await fetch("/api/collections", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: USER_ID, action: "add", name })
+        headers: apiHeaders(),
+        body: JSON.stringify({ user_id: USER_ID, action: "add", name, initData: getInitData() })
       });
       const data = await res.json();
       if (data.error) {
         notify(data.error);
         return;
       }
-      inp.value = "";
+      if (inp) inp.value = "";
       STATE.collections = data.collections || [];
       renderCollectionsUI();
     }
 
     async function saveProfile() {
-      const name = document.getElementById("profNameInput").value.trim();
-      const city = document.getElementById("profCityInput").value.trim();
+      const nameEl = document.getElementById("profNameInput");
+      const cityEl = document.getElementById("profCityInput");
+      const name = nameEl ? nameEl.value.trim() : "";
+      const city = cityEl ? cityEl.value.trim() : "";
       const res = await fetch("/api/profile", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: USER_ID, name, city })
+        headers: apiHeaders(),
+        body: JSON.stringify({ user_id: USER_ID, name, city, lang: STATE.lang, initData: getInitData() })
       });
       const data = await res.json();
       if (data.ok) {
-        STATE.profile = data.profile;
+        STATE.profile = data.profile || { name, city };
         STATE.city_stores = data.city_stores || [];
         notify("✅ Профіль оновлено!");
         bootstrapApp();
@@ -798,10 +928,11 @@
     }
 
     async function buyPremium(plan) {
+      const normalizedPlan = (String(plan) === "1299" || String(plan) === "365") ? "365" : "30";
       await fetch("/api/premium/invoice", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: USER_ID, plan })
+        headers: apiHeaders(),
+        body: JSON.stringify({ user_id: USER_ID, plan: normalizedPlan, stars: normalizedPlan === "365" ? 1299 : 150, initData: getInitData() })
       });
       notify("Рахунок на оплату надіслано у чат із ботом!");
       if (tg && tg.close) tg.close();

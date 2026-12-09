@@ -8,7 +8,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qsl, quote, urlparse
+from urllib.parse import parse_qsl, quote
 
 from flask import Flask, Response, jsonify, request
 import requests
@@ -215,7 +215,6 @@ def build_city_stores(city: str, product_query: str = "") -> Dict[str, Any]:
             ],
         }
 
-    # Зарубіжне місто (New York, Warsaw, Berlin тощо) -> одразу Google Maps
     maps_supermarkets = quote(f"supermarket grocery store in {clean_city}")
     maps_markets = quote(f"food market farmers market in {clean_city}")
     stores = [
@@ -388,7 +387,6 @@ def generate_recipe_structured(prompt_text: str, lang: str = "uk") -> Dict[str, 
         except Exception:
             pass
 
-    # Fallback-генератор, якщо Gemini API тимчасово недоступний
     clean_title = prompt_text.replace(source_url, "").strip() or (
         "Страва за посиланням" if lang == "uk" else ("Блюдо по ссылке" if lang == "ru" else "Recipe from link")
     )
@@ -1163,7 +1161,6 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         bot.send_message(message.chat.id, reply, reply_markup=main_menu_keyboard(lang))
         return
 
-    # Генерація рецепта за текстом або посиланням
     wait_msg = {
         "en": "⏳ Generating recipe & macros...",
         "ru": "⏳ Генерирую рецепт и расчёт КБЖУ...",

@@ -28,6 +28,66 @@ DEFAULT_CITY = "Запоріжжя"
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 app = Flask(__name__)
 
+# Відомі міста та маркери України (UA / RU / EN)
+UKRAINE_MARKERS = {
+    "україна", "украина", "ukraine", "ua",
+    "київ", "киев", "kyiv", "kiev",
+    "харків", "харьков", "kharkiv", "kharkov",
+    "одеса", "одесса", "odesa", "odessa",
+    "дніпро", "днепр", "днепропетровск", "dnipro",
+    "запоріжжя", "запорожье", "zaporizhzhia", "zaporozhye",
+    "львів", "львов", "lviv", "lvov",
+    "кривий ріг", "кривой рог", "kryvyi rih",
+    "миколаїв", "николаев", "mykolaiv", "nikolaev",
+    "вінниця", "винница", "vinnytsia",
+    "херсон", "kherson",
+    "полтава", "poltava",
+    "чернігів", "чернигов", "chernihiv",
+    "черкаси", "черкассы", "cherkasy",
+    "житомир", "zhytomyr",
+    "суми", "суммы", "сумы", "sumy",
+    "хмельницький", "хмельницкий", "khmelnytskyi",
+    "чернівці", "черновцы", "chernivtsi",
+    "рівне", "ровно", "rivne",
+    "івано-франківськ", "ивано-франковск", "ivano-frankivsk",
+    "тернопіль", "тернополь", "ternopil",
+    "луцьк", "луцк", "lutsk",
+    "біла церква", "белая церковь", "bila tserkva",
+    "краматорськ", "краматорск", "kramatorsk",
+    "мелітополь", "мелитополь", "melitopol",
+    "ужгород", "uzhhorod",
+    "кропивницький", "кропивницкий", "kropyvnytskyi",
+    "кременчук", "кременчуг", "kremenchuk",
+    "бровари", "бровары", "brovary",
+    "ірпінь", "ирпень", "irpin",
+    "буча", "bucha",
+    "кам'янське", "каменское", "kamianske",
+    "нікополь", "никополь", "nikopol",
+    "павлоград", "pavlohrad",
+    "бердянськ", "бердянск", "berdiansk",
+    "маріуполь", "мариуполь", "mariupol",
+    "мукачево", "mukachevo",
+    "коломия", "коломыя", "kolomyia",
+    "умань", "uman",
+    "конотоп", "konotop",
+    "шостка", "shostka",
+    "олександрія", "александрия", "oleksandriia",
+}
+
+
+def is_ukraine_city(city: str) -> bool:
+    clean = (city or "").strip().lower()
+    if not clean:
+        return True
+    parts = [p.strip() for p in clean.replace("(", ",").replace(")", ",").split(",") if p.strip()]
+    for part in parts:
+        if part in UKRAINE_MARKERS:
+            return True
+    for marker in UKRAINE_MARKERS:
+        if len(marker) >= 4 and marker in clean:
+            return True
+    return False
+
 
 # ==============================================================================
 # База даних (SQLite)
@@ -69,36 +129,6 @@ def init_db() -> None:
             )
             """
         )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS airfryers (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                telegram_id INTEGER NOT NULL,
-                model TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS collections (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                telegram_id INTEGER NOT NULL,
-                name TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS favorites (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                telegram_id INTEGER NOT NULL,
-                collection_id INTEGER DEFAULT 0,
-                title TEXT NOT NULL,
-                url TEXT DEFAULT '',
-                data_json TEXT DEFAULT '{}'
-            )
-            """
-        )
         conn.commit()
 
 
@@ -115,13 +145,55 @@ def normalize_lang(raw_lang: Optional[str]) -> str:
     return DEFAULT_LANG
 
 
-def build_city_stores(city: str) -> list[dict[str, str]]:
-    c = quote((city or DEFAULT_CITY).strip())
-    return [
-        {"name": "Сільпо", "url": f"https://silpo.ua/search?find={c}"},
-        {"name": "VARUS", "url": f"https://varus.ua/search?q={c}"},
-        {"name": "АТБ", "url": f"https://www.atbmarket.com/sch?query={c}"},
+def build_city_stores(city: str, product_query: str = "") -> Dict[str, Any]:
+    clean_city = (city or DEFAULT_CITY).strip()
+    q_item = (product_query or "").strip()
+    ua = is_ukraine_city(clean_city)
+
+    if ua:
+        search_term = quote(q_item if q_item else clean_city)
+        maps_q = quote(f"{q_item} продуктовий магазин ринок {clean_city}".strip())
+        return {
+            "is_ukraine": True,
+            "city": clean_city,
+            "mode": "ukraine_chains_and_maps",
+            "stores": [
+                {"name": "Сільпо", "url": f"https://silpo.ua/search?find={search_term}"},
+                {"name": "VARUS", "url": f"https://varus.ua/search?q={search_term}"},
+                {"name": "АТБ", "url": f"https://www.atbmarket.com/sch?query={search_term}"},
+                {"name": "🗺 Google Карти (магазини та ринки)", "url": f"https://www.google.com/maps/search/{maps_q}"},
+            ],
+        }
+
+    # Зарубіжний / будь-який інший город -> Google Maps
+    maps_supermarkets = quote(f"supermarket grocery store in {clean_city}")
+    maps_markets = quote(f"food market farmers market in {clean_city}")
+    stores = [
+        {
+            "name": f"🗺 Google Maps: Супермаркети ({clean_city})",
+            "url": f"https://www.google.com/maps/search/{maps_supermarkets}",
+        },
+        {
+            "name": f"🥬 Google Maps: Ринки та лавки ({clean_city})",
+            "url": f"https://www.google.com/maps/search/{maps_markets}",
+        },
     ]
+    if q_item:
+        maps_product = quote(f"{q_item} grocery store in {clean_city}")
+        stores.insert(
+            0,
+            {
+                "name": f"🛒 Купити «{q_item}» поруч ({clean_city})",
+                "url": f"https://www.google.com/maps/search/{maps_product}",
+            },
+        )
+
+    return {
+        "is_ukraine": False,
+        "city": clean_city,
+        "mode": "google_maps_global",
+        "stores": stores,
+    }
 
 
 def get_or_create_user(telegram_id: int, tg_first_name: str = "", tg_lang: Optional[str] = None) -> Dict[str, Any]:
@@ -200,7 +272,7 @@ def activate_premium(telegram_id: int, days: int, stars_amount: int, charge_id: 
 
 
 # ==============================================================================
-# Перевірка Telegram initData (без глобального кешу між профілями)
+# Перевірка Telegram initData (без кешування між профілями)
 # ==============================================================================
 def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: int = 86400) -> Optional[Dict[str, Any]]:
     if not init_data or not bot_token or bot_token == "YOUR_BOT_TOKEN_HERE":
@@ -387,29 +459,29 @@ def format_premium_text(user: Dict[str, Any]) -> str:
     if lang == "en":
         return (
             f"💎 <b>ЇжLab Premium</b> 🚀\n\n"
-            f"• ♾️ Unlimited recipes\n"
-            f"• 🍟 Air fryer profiles & adaptation\n"
-            f"• 🛒 Smart grocery lists for your city\n"
-            f"• 🔄 Sync between bot & Mini App\n\n"
+            f"• ♾️ Unlimited recipes & calorie/macro breakdown\n"
+            f"• 🍟 Air fryer profiles & recipe adaptation\n"
+            f"• 🗺 Finds grocery stores, supermarkets & markets on the map of your city (including Google Maps worldwide)\n"
+            f"• 🔄 Full sync between bot & Mini App\n\n"
             f"• 30 days — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
             f"• 1 year (365 days) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
         )
     if lang == "ru":
         return (
             f"💎 <b>ЇжLab Премиум</b> 🚀\n\n"
-            f"• ♾️ Безлимитные рецепты\n"
-            f"• 🍟 Профили аэрогрилей и адаптация\n"
-            f"• 🛒 Списки покупок под ваш город\n"
-            f"• 🔄 Синхронизация бота и Mini App\n\n"
+            f"• ♾️ Безлимитные рецепты и расчёт КБЖУ\n"
+            f"• 🍟 Профили аэрогрилей и адаптация рецептов\n"
+            f"• 🗺 Находит продуктовые магазины, супермаркеты и рынки на карте вашего города (через Google Карты по всему миру)\n"
+            f"• 🔄 Полная синхронизация бота и Mini App\n\n"
             f"• 30 дней — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
             f"• 1 год (365 дней) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
         )
     return (
         f"💎 <b>ЇжLab Преміум</b> 🚀\n\n"
-        f"• ♾️ Безлімітні рецепти\n"
-        f"• 🍟 Профілі аерогрилів та адаптація\n"
-        f"• 🛒 Списки покупок під ваше місто\n"
-        f"• 🔄 Синхронізація бота та Mini App\n\n"
+        f"• ♾️ Безлімітні рецепти та розрахунок КБЖВ\n"
+        f"• 🍟 Профілі аерогрилів та адаптація рецептів\n"
+        f"• 🗺 Знаходить продуктові магазини, супермаркети та ринки на карті вашого міста (через Google Карти по всьому світу)\n"
+        f"• 🔄 Повна синхронізація бота та Mini App\n\n"
         f"• 30 днів — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
         f"• 1 рік (365 днів) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
     )
@@ -450,7 +522,7 @@ def handle_profile_menu(message: types.Message) -> None:
 
 
 @bot.message_handler(func=lambda m: m.text in (
-    "💎 ЇжLab Преміум", "💎 ЇжLab Premium"
+    "💎 ЇжLab Преміум", "💎 ЇжLab Premium", "💎 ЇжLab Премиум"
 ))
 def handle_premium_menu(message: types.Message) -> None:
     user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
@@ -474,6 +546,33 @@ def handle_language_menu(message: types.Message) -> None:
     bot.send_message(message.chat.id, prompt, reply_markup=language_keyboard())
 
 
+@bot.message_handler(func=lambda m: m.text in ("ℹ️ Допомога", "ℹ️ Help", "ℹ️ Помощь"))
+def handle_help_menu(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    lang = user["lang"]
+    help_text = {
+        "en": (
+            "ℹ️ <b>How ЇжLab works</b>\n\n"
+            "• Set your <b>City</b> in Profile (Ukraine or any city abroad).\n"
+            "• For Ukrainian cities, we show local stores + Google Maps.\n"
+            "• For any city abroad, we automatically open <b>Google Maps</b> with nearby grocery stores, supermarkets, markets, and ingredients from your recipes."
+        ),
+        "ru": (
+            "ℹ️ <b>Как работает ЇжLab</b>\n\n"
+            "• Укажите свой <b>Город</b> в Профиле (Украина или любой город за рубежом).\n"
+            "• Для городов Украины доступны локальные сети + Google Карты.\n"
+            "• Для зарубежных городов автоматически подтягиваются <b>Google Карты</b> — ближайшие продуктовые магазины, супермаркеты, рынки и поиск продуктов из рецепта."
+        ),
+        "uk": (
+            "ℹ️ <b>Як працює ЇжLab</b>\n\n"
+            "• Вкажіть своє <b>Місто</b> у Профілі (Україна або будь-яке місто за кордоном).\n"
+            "• Для міст України доступні локальні мережі + Google Карти.\n"
+            "• Для закордонних міст автоматично підтягуються <b>Google Карти</b> — найближчі продуктові магазини, супермаркети, ринки та пошук продуктів із рецепта."
+        ),
+    }[lang]
+    bot.send_message(message.chat.id, help_text, reply_markup=main_menu_keyboard(lang))
+
+
 @bot.callback_query_handler(func=lambda c: c.data in ("edit_name", "edit_city", "cancel_edit"))
 def handle_profile_callbacks(call: types.CallbackQuery) -> None:
     user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
@@ -494,9 +593,9 @@ def handle_profile_callbacks(call: types.CallbackQuery) -> None:
     else:
         update_user_fields(user["telegram_id"], pending_action="awaiting_city")
         msg = {
-            "en": "🏙 Send your new <b>City</b>:",
-            "ru": "🏙 Отправьте новый <b>Город</b>:",
-            "uk": "🏙 Надішліть нову назву <b>Міста</b>:",
+            "en": "🏙 Send your new <b>City</b> (e.g., Kyiv, Warsaw, Berlin):",
+            "ru": "🏙 Отправьте новый <b>Город</b> (например: Киев, Варшава, Берлин):",
+            "uk": "🏙 Надішліть нову назву <b>Міста</b> (наприклад: Київ, Варшава, Берлін):",
         }[lang]
 
     bot.answer_callback_query(call.id)
@@ -519,15 +618,15 @@ def handle_set_lang_callback(call: types.CallbackQuery) -> None:
 def send_stars_invoice(chat_id: int, telegram_id: int, days: int, stars_price: int, lang: str) -> None:
     if lang == "en":
         title = f"ЇжLab Premium ({days} days)"
-        desc = f"Unlimited recipes, air fryer profiles, collections & Mini App sync for {days} days."
+        desc = f"Unlimited recipes, air fryer profiles, city map grocery finder & Mini App sync for {days} days."
         label = f"ЇжLab Premium ({days}d)"
     elif lang == "ru":
         title = f"ЇжLab Премиум ({days} дней)"
-        desc = f"Безлимитные рецепты, профили аэрогрилей, коллекции и синхронизация с Mini App на {days} дней."
+        desc = f"Безлимитные рецепты, профили аэрогрилей, поиск магазинов и рынков на карте города и синхронизация с Mini App на {days} дней."
         label = f"ЇжLab Премиум ({days}д)"
     else:
         title = f"ЇжLab Преміум ({days} днів)"
-        desc = f"Безлімітні рецепти, профілі аерогрилів, колекції та синхронізація з Mini App на {days} днів."
+        desc = f"Безлімітні рецепти, профілі аерогрилів, пошук магазинів і ринків на карті міста та синхронізація з Mini App на {days} днів."
         label = f"ЇжLab Преміум ({days}д)"
 
     payload = json.dumps({"telegram_id": telegram_id, "days": days, "stars": stars_price})
@@ -624,7 +723,7 @@ def handle_pending_input_or_text(message: types.Message) -> None:
 
 
 # ==============================================================================
-# Вбудований стабільний Mini App HTML + API (без 'Cannot set properties of null')
+# Вбудований Mini App HTML + API (динамічні магазини + Google Maps для інших країн)
 # ==============================================================================
 MINI_APP_HTML = """<!DOCTYPE html>
 <html lang="uk">
@@ -671,7 +770,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       background: #fff;
       color: #1c2026;
     }
-    button {
+    button, .store-link {
       padding: 10px 14px;
       border-radius: 10px;
       border: none;
@@ -680,11 +779,14 @@ MINI_APP_HTML = """<!DOCTYPE html>
       font-weight: 700;
       font-size: 13px;
       cursor: pointer;
+      text-decoration: none;
+      display: inline-block;
     }
-    button.sec { background: #eceff3; color: #1c2026; }
+    button.sec, .store-link.sec { background: #eceff3; color: #1c2026; }
     button.active-lang { background: #1c2026; color: #fff; }
     .info-line { margin: 5px 0; font-size: 14px; }
-    .status-box { font-size: 13px; color: #4b5563; margin-top: 4px; }
+    .status-box { font-size: 13px; color: #4b5563; margin-bottom: 6px; }
+    .muted { font-size: 13px; color: #5b6370; line-height: 1.4; }
   </style>
 </head>
 <body>
@@ -714,17 +816,36 @@ MINI_APP_HTML = """<!DOCTYPE html>
       </div>
       <div class="col">
         <label for="inp-city">Змінити місто / Change City</label>
-        <input id="inp-city" type="text" placeholder="Нове місто" />
+        <input id="inp-city" type="text" placeholder="Київ, Варшава, Берлін..." />
       </div>
     </div>
     <div class="row">
-      <button onclick="saveProfile()">💾 Зберегти ім'я та місто</button>
-      <button class="sec" onclick="refreshAccount()">🔄 Оновити дані акаунту</button>
+      <button onclick="saveProfile()">💾 Зберегти профіль</button>
+      <button class="sec" onclick="refreshAccount()">🔄 Оновити</button>
     </div>
   </div>
 
   <div class="card">
-    <div style="font-weight:700; margin-bottom:6px;">💎 ЇжLab Преміум (Telegram Stars)</div>
+    <div style="font-weight:700; margin-bottom:4px;">🛒 Де купити продукти (<span id="stores-city-title">—</span>)</div>
+    <div id="stores-hint" class="muted" style="margin-bottom:8px;">
+      Знаходить продуктові магазини, супермаркети та ринки на карті вашого міста.
+    </div>
+    <div class="row" style="margin-bottom:8px;">
+      <div class="col">
+        <input id="inp-product" type="text" placeholder="Що купити? (напр. куряче філе, помідори...)" />
+      </div>
+      <button class="sec" onclick="searchStoresForProduct()">🔍 Знайти поруч</button>
+    </div>
+    <div id="stores-list" class="row"></div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:700; margin-bottom:4px;">💎 ЇжLab Преміум (Telegram Stars)</div>
+    <div class="muted" style="margin-bottom:8px;">
+      • Безлімітні рецепти та точний розрахунок КБЖВ<br/>
+      • Профілі аерогрилів та адаптація приготування<br/>
+      • Пошук продуктових магазинів, супермаркетів і ринків на карті вашого міста (включно з Google Картами за кордоном)
+    </div>
     <div class="row">
       <button class="sec" onclick="requestInvoice('30')">⭐ 30 днів — 150 Stars</button>
       <button onclick="requestInvoice('365')">👑 1 рік (365 днів) — 1299 Stars</button>
@@ -765,7 +886,33 @@ MINI_APP_HTML = """<!DOCTYPE html>
       });
     }
 
-    function renderProfile(user) {
+    function renderStores(storesPayload) {
+      const box = document.getElementById("stores-list");
+      const hint = document.getElementById("stores-hint");
+      if (!box || !storesPayload) return;
+
+      setTxt("stores-city-title", storesPayload.city || "—");
+      if (hint) {
+        if (storesPayload.is_ukraine) {
+          hint.textContent = "Продуктові мережі та ринки на карті вашого міста в Україні:";
+        } else {
+          hint.textContent = `Місто за межами України (${storesPayload.city}) — підтягнуто Google Карти з найближчими супермаркетами, продуктовими магазинами та ринками:`;
+        }
+      }
+
+      box.innerHTML = "";
+      (storesPayload.stores || []).forEach(st => {
+        const a = document.createElement("a");
+        a.className = "store-link sec";
+        a.href = st.url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = st.name;
+        box.appendChild(a);
+      });
+    }
+
+    function renderProfile(user, storesPayload) {
       if (!user) return;
       setTxt("val-id", user.telegram_id ?? "—");
       setTxt("val-name", user.name ?? "—");
@@ -776,8 +923,10 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
       const nameInp = document.getElementById("inp-name");
       const cityInp = document.getElementById("inp-city");
-      if (nameInp && !nameInp.value) nameInp.value = user.custom_name || user.name || "";
-      if (cityInp && !cityInp.value) cityInp.value = user.city || "";
+      if (nameInp) nameInp.value = user.custom_name || user.name || "";
+      if (cityInp) cityInp.value = user.city || "";
+
+      if (storesPayload) renderStores(storesPayload);
       setTxt("status-text", "✅ Синхронізовано з ботом");
     }
 
@@ -813,7 +962,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       try {
         const data = await callApi("/api/user/profile", "GET", null);
         if (data && data.ok && data.user) {
-          renderProfile(data.user);
+          renderProfile(data.user, data.city_stores);
         } else {
           setTxt("status-text", (data && data.error) || "Не вдалося завантажити профіль");
         }
@@ -831,8 +980,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
       try {
         const data = await callApi("/api/user/profile", "POST", payload);
         if (data && data.ok && data.user) {
-          renderProfile(data.user);
-          setTxt("status-text", "✅ Профіль збережено");
+          renderProfile(data.user, data.city_stores);
+          setTxt("status-text", "✅ Профіль та місто збережено");
         } else {
           setTxt("status-text", (data && data.error) || "Помилка збереження");
         }
@@ -841,12 +990,26 @@ MINI_APP_HTML = """<!DOCTYPE html>
       }
     }
 
+    async function searchStoresForProduct() {
+      const prodEl = document.getElementById("inp-product");
+      const q = prodEl ? prodEl.value.trim() : "";
+      try {
+        const url = "/api/stores" + (q ? ("?q=" + encodeURIComponent(q)) : "");
+        const data = await callApi(url, "GET", null);
+        if (data && data.ok && data.city_stores) {
+          renderStores(data.city_stores);
+        }
+      } catch (e) {
+        setTxt("status-text", "Помилка пошуку магазинів");
+      }
+    }
+
     async function changeLang(lang) {
       markActiveLang(lang);
       try {
         const data = await callApi("/api/user/lang", "POST", { lang });
         if (data && data.ok && data.user) {
-          renderProfile(data.user);
+          renderProfile(data.user, data.city_stores);
           setTxt("status-text", `✅ Мову змінено на ${lang.toUpperCase()} та синхронізовано`);
         }
       } catch (e) {
@@ -888,6 +1051,18 @@ def serve_miniapp():
     return Response(MINI_APP_HTML, mimetype="text/html; charset=utf-8")
 
 
+@app.route("/api/stores", methods=["GET"])
+def api_stores():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    product_q = request.args.get("q", "").strip()
+    return jsonify({
+        "ok": True,
+        "city_stores": build_city_stores(user["city"], product_query=product_q),
+    })
+
+
 @app.route("/api/bootstrap", methods=["GET"])
 def api_bootstrap():
     user, err = extract_authed_user()
@@ -914,6 +1089,7 @@ def api_get_profile():
         return err
     return jsonify({
         "ok": True,
+        "city_stores": build_city_stores(user["city"]),
         "user": {
             "telegram_id": user["telegram_id"],
             "name": user["display_name"],

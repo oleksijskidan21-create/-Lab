@@ -1,0 +1,1793 @@
+import hashlib
+import hmac
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qsl, quote
+
+from flask import Flask, Response, jsonify, request
+import requests
+import telebot
+from telebot import types
+
+# ==============================================================================
+# Конфігурація ЇжLab (Railway Env Variables + Bot + Mini App + API)
+# ==============================================================================
+BOT_TOKEN = os.getenv("TOKEN") or os.getenv("BOT_TOKEN") or "YOUR_BOT_TOKEN_HERE"
+WEBAPP_BASE_URL = (os.getenv("WEBAPP_URL") or "https://lab-production-6e012614.up.railway.app").rstrip("/")
+WEBAPP_FULL_URL = WEBAPP_BASE_URL if WEBAPP_BASE_URL.endswith("/webapp") else f"{WEBAPP_BASE_URL}/webapp"
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DB_PATH = os.getenv("DB_PATH", "/data/ijlab.db" if os.path.exists("/data") else "ijlab.db")
+
+ADMIN_IDS = set()
+for raw_id in (os.getenv("ADMIN_ID", "") + "," + os.getenv("PREMIUM_RESTORE_IDS", "")).split(","):
+    clean_id = raw_id.strip()
+    if clean_id.isdigit():
+        ADMIN_IDS.add(int(clean_id))
+
+PRICE_30_DAYS_STARS = 150
+PRICE_365_DAYS_STARS = 1299
+FREE_WEEKLY_LIMIT = 10
+
+DEFAULT_LANG = "uk"
+DEFAULT_CITY = "Запоріжжя"
+
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+app = Flask(__name__)
+
+# Кеш останніх згенерованих рецептів у пам'яті для швидких inline-кнопок
+RECIPE_CACHE: Dict[str, Dict[str, Any]] = {}
+
+# Відомі міста та маркери України (UA / RU / EN)
+UKRAINE_MARKERS = {
+    "україна", "украина", "ukraine", "ua",
+    "київ", "киев", "kyiv", "kiev",
+    "харків", "харьков", "kharkiv", "kharkov",
+    "одеса", "одесса", "odesa", "odessa",
+    "дніпро", "днепр", "днепропетровск", "dnipro",
+    "запоріжжя", "запорожье", "zaporizhzhia", "zaporozhye",
+    "львів", "львов", "lviv", "lvov",
+    "кривий ріг", "кривой рог", "kryvyi rih",
+    "миколаїв", "николаев", "mykolaiv", "nikolaev",
+    "вінниця", "винница", "vinnytsia",
+    "херсон", "kherson",
+    "полтава", "poltava",
+    "чернігів", "чернигов", "chernihiv",
+    "черкаси", "черкассы", "cherkasy",
+    "житомир", "zhytomyr",
+    "суми", "суммы", "сумы", "sumy",
+    "хмельницький", "хмельницкий", "khmelnytskyi",
+    "чернівці", "черновцы", "chernivtsi",
+    "рівне", "ровно", "rivne",
+    "івано-франківськ", "ивано-франковск", "ivano-frankivsk",
+    "тернопіль", "тернополь", "ternopil",
+    "луцьк", "луцк", "lutsk",
+    "біла церква", "белая церковь", "bila tserkva",
+    "краматорськ", "краматорск", "kramatorsk",
+    "мелітополь", "мелитополь", "melitopol",
+    "ужгород", "uzhhorod",
+    "кропивницький", "кропивницкий", "kropyvnytskyi",
+    "кременчук", "кременчуг", "kremenchuk",
+    "бровари", "бровары", "brovary",
+    "ірпінь", "ирпень", "irpin",
+    "буча", "bucha",
+    "кам'янське", "каменское", "kamianske",
+    "нікополь", "никополь", "nikopol",
+    "павлоград", "pavlohrad",
+    "бердянськ", "бердянск", "berdiansk",
+    "маріуполь", "мариуполь", "mariupol",
+    "мукачево", "mukachevo",
+    "коломия", "коломыя", "kolomyia",
+    "умань", "uman",
+    "конотоп", "konotop",
+    "шостка", "shostka",
+    "олександрія", "александрия", "oleksandriia",
+}
+
+
+def is_ukraine_city(city: str) -> bool:
+    clean = (city or "").strip().lower()
+    if not clean:
+        return True
+    parts = [p.strip() for p in clean.replace("(", ",").replace(")", ",").split(",") if p.strip()]
+    for part in parts:
+        if part in UKRAINE_MARKERS:
+            return True
+    for marker in UKRAINE_MARKERS:
+        if len(marker) >= 4 and marker in clean:
+            return True
+    return False
+
+
+# ==============================================================================
+# База даних (SQLite з надійним збереженням)
+# ==============================================================================
+def get_conn() -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                telegram_id INTEGER PRIMARY KEY,
+                tg_first_name TEXT DEFAULT '',
+                custom_name TEXT DEFAULT '',
+                city TEXT DEFAULT 'Запоріжжя',
+                lang TEXT DEFAULT 'uk',
+                premium_until INTEGER DEFAULT 0,
+                weekly_recipes_used INTEGER DEFAULT 0,
+                week_start INTEGER DEFAULT 0,
+                pending_action TEXT DEFAULT NULL,
+                updated_at INTEGER DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS recipes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recipe_uid TEXT UNIQUE,
+                telegram_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                servings INTEGER DEFAULT 2,
+                source_url TEXT DEFAULT '',
+                ingredients_json TEXT NOT NULL,
+                steps_json TEXT NOT NULL,
+                nutrition_json TEXT NOT NULL,
+                is_favorite INTEGER DEFAULT 0,
+                collection_name TEXT DEFAULT 'Улюблені',
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS airfryers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                model_name TEXT NOT NULL,
+                volume_l REAL DEFAULT 5.0,
+                power_w INTEGER DEFAULT 1700,
+                is_active INTEGER DEFAULT 1
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS star_payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                plan_days INTEGER NOT NULL,
+                stars_amount INTEGER NOT NULL,
+                telegram_payment_charge_id TEXT UNIQUE,
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.commit()
+
+
+def normalize_lang(raw_lang: Optional[str]) -> str:
+    if not raw_lang:
+        return DEFAULT_LANG
+    low = str(raw_lang).strip().lower()
+    if low in ("ua", "uk", "uk-ua", "українська"):
+        return "uk"
+    if low in ("en", "en-us", "en-gb", "english"):
+        return "en"
+    if low in ("ru", "ru-ru", "русский"):
+        return "ru"
+    return DEFAULT_LANG
+
+
+# ==============================================================================
+# Розумний підбір магазинів та Google Maps під будь-яке місто світу
+# ==============================================================================
+def build_city_stores(city: str, product_query: str = "") -> Dict[str, Any]:
+    clean_city = (city or DEFAULT_CITY).strip()
+    q_item = (product_query or "").strip()
+    ua = is_ukraine_city(clean_city)
+
+    if ua:
+        search_term = quote(q_item if q_item else clean_city)
+        maps_q = quote(f"{q_item} продуктовий магазин ринок {clean_city}".strip())
+        return {
+            "is_ukraine": True,
+            "city": clean_city,
+            "mode": "ukraine_chains_and_maps",
+            "stores": [
+                {"name": "Сільпо", "url": f"https://silpo.ua/search?find={search_term}"},
+                {"name": "VARUS", "url": f"https://varus.ua/search?q={search_term}"},
+                {"name": "АТБ", "url": f"https://www.atbmarket.com/sch?query={search_term}"},
+                {"name": "🗺 Google Карти (магазини та ринки)", "url": f"https://www.google.com/maps/search/{maps_q}"},
+            ],
+        }
+
+    maps_supermarkets = quote(f"supermarket grocery store in {clean_city}")
+    maps_markets = quote(f"food market farmers market in {clean_city}")
+    stores = [
+        {
+            "name": f"🗺 Google Maps: Супермаркети ({clean_city})",
+            "url": f"https://www.google.com/maps/search/{maps_supermarkets}",
+        },
+        {
+            "name": f"🥬 Google Maps: Ринки та лавки ({clean_city})",
+            "url": f"https://www.google.com/maps/search/{maps_markets}",
+        },
+    ]
+    if q_item:
+        maps_product = quote(f"{q_item} grocery store in {clean_city}")
+        stores.insert(
+            0,
+            {
+                "name": f"🛒 Купити «{q_item}» поруч ({clean_city})",
+                "url": f"https://www.google.com/maps/search/{maps_product}",
+            },
+        )
+
+    return {
+        "is_ukraine": False,
+        "city": clean_city,
+        "mode": "google_maps_global",
+        "stores": stores,
+    }
+
+
+def format_ingredient_store_links_html(ingredient_name: str, city: str) -> str:
+    clean_city = (city or DEFAULT_CITY).strip()
+    clean_ing = re.sub(r"\s+", " ", ingredient_name).strip()
+    if is_ukraine_city(clean_city):
+        q = quote(clean_ing)
+        return (
+            f'↳ <a href="https://silpo.ua/search?find={q}">Сільпо</a> · '
+            f'<a href="https://varus.ua/search?q={q}">VARUS</a> · '
+            f'<a href="https://www.atbmarket.com/sch?query={q}">АТБ</a> · '
+            f'<a href="https://www.google.com/maps/search/{quote(clean_ing + " " + clean_city)}">Google Карти</a>'
+        )
+    q_maps = quote(f"{clean_ing} grocery store in {clean_city}")
+    q_market = quote(f"{clean_ing} market in {clean_city}")
+    return (
+        f'↳ <a href="https://www.google.com/maps/search/{q_maps}">🗺 Google Maps (магазини)</a> · '
+        f'<a href="https://www.google.com/maps/search/{q_market}">🥬 Ринки поруч</a>'
+    )
+
+
+# ==============================================================================
+# Робота з користувачами та преміум-статусом
+# ==============================================================================
+def get_or_create_user(telegram_id: int, tg_first_name: str = "", tg_lang: Optional[str] = None) -> Dict[str, Any]:
+    now = int(time.time())
+    norm_lang = normalize_lang(tg_lang)
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
+        if not row:
+            default_prem = now + 3650 * 86400 if telegram_id in ADMIN_IDS else 0
+            conn.execute(
+                """
+                INSERT INTO users (
+                    telegram_id, tg_first_name, custom_name, city, lang,
+                    premium_until, weekly_recipes_used, week_start, pending_action, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL, ?)
+                """,
+                (telegram_id, tg_first_name or "", "", DEFAULT_CITY, norm_lang, default_prem, now, now),
+            )
+            conn.execute(
+                "INSERT INTO airfryers (telegram_id, model_name, volume_l, power_w, is_active) VALUES (?, ?, ?, ?, 1)",
+                (telegram_id, "Philips Airfryer XL (6.2 L)", 6.2, 2000),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
+        else:
+            if tg_first_name and tg_first_name != row["tg_first_name"]:
+                conn.execute(
+                    "UPDATE users SET tg_first_name = ?, updated_at = ? WHERE telegram_id = ?",
+                    (tg_first_name, now, telegram_id),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
+
+        data = dict(row)
+        display_name = (
+            (data.get("custom_name") or "").strip()
+            or (data.get("tg_first_name") or "").strip()
+            or f"User {telegram_id}"
+        )
+        is_premium = int(data.get("premium_until") or 0) > now or telegram_id in ADMIN_IDS
+        data["display_name"] = display_name
+        data["is_premium"] = is_premium
+        data["plan_label"] = "Преміум" if is_premium else "Базовий"
+        data["premium_until_iso"] = (
+            datetime.fromtimestamp(int(data["premium_until"]), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            if int(data.get("premium_until") or 0) > now
+            else ("Назавжди" if telegram_id in ADMIN_IDS else None)
+        )
+        return data
+
+
+def update_user_fields(telegram_id: int, **fields: Any) -> Dict[str, Any]:
+    allowed = {"custom_name", "city", "lang", "premium_until", "weekly_recipes_used", "week_start", "pending_action"}
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        return get_or_create_user(telegram_id)
+    updates["updated_at"] = int(time.time())
+    set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+    params = list(updates.values()) + [telegram_id]
+    with get_conn() as conn:
+        conn.execute(f"UPDATE users SET {set_clause} WHERE telegram_id = ?", params)
+        conn.commit()
+    return get_or_create_user(telegram_id)
+
+
+def activate_premium(telegram_id: int, days: int, stars_amount: int, charge_id: str) -> Dict[str, Any]:
+    now = int(time.time())
+    user = get_or_create_user(telegram_id)
+    current_until = max(int(user.get("premium_until") or 0), now)
+    new_until = current_until + days * 86400
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO star_payments (telegram_id, plan_days, stars_amount, telegram_payment_charge_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (telegram_id, days, stars_amount, charge_id, now),
+        )
+        conn.commit()
+    return update_user_fields(telegram_id, premium_until=new_until)
+
+
+# ==============================================================================
+# Генерація рецептів (Gemini API + розумний парсер посилань і запитів)
+# ==============================================================================
+def extract_first_url(text: str) -> str:
+    match = re.search(r"https?://[^\s]+", text or "")
+    return match.group(0).strip() if match else ""
+
+
+def generate_recipe_structured(prompt_text: str, lang: str = "uk") -> Dict[str, Any]:
+    source_url = extract_first_url(prompt_text)
+    lang_name = {"uk": "Ukrainian", "ru": "Russian", "en": "English"}.get(lang, "Ukrainian")
+
+    if GEMINI_API_KEY:
+        try:
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+            sys_prompt = (
+                f"You are a culinary AI assistant for ЇжLab. Respond strictly in {lang_name}. "
+                f"Return ONLY valid JSON with keys: "
+                f'"title" (string), "servings" (int), '
+                f'"ingredients" (list of {{"name": string, "amount": string}}), '
+                f'"steps" (list of strings), '
+                f'"nutrition_per_serving" ({{"kcal": float, "weight_g": int, "p": float, "f": float, "c": float}}), '
+                f'"nutrition_per_100g" ({{"kcal": float, "p": float, "f": float, "c": float}}), '
+                f'"airfryer_tip" (string with temp in C and minutes).'
+            )
+            payload = {
+                "contents": [
+                    {"parts": [{"text": f"{sys_prompt}\n\nUser request or link: {prompt_text}"}]}
+                ],
+                "generationConfig": {"responseMimeType": "application/json"},
+            }
+            resp = requests.post(endpoint, json=payload, timeout=25)
+            if resp.ok:
+                raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                parsed = json.loads(raw_text)
+                parsed["source_url"] = source_url
+                return parsed
+        except Exception:
+            pass
+
+    clean_title = prompt_text.replace(source_url, "").strip() or (
+        "Страва за посиланням" if lang == "uk" else ("Блюдо по ссылке" if lang == "ru" else "Recipe from link")
+    )
+    if lang == "en":
+        return {
+            "title": clean_title[:70],
+            "servings": 2,
+            "source_url": source_url,
+            "ingredients": [
+                {"name": "Chicken breast, sliced", "amount": "300 g"},
+                {"name": "Olive oil", "amount": "15 ml"},
+                {"name": "Garlic, minced", "amount": "10 g"},
+                {"name": "Sweet bell pepper", "amount": "150 g"},
+                {"name": "Soy sauce", "amount": "20 ml"},
+            ],
+            "steps": [
+                "Slice the chicken breast and bell pepper into even strips.",
+                "Marinate with soy sauce, minced garlic, and olive oil for 10 minutes.",
+                "Cook in a pan over high heat for 7–9 minutes until golden brown, or air-fry at 190°C for 12 minutes.",
+            ],
+            "nutrition_per_serving": {"kcal": 310, "weight_g": 240, "p": 34.0, "f": 11.5, "c": 9.0},
+            "nutrition_per_100g": {"kcal": 129, "p": 14.2, "f": 4.8, "c": 3.8},
+            "airfryer_tip": "190°C for 12 minutes, shake the basket halfway through.",
+        }
+    if lang == "ru":
+        return {
+            "title": clean_title[:70],
+            "servings": 2,
+            "source_url": source_url,
+            "ingredients": [
+                {"name": "Куриное филе", "amount": "300 г"},
+                {"name": "Оливковое масло", "amount": "15 мл"},
+                {"name": "Чеснок", "amount": "10 г"},
+                {"name": "Сладкий перец", "amount": "150 г"},
+                {"name": "Соевый соус", "amount": "20 мл"},
+            ],
+            "steps": [
+                "Нарежьте куриное филе и сладкий перец ровными полосками.",
+                "Замаринуйте в соевом соусе, измельчённом чесноке и оливковом масле на 10 минут.",
+                "Обжарьте на сковороде 7–9 минут до румяной корочки или запеките в аэрогриле при 190°C 12 минут.",
+            ],
+            "nutrition_per_serving": {"kcal": 310, "weight_g": 240, "p": 34.0, "f": 11.5, "c": 9.0},
+            "nutrition_per_100g": {"kcal": 129, "p": 14.2, "f": 4.8, "c": 3.8},
+            "airfryer_tip": "190°C на 12 минут, встряхните корзину на 6-й минуте.",
+        }
+    return {
+        "title": clean_title[:70],
+        "servings": 2,
+        "source_url": source_url,
+        "ingredients": [
+            {"name": "Куряче філе", "amount": "300 г"},
+            {"name": "Оливкова олія", "amount": "15 мл"},
+            {"name": "Часник", "amount": "10 г"},
+            {"name": "Солодкий перець", "amount": "150 г"},
+            {"name": "Соєвий соус", "amount": "20 мл"},
+        ],
+        "steps": [
+            "Наріжте куряче філе та солодкий перець рівними смужками.",
+            "Замаринуйте у соєвому соусі, подрібненому часнику та оливковій олії на 10 хвилин.",
+            "Обсмажте на пательні 7–9 хвилин до золотистої скоринки або запечіть в аерогрилі при 190°C 12 хвилин.",
+        ],
+        "nutrition_per_serving": {"kcal": 310, "weight_g": 240, "p": 34.0, "f": 11.5, "c": 9.0},
+        "nutrition_per_100g": {"kcal": 129, "p": 14.2, "f": 4.8, "c": 3.8},
+        "airfryer_tip": "190°C на 12 хвилин, струсіть кошик на 6-й хвилині.",
+    }
+
+
+def save_recipe_for_user(telegram_id: int, recipe: Dict[str, Any], is_favorite: int = 0) -> str:
+    recipe_uid = f"r_{telegram_id}_{int(time.time() * 1000)}"
+    RECIPE_CACHE[recipe_uid] = recipe
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO recipes (
+                recipe_uid, telegram_id, title, servings, source_url,
+                ingredients_json, steps_json, nutrition_json, is_favorite, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                recipe_uid,
+                telegram_id,
+                recipe.get("title", "Рецепт"),
+                int(recipe.get("servings") or 2),
+                recipe.get("source_url", ""),
+                json.dumps(recipe.get("ingredients", []), ensure_ascii=False),
+                json.dumps(recipe.get("steps", []), ensure_ascii=False),
+                json.dumps(
+                    {
+                        "per_serving": recipe.get("nutrition_per_serving", {}),
+                        "per_100g": recipe.get("nutrition_per_100g", {}),
+                        "airfryer_tip": recipe.get("airfryer_tip", ""),
+                    },
+                    ensure_ascii=False,
+                ),
+                is_favorite,
+                int(time.time()),
+            ),
+        )
+        conn.commit()
+    return recipe_uid
+
+
+def get_recipe_by_uid(recipe_uid: str) -> Optional[Dict[str, Any]]:
+    if recipe_uid in RECIPE_CACHE:
+        return RECIPE_CACHE[recipe_uid]
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM recipes WHERE recipe_uid = ?", (recipe_uid,)).fetchone()
+        if not row:
+            return None
+        nut = json.loads(row["nutrition_json"] or "{}")
+        rec = {
+            "recipe_uid": row["recipe_uid"],
+            "title": row["title"],
+            "servings": row["servings"],
+            "source_url": row["source_url"],
+            "ingredients": json.loads(row["ingredients_json"] or "[]"),
+            "steps": json.loads(row["steps_json"] or "[]"),
+            "nutrition_per_serving": nut.get("per_serving", {}),
+            "nutrition_per_100g": nut.get("per_100g", {}),
+            "airfryer_tip": nut.get("airfryer_tip", ""),
+        }
+        RECIPE_CACHE[recipe_uid] = rec
+        return rec
+
+
+def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
+    title = recipe.get("title", "Рецепт")
+    servings = recipe.get("servings", 2)
+    ings = recipe.get("ingredients", [])
+    steps = recipe.get("steps", [])
+    nps = recipe.get("nutrition_per_serving", {})
+    n100 = recipe.get("nutrition_per_100g", {})
+
+    ing_lines = "\n".join(f"• {i.get('name')} — {i.get('amount')}" for i in ings)
+    step_lines = "\n".join(f"{idx}. {st}" for idx, st in enumerate(steps, 1))
+
+    if lang == "en":
+        return (
+            f"🍳 <b>{title}</b> ({servings} serv.)\n\n"
+            f"<b>Ingredients:</b>\n{ing_lines}\n\n"
+            f"<b>Instructions:</b>\n{step_lines}\n\n"
+            f"🔥 <b>Nutrition per serving:</b> {nps.get('kcal', 300)} kcal (~{nps.get('weight_g', 250)} g) "
+            f"(🥩 P: {nps.get('p', 20)} g, 🧈 F: {nps.get('f', 10)} g, 🌾 C: {nps.get('c', 25)} g)\n"
+            f"⚖️ <b>Nutrition per 100 g:</b> {n100.get('kcal', 120)} kcal "
+            f"(🥩 P: {n100.get('p', 8)} g, 🧈 F: {n100.get('f', 4)} g, 🌾 C: {n100.get('c', 10)} g)"
+        )
+    if lang == "ru":
+        return (
+            f"🍳 <b>{title}</b> ({servings} порц.)\n\n"
+            f"<b>Ингредиенты:</b>\n{ing_lines}\n\n"
+            f"<b>Приготовление:</b>\n{step_lines}\n\n"
+            f"🔥 <b>КБЖУ на порцию:</b> {nps.get('kcal', 300)} ккал (~{nps.get('weight_g', 250)} г) "
+            f"(🥩 Б: {nps.get('p', 20)} г, 🧈 Ж: {nps.get('f', 10)} г, 🌾 У: {nps.get('c', 25)} г)\n"
+            f"⚖️ <b>КБЖУ на 100 г:</b> {n100.get('kcal', 120)} ккал "
+            f"(🥩 Б: {n100.get('p', 8)} г, 🧈 Ж: {n100.get('f', 4)} г, 🌾 У: {n100.get('c', 10)} г)"
+        )
+    return (
+        f"🍳 <b>{title}</b> ({servings} порц.)\n\n"
+        f"<b>Інгредієнти:</b>\n{ing_lines}\n\n"
+        f"<b>Приготування:</b>\n{step_lines}\n\n"
+        f"🔥 <b>КБЖВ на порцію:</b> {nps.get('kcal', 300)} ккал (~{nps.get('weight_g', 250)} г) "
+        f"(🥩 Б: {nps.get('p', 20)} г, 🧈 Ж: {nps.get('f', 10)} г, 🌾 В: {nps.get('c', 25)} г)\n"
+        f"⚖️ <b>КБЖВ на 100 г:</b> {n100.get('kcal', 120)} ккал "
+        f"(🥩 Б: {n100.get('p', 8)} г, 🧈 Ж: {n100.get('f', 4)} г, 🌾 В: {n100.get('c', 10)} г)"
+    )
+
+
+def recipe_actions_keyboard(recipe_uid: str, source_url: str, lang: str) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    if lang == "en":
+        kb.row(types.InlineKeyboardButton("⭐ Save to collection", callback_data=f"fav_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton("🛍 Shopping list (stores)", callback_data=f"shop_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton("🍟 Adapt for air fryer", callback_data=f"air_{recipe_uid}"))
+        if source_url:
+            kb.row(types.InlineKeyboardButton("🔗 Open source", url=source_url))
+    elif lang == "ru":
+        kb.row(types.InlineKeyboardButton("⭐ Добавить в избранное", callback_data=f"fav_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton("🛍 Список покупок (магазины)", callback_data=f"shop_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton("🍟 Оптимизировать для аэрогриля", callback_data=f"air_{recipe_uid}"))
+        if source_url:
+            kb.row(types.InlineKeyboardButton("🔗 Перейти на источник", url=source_url))
+    else:
+        kb.row(types.InlineKeyboardButton("⭐ Додати в улюблене", callback_data=f"fav_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton("🛍 Список покупок (магазини)", callback_data=f"shop_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton("🍟 Оптимізувати для аерогрилю", callback_data=f"air_{recipe_uid}"))
+        if source_url:
+            kb.row(types.InlineKeyboardButton("🔗 Перейти на джерело", url=source_url))
+    return kb
+
+
+# ==============================================================================
+# Перевірка Telegram initData (без кешування між профілями)
+# ==============================================================================
+def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: int = 86400) -> Optional[Dict[str, Any]]:
+    if not init_data or not bot_token or bot_token == "YOUR_BOT_TOKEN_HERE":
+        return None
+    parsed = dict(parse_qsl(init_data, keep_blank_values=True))
+    received_hash = parsed.pop("hash", None)
+    if not received_hash:
+        return None
+
+    try:
+        auth_date = int(parsed.get("auth_date", "0"))
+    except ValueError:
+        return None
+
+    if auth_date <= 0 or (int(time.time()) - auth_date) > max_age_seconds:
+        return None
+
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    if not hmac.compare_digest(computed_hash, received_hash):
+        return None
+
+    user_raw = parsed.get("user")
+    if not user_raw:
+        return None
+    try:
+        user_obj = json.loads(user_raw)
+    except json.JSONDecodeError:
+        return None
+
+    if not isinstance(user_obj, dict) or "id" not in user_obj:
+        return None
+
+    return {"user": user_obj, "auth_date": auth_date}
+
+
+def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple]]:
+    body = request.get_json(silent=True) or {} if request.is_json else {}
+    init_data = request.headers.get("X-Telegram-Init-Data", "").strip()
+    if not init_data:
+        init_data = request.args.get("initData", "").strip() or request.args.get("init_data", "").strip()
+    if not init_data and body:
+        init_data = str(body.get("initData") or body.get("init_data") or "").strip()
+
+    if init_data:
+        verified = verify_and_parse_init_data(init_data, BOT_TOKEN)
+        if verified:
+            tg_user = verified["user"]
+            tg_id = int(tg_user["id"])
+            first_name = str(tg_user.get("first_name") or "")
+            tg_lang = tg_user.get("language_code")
+            db_user = get_or_create_user(tg_id, tg_first_name=first_name, tg_lang=tg_lang)
+            return db_user, None
+
+    raw_uid = request.args.get("user_id") or body.get("user_id")
+    if raw_uid:
+        try:
+            uid = int(raw_uid)
+            if uid > 0:
+                return get_or_create_user(uid), None
+        except (TypeError, ValueError):
+            pass
+
+    return None, (jsonify({"ok": False, "error": "Відкрийте Mini App через Telegram"}), 401)
+
+
+# ==============================================================================
+# Клавіатури та тексти бота (включаючи кнопку ЇжLab App під полем вводу)
+# ==============================================================================
+LANG_LABELS = {
+    "uk": "Українська 🇺🇦",
+    "en": "English 🇬🇧",
+    "ru": "Русский 🇷🇺",
+}
+
+
+def main_menu_keyboard(lang: str) -> types.ReplyKeyboardMarkup:
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    webapp_btn = types.KeyboardButton("📱 ЇжLab App", web_app=types.WebAppInfo(url=WEBAPP_FULL_URL))
+    if lang == "en":
+        kb.row(webapp_btn)
+        kb.row("⭐ Favorite recipes", "📁 Collections")
+        kb.row("🍟 My air fryers", "👤 Profile / Name / City")
+        kb.row("💎 ЇжLab Premium", "🌐 Language / Мова")
+        kb.row("ℹ️ Help")
+    elif lang == "ru":
+        kb.row(webapp_btn)
+        kb.row("⭐ Избранные рецепты", "📁 Коллекции")
+        kb.row("🍟 Мои аэрогрили", "👤 Профиль / Имя / Город")
+        kb.row("💎 ЇжLab Премиум", "🌐 Язык / Language")
+        kb.row("ℹ️ Помощь")
+    else:
+        kb.row(webapp_btn)
+        kb.row("⭐ Улюблені рецепти", "📁 Колекції")
+        kb.row("🍟 Мої аерогрилі", "👤 Профіль / Ім'я / Місто")
+        kb.row("💎 ЇжLab Преміум", "🌐 Мова / Language")
+        kb.row("ℹ️ Допомога")
+    return kb
+
+
+def profile_edit_keyboard(lang: str) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    if lang == "en":
+        kb.row(
+            types.InlineKeyboardButton("✏️ Change Name", callback_data="edit_name"),
+            types.InlineKeyboardButton("🏙 Change City", callback_data="edit_city"),
+        )
+        kb.row(types.InlineKeyboardButton("❌ Cancel", callback_data="cancel_edit"))
+    elif lang == "ru":
+        kb.row(
+            types.InlineKeyboardButton("✏️ Изменить имя", callback_data="edit_name"),
+            types.InlineKeyboardButton("🏙 Изменить город", callback_data="edit_city"),
+        )
+        kb.row(types.InlineKeyboardButton("❌ Отмена", callback_data="cancel_edit"))
+    else:
+        kb.row(
+            types.InlineKeyboardButton("✏️ Змінити ім'я", callback_data="edit_name"),
+            types.InlineKeyboardButton("🏙 Змінити місто", callback_data="edit_city"),
+        )
+        kb.row(types.InlineKeyboardButton("❌ Скасувати", callback_data="cancel_edit"))
+    return kb
+
+
+def premium_keyboard(lang: str) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    if lang == "en":
+        kb.row(types.InlineKeyboardButton(f"⭐ 30 days ({PRICE_30_DAYS_STARS} Stars)", callback_data="buy_prem_30"))
+        kb.row(types.InlineKeyboardButton(f"👑 1 year / 365 days ({PRICE_365_DAYS_STARS} Stars)", callback_data="buy_prem_365"))
+    elif lang == "ru":
+        kb.row(types.InlineKeyboardButton(f"⭐ 30 дней ({PRICE_30_DAYS_STARS} Stars)", callback_data="buy_prem_30"))
+        kb.row(types.InlineKeyboardButton(f"👑 1 год / 365 дней ({PRICE_365_DAYS_STARS} Stars)", callback_data="buy_prem_365"))
+    else:
+        kb.row(types.InlineKeyboardButton(f"⭐ 30 днів ({PRICE_30_DAYS_STARS} Stars)", callback_data="buy_prem_30"))
+        kb.row(types.InlineKeyboardButton(f"👑 1 рік / 365 днів ({PRICE_365_DAYS_STARS} Stars)", callback_data="buy_prem_365"))
+    return kb
+
+
+def language_keyboard() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.row(
+        types.InlineKeyboardButton("🇺🇦 Українська", callback_data="set_lang_uk"),
+        types.InlineKeyboardButton("🇬🇧 English", callback_data="set_lang_en"),
+        types.InlineKeyboardButton("🇷🇺 Русский", callback_data="set_lang_ru"),
+    )
+    return kb
+
+
+def format_profile_text(user: Dict[str, Any]) -> str:
+    lang = user.get("lang", DEFAULT_LANG)
+    if lang == "en":
+        prem = f"Premium (until {user['premium_until_iso']})" if user.get("is_premium") else "Basic"
+        return (
+            f"👤 <b>Profile</b>\n"
+            f"ID: <code>{user['telegram_id']}</code>\n"
+            f"Name: <b>{user['display_name']}</b>\n"
+            f"City: <b>{user['city']}</b>\n"
+            f"Language: <b>{LANG_LABELS.get(lang, 'English 🇬🇧')}</b>\n"
+            f"Plan: <b>{prem}</b>\n\n"
+            f"Choose what you want to change:"
+        )
+    if lang == "ru":
+        prem = f"Премиум (до {user['premium_until_iso']})" if user.get("is_premium") else "Базовый"
+        return (
+            f"👤 <b>Профиль</b>\n"
+            f"ID: <code>{user['telegram_id']}</code>\n"
+            f"Имя: <b>{user['display_name']}</b>\n"
+            f"Город: <b>{user['city']}</b>\n"
+            f"Язык: <b>{LANG_LABELS.get(lang, 'Русский 🇷🇺')}</b>\n"
+            f"Тариф: <b>{prem}</b>\n\n"
+            f"Выберите, что хотите изменить:"
+        )
+    prem = f"Преміум (до {user['premium_until_iso']})" if user.get("is_premium") else "Базовий"
+    return (
+        f"👤 <b>Профіль</b>\n"
+        f"ID: <code>{user['telegram_id']}</code>\n"
+        f"Ім'я: <b>{user['display_name']}</b>\n"
+        f"Місто: <b>{user['city']}</b>\n"
+        f"Мова: <b>{LANG_LABELS.get(lang, 'Українська 🇺🇦')}</b>\n"
+        f"Тариф: <b>{prem}</b>\n\n"
+        f"Оберіть, що хочете змінити:"
+    )
+
+
+def format_premium_text(user: Dict[str, Any]) -> str:
+    lang = user.get("lang", DEFAULT_LANG)
+    if lang == "en":
+        return (
+            f"💎 <b>ЇжLab Premium</b> 🚀\n\n"
+            f"• ♾️ Unlimited recipes & calorie/macro breakdown\n"
+            f"• 🍟 Air fryer profiles & recipe adaptation\n"
+            f"• 🗺 Finds grocery stores, supermarkets & markets on the map of your city (including Google Maps worldwide)\n"
+            f"• 🔄 Full sync between bot & Mini App\n\n"
+            f"• 30 days — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
+            f"• 1 year (365 days) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
+        )
+    if lang == "ru":
+        return (
+            f"💎 <b>ЇжLab Премиум</b> 🚀\n\n"
+            f"• ♾️ Безлимитные рецепты и расчёт КБЖУ\n"
+            f"• 🍟 Профили аэрогрилей и адаптация рецептов\n"
+            f"• 🗺 Находит продуктовые магазины, супермаркеты и рынки на карте вашего города (через Google Карты по всему миру)\n"
+            f"• 🔄 Полная синхронизация бота и Mini App\n\n"
+            f"• 30 дней — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
+            f"• 1 год (365 дней) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
+        )
+    return (
+        f"💎 <b>ЇжLab Преміум</b> 🚀\n\n"
+        f"• ♾️ Безлімітні рецепти та розрахунок КБЖВ\n"
+        f"• 🍟 Профілі аерогрилів та адаптація рецептів\n"
+        f"• 🗺 Знаходить продуктові магазини, супермаркети та ринки на карті вашого міста (через Google Карти по всьому світу)\n"
+        f"• 🔄 Повна синхронізація бота та Mini App\n\n"
+        f"• 30 днів — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
+        f"• 1 рік (365 днів) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
+    )
+
+
+# ==============================================================================
+# Обробники Telegram Bot
+# ==============================================================================
+@bot.message_handler(commands=["start"])
+def handle_start(message: types.Message) -> None:
+    user = get_or_create_user(
+        message.from_user.id,
+        tg_first_name=message.from_user.first_name or "",
+        tg_lang=message.from_user.language_code,
+    )
+    update_user_fields(user["telegram_id"], pending_action=None)
+    lang = user["lang"]
+    text = {
+        "en": f"Welcome to <b>ЇжLab</b>, {user['display_name']}! 🍳\nSend a dish name or paste a recipe video/page link.",
+        "ru": f"Добро пожаловать в <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишите название блюда или вставьте ссылку на видео/рецепт.",
+        "uk": f"Вітаємо у <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишіть назву страви або вставте посилання на відео/рецепт.",
+    }[lang]
+    bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang))
+
+
+@bot.message_handler(commands=["grant_prem"])
+def handle_grant_prem(message: types.Message) -> None:
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.send_message(message.chat.id, "Використання: <code>/grant_prem 123456789 365</code>")
+        return
+    target_id = int(parts[1])
+    days = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 365
+    updated = activate_premium(target_id, days, 0, f"admin_grant_{int(time.time())}")
+    bot.send_message(
+        message.chat.id,
+        f"✅ Преміум на {days} дн. активовано для <code>{target_id}</code> (до {updated['premium_until_iso']}).",
+    )
+
+
+@bot.message_handler(func=lambda m: m.text in (
+    "⭐ Улюблені рецепти", "⭐ Favorite recipes", "⭐ Избранные рецепты"
+))
+def handle_favorites_menu(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM recipes WHERE telegram_id = ? AND is_favorite = 1 ORDER BY id DESC LIMIT 10",
+            (user["telegram_id"],),
+        ).fetchall()
+    if not rows:
+        bot.send_message(message.chat.id, "⭐ Поки що немає улюблених рецептів. Згенеруйте рецепт та натисніть «Додати в улюблене»!")
+        return
+    for r in rows:
+        rec = get_recipe_by_uid(r["recipe_uid"])
+        if rec:
+            bot.send_message(
+                message.chat.id,
+                format_recipe_message_html(rec, user["lang"]),
+                reply_markup=recipe_actions_keyboard(rec["recipe_uid"], rec.get("source_url", ""), user["lang"]),
+                disable_web_page_preview=True,
+            )
+
+
+@bot.message_handler(func=lambda m: m.text in (
+    "📁 Колекції", "📁 Collections", "📁 Коллекции"
+))
+def handle_collections_menu(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT collection_name, COUNT(*) as cnt FROM recipes WHERE telegram_id = ? GROUP BY collection_name",
+            (user["telegram_id"],),
+        ).fetchall()
+    if not rows:
+        bot.send_message(message.chat.id, "📁 Ваші колекції поки порожні. Надішліть будь-який рецепт або посилання!")
+        return
+    lines = "\n".join(f"• <b>{r['collection_name']}</b> — {r['cnt']} рец." for r in rows)
+    bot.send_message(message.chat.id, f"📁 <b>Ваші колекції рецептів:</b>\n\n{lines}")
+
+
+@bot.message_handler(func=lambda m: m.text in (
+    "🍟 Мої аерогрилі", "🍟 My air fryers", "🍟 Мои аэрогрили"
+))
+def handle_airfryers_menu(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM airfryers WHERE telegram_id = ?", (user["telegram_id"],)).fetchall()
+    lines = "\n".join(f"• <b>{r['model_name']}</b> ({r['volume_l']} L, {r['power_w']} W)" for r in rows)
+    bot.send_message(message.chat.id, f"🍟 <b>Ваші профілі аерогрилів:</b>\n\n{lines}")
+
+
+@bot.message_handler(func=lambda m: m.text in (
+    "👤 Профіль / Ім'я / Місто", "👤 Профіль / Місто",
+    "👤 Profile / Name / City", "👤 Профиль / Имя / Город"
+))
+def handle_profile_menu(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    update_user_fields(user["telegram_id"], pending_action=None)
+    bot.send_message(
+        message.chat.id,
+        format_profile_text(user),
+        reply_markup=profile_edit_keyboard(user["lang"]),
+    )
+
+
+@bot.message_handler(func=lambda m: m.text in (
+    "💎 ЇжLab Преміум", "💎 ЇжLab Premium", "💎 ЇжLab Премиум"
+))
+def handle_premium_menu(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    bot.send_message(
+        message.chat.id,
+        format_premium_text(user),
+        reply_markup=premium_keyboard(user["lang"]),
+    )
+
+
+@bot.message_handler(func=lambda m: m.text in (
+    "🌐 Мова / Language", "🌐 Language / Мова", "🌐 Язык / Language"
+))
+def handle_language_menu(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    prompt = {
+        "en": f"Current language: <b>{LANG_LABELS[user['lang']]}</b>. Choose a language (syncs with Mini App):",
+        "ru": f"Текущий язык: <b>{LANG_LABELS[user['lang']]}</b>. Выберите язык (синхронизируется с Mini App):",
+        "uk": f"Поточна мова: <b>{LANG_LABELS[user['lang']]}</b>. Оберіть мову (синхронізується з Mini App):",
+    }[user["lang"]]
+    bot.send_message(message.chat.id, prompt, reply_markup=language_keyboard())
+
+
+@bot.message_handler(func=lambda m: m.text in ("ℹ️ Допомога", "ℹ️ Help", "ℹ️ Помощь"))
+def handle_help_menu(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    lang = user["lang"]
+    help_text = {
+        "en": (
+            "ℹ️ <b>How ЇжLab works</b>\n\n"
+            "• Send any dish prompt or recipe link — get ingredients, steps, and exact calories/macros.\n"
+            "• Set your <b>City</b> in Profile (Ukraine or any city abroad).\n"
+            "• For Ukrainian cities, Shopping List shows local stores + Google Maps.\n"
+            "• For any city abroad (like New York), Shopping List automatically opens <b>Google Maps</b> with nearby stores and markets for every ingredient."
+        ),
+        "ru": (
+            "ℹ️ <b>Как работает ЇжLab</b>\n\n"
+            "• Отправьте название блюда или ссылку на рецепт — получите ингредиенты, шаги и расчёт КБЖУ.\n"
+            "• Укажите свой <b>Город</b> в Профиле (Украина или любой город за рубежом).\n"
+            "• Для городов Украины доступны локальные сети + Google Карты.\n"
+            "• Для зарубежных городов (например, New York) автоматически подтягиваются <b>Google Карты</b> с ближайшими магазинами и рынками под каждый ингредиент."
+        ),
+        "uk": (
+            "ℹ️ <b>Як працює ЇжLab</b>\n\n"
+            "• Надішліть назву страви або посилання на рецепт — отримайте інгредієнти, кроки та точний розрахунок КБЖВ.\n"
+            "• Вкажіть своє <b>Місто</b> у Профілі (Україна або будь-яке місто за кордоном).\n"
+            "• Для міст України доступні локальні мережі + Google Карти.\n"
+            "• Для закордонних міст (наприклад, New York) автоматично підтягуються <b>Google Карти</b> з найближчими магазинами та ринками під кожен інгредієнт."
+        ),
+    }[lang]
+    bot.send_message(message.chat.id, help_text, reply_markup=main_menu_keyboard(lang))
+
+
+# ==============================================================================
+# Callback-обробники кнопок під рецептом і в профілі
+# ==============================================================================
+@bot.callback_query_handler(func=lambda c: c.data.startswith(("fav_", "shop_", "air_")))
+def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
+    user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
+    lang = user["lang"]
+    action, recipe_uid = call.data.split("_", 1)
+    recipe = get_recipe_by_uid(recipe_uid)
+    if not recipe:
+        bot.answer_callback_query(call.id, "Рецепт не знайдено")
+        return
+
+    if action == "fav":
+        with get_conn() as conn:
+            conn.execute("UPDATE recipes SET is_favorite = 1 WHERE recipe_uid = ?", (recipe_uid,))
+            conn.commit()
+        bot.answer_callback_query(call.id, "⭐ Додано в улюблене!" if lang == "uk" else "⭐ Saved!")
+        return
+
+    if action == "air":
+        tip = recipe.get("airfryer_tip") or "190°C на 12–15 хвилин."
+        msg = {
+            "en": f"🍟 <b>Air Fryer Adaptation ({recipe['title']}):</b>\n{tip}",
+            "ru": f"🍟 <b>Адаптация для аэрогриля ({recipe['title']}):</b>\n{tip}",
+            "uk": f"🍟 <b>Оптимізація для аерогрилю ({recipe['title']}):</b>\n{tip}",
+        }[lang]
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id, msg)
+        return
+
+    if action == "shop":
+        city = user["city"]
+        ings = recipe.get("ingredients", [])
+        item_blocks = []
+        for ing in ings:
+            name = ing.get("name", "")
+            amount = ing.get("amount", "")
+            links_html = format_ingredient_store_links_html(name, city)
+            item_blocks.append(f"◻️ {name} — {amount}\n{links_html}")
+
+        city_stores_data = build_city_stores(city)
+        general_links = " · ".join(
+            f'<a href="{st["url"]}">{st["name"]}</a>' for st in city_stores_data["stores"]
+        )
+
+        if lang == "en":
+            header = f"🛍 <b>Shopping List — {recipe['title']} ({recipe['servings']} serv.):</b>\n📍 City: <b>{city}</b>\n\n"
+            footer = f"\n\n🔎 <b>Quick store & map search in {city}:</b>\n• {general_links}"
+        elif lang == "ru":
+            header = f"🛍 <b>Список покупок — {recipe['title']} ({recipe['servings']} порц.):</b>\n📍 Город: <b>{city}</b>\n\n"
+            footer = f"\n\n🔎 <b>Быстрый поиск магазинов и рынков ({city}):</b>\n• {general_links}"
+        else:
+            header = f"🛍 <b>Список покупок — {recipe['title']} ({recipe['servings']} порц.):</b>\n📍 Місто: <b>{city}</b>\n\n"
+            footer = f"\n\n🔎 <b>Швидкий пошук магазинів і ринків ({city}):</b>\n• {general_links}"
+
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            call.message.chat.id,
+            header + "\n".join(item_blocks) + footer,
+            disable_web_page_preview=True,
+        )
+
+
+@bot.callback_query_handler(func=lambda c: c.data in ("edit_name", "edit_city", "cancel_edit"))
+def handle_profile_callbacks(call: types.CallbackQuery) -> None:
+    user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
+    lang = user["lang"]
+    if call.data == "cancel_edit":
+        update_user_fields(user["telegram_id"], pending_action=None)
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id, "✅ Скасовано." if lang == "uk" else "✅ Cancelled.")
+        return
+
+    if call.data == "edit_name":
+        update_user_fields(user["telegram_id"], pending_action="awaiting_name")
+        msg = {
+            "en": "✍️ Send your new <b>Name</b>:",
+            "ru": "✍️ Отправьте новое <b>Имя</b>:",
+            "uk": "✍️ Надішліть нове <b>Ім'я</b>:",
+        }[lang]
+    else:
+        update_user_fields(user["telegram_id"], pending_action="awaiting_city")
+        msg = {
+            "en": "🏙 Send your new <b>City</b> (e.g., Kyiv, New York, Warsaw):",
+            "ru": "🏙 Отправьте новый <b>Город</b> (например: Киев, New York, Варшава):",
+            "uk": "🏙 Надішліть нову назву <b>Міста</b> (наприклад: Київ, New York, Варшава):",
+        }[lang]
+
+    bot.answer_callback_query(call.id)
+    bot.send_message(call.message.chat.id, msg)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("set_lang_"))
+def handle_set_lang_callback(call: types.CallbackQuery) -> None:
+    chosen = normalize_lang(call.data.replace("set_lang_", "", 1))
+    update_user_fields(call.from_user.id, lang=chosen)
+    bot.answer_callback_query(call.id, text="OK")
+    done_text = {
+        "en": f"✅ Language updated to <b>{LANG_LABELS['en']}</b> and synced with Mini App.",
+        "ru": f"✅ Язык обновлён на <b>{LANG_LABELS['ru']}</b> и синхронизирован с Mini App.",
+        "uk": f"✅ Мову оновлено на <b>{LANG_LABELS['uk']}</b> та синхронізовано з Mini App.",
+    }[chosen]
+    bot.send_message(call.message.chat.id, done_text, reply_markup=main_menu_keyboard(chosen))
+
+
+def send_stars_invoice(chat_id: int, telegram_id: int, days: int, stars_price: int, lang: str) -> None:
+    if lang == "en":
+        title = f"ЇжLab Premium ({days} days)"
+        desc = f"Unlimited recipes, air fryer profiles, city map grocery finder & Mini App sync for {days} days."
+        label = f"ЇжLab Premium ({days}d)"
+    elif lang == "ru":
+        title = f"ЇжLab Премиум ({days} дней)"
+        desc = f"Безлимитные рецепты, профили аэрогрилей, поиск магазинов и рынков на карте города и синхронизация с Mini App на {days} дней."
+        label = f"ЇжLab Премиум ({days}д)"
+    else:
+        title = f"ЇжLab Преміум ({days} днів)"
+        desc = f"Безлімітні рецепти, профілі аерогрилів, пошук магазинів і ринків на карті міста та синхронізація з Mini App на {days} днів."
+        label = f"ЇжLab Преміум ({days}д)"
+
+    payload = json.dumps({"telegram_id": telegram_id, "days": days, "stars": stars_price})
+    bot.send_invoice(
+        chat_id=chat_id,
+        title=title,
+        description=desc,
+        invoice_payload=payload,
+        provider_token="",
+        currency="XTR",
+        prices=[types.LabeledPrice(label=label, amount=stars_price)],
+    )
+
+
+@bot.callback_query_handler(func=lambda c: c.data in ("buy_prem_30", "buy_prem_365"))
+def handle_buy_prem_callback(call: types.CallbackQuery) -> None:
+    user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
+    bot.answer_callback_query(call.id)
+    if call.data == "buy_prem_365":
+        send_stars_invoice(call.message.chat.id, user["telegram_id"], 365, PRICE_365_DAYS_STARS, user["lang"])
+    else:
+        send_stars_invoice(call.message.chat.id, user["telegram_id"], 30, PRICE_30_DAYS_STARS, user["lang"])
+
+
+@bot.pre_checkout_query_handler(func=lambda query: True)
+def handle_pre_checkout(pre_checkout_query: types.PreCheckoutQuery) -> None:
+    bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+
+
+@bot.message_handler(content_types=["successful_payment"])
+def handle_successful_payment(message: types.Message) -> None:
+    sp = message.successful_payment
+    try:
+        payload = json.loads(sp.invoice_payload or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+
+    days = int(payload.get("days") or (365 if sp.total_amount >= PRICE_365_DAYS_STARS else 30))
+    user = activate_premium(
+        telegram_id=message.from_user.id,
+        days=days,
+        stars_amount=int(sp.total_amount),
+        charge_id=sp.telegram_payment_charge_id,
+    )
+    lang = user["lang"]
+    text = {
+        "en": f"🎉 <b>ЇжLab Premium activated for {days} days!</b> Active until <b>{user['premium_until_iso']}</b>.",
+        "ru": f"🎉 <b>ЇжLab Премиум активирован на {days} дней!</b> Активен до <b>{user['premium_until_iso']}</b>.",
+        "uk": f"🎉 <b>ЇжLab Преміум активовано на {days} днів!</b> Діє до <b>{user['premium_until_iso']}</b>.",
+    }[lang]
+    bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang))
+
+
+@bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
+def handle_pending_input_or_recipe(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    pending = user.get("pending_action")
+    text_val = (message.text or "").strip()
+    lang = user["lang"]
+
+    if pending == "awaiting_name":
+        clean_name = text_val[:60].strip()
+        if not clean_name:
+            bot.send_message(message.chat.id, "❌ Ім'я не може бути порожнім.")
+            return
+        updated = update_user_fields(user["telegram_id"], custom_name=clean_name, pending_action=None)
+        reply = {
+            "en": f"✅ Name updated: <b>{updated['display_name']}</b>",
+            "ru": f"✅ Имя обновлено: <b>{updated['display_name']}</b>",
+            "uk": f"✅ Ім'я оновлено: <b>{updated['display_name']}</b>",
+        }[lang]
+        bot.send_message(message.chat.id, reply, reply_markup=main_menu_keyboard(lang))
+        return
+
+    if pending == "awaiting_city":
+        clean_city = text_val[:80].strip()
+        if not clean_city:
+            bot.send_message(message.chat.id, "❌ Назва міста не може бути порожньою.")
+            return
+        updated = update_user_fields(user["telegram_id"], city=clean_city, pending_action=None)
+        reply = {
+            "en": f"✅ City updated: <b>{updated['city']}</b>",
+            "ru": f"✅ Город обновлён: <b>{updated['city']}</b>",
+            "uk": f"✅ Місто оновлено: <b>{updated['city']}</b>",
+        }[lang]
+        bot.send_message(message.chat.id, reply, reply_markup=main_menu_keyboard(lang))
+        return
+
+    wait_msg = {
+        "en": "⏳ Generating recipe & macros...",
+        "ru": "⏳ Генерирую рецепт и расчёт КБЖУ...",
+        "uk": "⏳ Генерую рецепт та розрахунок КБЖВ...",
+    }[lang]
+    bot.send_message(message.chat.id, wait_msg, reply_markup=main_menu_keyboard(lang))
+
+    recipe = generate_recipe_structured(text_val, lang=lang)
+    recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
+    bot.send_message(
+        message.chat.id,
+        format_recipe_message_html(recipe, lang),
+        reply_markup=recipe_actions_keyboard(recipe_uid, recipe.get("source_url", ""), lang),
+        disable_web_page_preview=True,
+    )
+
+
+# ==============================================================================
+# Вбудований Mini App HTML + API (/webapp та /)
+# ==============================================================================
+MINI_APP_HTML = """<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>ЇжLab</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f6f2ec;
+      color: #1c2026;
+    }
+    .top-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { font-size: 20px; font-weight: 800; }
+    .lang-group { display: flex; gap: 6px; }
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .tab-btn {
+      padding: 9px 6px;
+      border-radius: 10px;
+      border: 1px solid #dfd7cb;
+      background: #fff;
+      color: #1c2026;
+      font-weight: 700;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: #c85a32;
+      color: #fff;
+      border-color: #c85a32;
+    }
+    .card {
+      background: #ffffff;
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 12px;
+      border: 1px solid #e6e0d6;
+    }
+    .hidden { display: none; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+    .col { flex: 1; min-width: 140px; }
+    label { display: block; font-size: 12px; color: #5b6370; margin-bottom: 4px; font-weight: 600; }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid #cfd6df;
+      font-size: 14px;
+      background: #fff;
+      color: #1c2026;
+    }
+    button.action, .store-link {
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: none;
+      background: #c85a32;
+      color: #fff;
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-block;
+    }
+    button.sec, .store-link.sec { background: #eceff3; color: #1c2026; }
+    button.active-lang { background: #1c2026; color: #fff; }
+    .info-line { margin: 5px 0; font-size: 14px; }
+    .status-box { font-size: 13px; color: #4b5563; margin-bottom: 6px; }
+    .muted { font-size: 13px; color: #5b6370; line-height: 1.4; }
+    .recipe-item {
+      border-top: 1px solid #eee6da;
+      padding: 10px 0;
+    }
+    .recipe-item:first-child { border-top: none; padding-top: 0; }
+  </style>
+</head>
+<body>
+  <div class="top-bar">
+    <div class="brand">🥙 ЇжLab</div>
+    <div class="lang-group">
+      <button id="btn-lang-uk" class="action sec" onclick="changeLang('uk')">🇺🇦 UA</button>
+      <button id="btn-lang-en" class="action sec" onclick="changeLang('en')">🇬🇧 EN</button>
+      <button id="btn-lang-ru" class="action sec" onclick="changeLang('ru')">🇷🇺 RU</button>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button id="tab-btn-recipes" class="tab-btn active" onclick="switchTab('recipes')">🍳 Рецепти</button>
+    <button id="tab-btn-collections" class="tab-btn" onclick="switchTab('collections')">📁 Колекції</button>
+    <button id="tab-btn-airfryers" class="tab-btn" onclick="switchTab('airfryers')">🍟 Аерогрилі</button>
+    <button id="tab-btn-account" class="tab-btn" onclick="switchTab('account')">👤 Акаунт</button>
+  </div>
+
+  <!-- Вкладка 1: Рецепти та пошук продуктів у місті -->
+  <div id="tab-recipes">
+    <div class="card">
+      <div style="font-weight:700; margin-bottom:6px;">✨ Новий рецепт або посилання</div>
+      <div class="row">
+        <div class="col">
+          <input id="inp-recipe-prompt" type="text" placeholder="Назва страви або посилання на відео..." />
+        </div>
+        <button class="action" onclick="createRecipeInApp()">Створити</button>
+      </div>
+      <div id="recipe-gen-status" class="muted" style="margin-top:6px;"></div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:700; margin-bottom:4px;">🛒 Де купити продукти (<span id="stores-city-title">—</span>)</div>
+      <div id="stores-hint" class="muted" style="margin-bottom:8px;">
+        Знаходить продуктові магазини, супермаркети та ринки на карті вашого міста.
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <div class="col">
+          <input id="inp-product" type="text" placeholder="Що купити? (напр. куряче філе, молоко...)" />
+        </div>
+        <button class="action sec" onclick="searchStoresForProduct()">🔍 Знайти поруч</button>
+      </div>
+      <div id="stores-list" class="row"></div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:700; margin-bottom:8px;">📖 Останні рецепти</div>
+      <div id="recipes-feed" class="muted">Завантаження...</div>
+    </div>
+  </div>
+
+  <!-- Вкладка 2: Колекції -->
+  <div id="tab-collections" class="hidden">
+    <div class="card">
+      <div style="font-weight:700; margin-bottom:8px;">⭐ Збережені та улюблені рецепти</div>
+      <div id="collections-feed" class="muted">Завантаження...</div>
+    </div>
+  </div>
+
+  <!-- Вкладка 3: Аерогрилі -->
+  <div id="tab-airfryers" class="hidden">
+    <div class="card">
+      <div style="font-weight:700; margin-bottom:8px;">🍟 Мої аерогрилі</div>
+      <div id="airfryers-feed" class="muted">Philips Airfryer XL (6.2 L, 2000 W)</div>
+    </div>
+  </div>
+
+  <!-- Вкладка 4: Акаунт (Ім'я + Місто + Мова + Преміум) -->
+  <div id="tab-account" class="hidden">
+    <div class="card">
+      <div id="status-text" class="status-box">Завантаження даних акаунту...</div>
+      <div class="info-line"><strong>ID:</strong> <span id="val-id">—</span></div>
+      <div class="info-line"><strong>Ім'я / Name:</strong> <span id="val-name">—</span></div>
+      <div class="info-line"><strong>Місто / City:</strong> <span id="val-city">—</span></div>
+      <div class="info-line"><strong>Мова / Lang:</strong> <span id="val-lang">—</span></div>
+      <div class="info-line"><strong>Тариф / Plan:</strong> <span id="val-plan">—</span></div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <div class="col">
+          <label for="inp-name">Змінити ім'я / Change Name</label>
+          <input id="inp-name" type="text" placeholder="Нове ім'я" />
+        </div>
+        <div class="col">
+          <label for="inp-city">Змінити місто / Change City</label>
+          <input id="inp-city" type="text" placeholder="Київ, New York, Варшава..." />
+        </div>
+      </div>
+      <div class="row">
+        <button class="action" onclick="saveProfile()">💾 Зберегти Ім'я та Місто</button>
+        <button class="action sec" onclick="refreshAccount()">🔄 Оновити</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:700; margin-bottom:4px;">💎 ЇжLab Преміум (Telegram Stars)</div>
+      <div class="muted" style="margin-bottom:8px;">
+        • Безлімітні рецепти та точний розрахунок КБЖВ<br/>
+        • Профілі аерогрилів та адаптація приготування<br/>
+        • Пошук продуктових магазинів, супермаркетів і ринків на карті вашого міста (включно з Google Картами за кордоном)
+      </div>
+      <div class="row">
+        <button class="action sec" onclick="requestInvoice('30')">⭐ 30 днів — 150 Stars</button>
+        <button class="action" onclick="requestInvoice('365')">👑 1 рік (365 днів) — 1299 Stars</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    function setTxt(id, txt) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = String(txt ?? "");
+    }
+
+    function getInitData() {
+      return (tg && tg.initData) ? String(tg.initData) : "";
+    }
+
+    function getUnsafeUserId() {
+      if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
+        return Number(tg.initDataUnsafe.user.id);
+      }
+      return 0;
+    }
+
+    function switchTab(tabName) {
+      ["recipes", "collections", "airfryers", "account"].forEach(t => {
+        const panel = document.getElementById("tab-" + t);
+        const btn = document.getElementById("tab-btn-" + t);
+        if (panel) panel.classList.toggle("hidden", t !== tabName);
+        if (btn) btn.classList.toggle("active", t === tabName);
+      });
+    }
+
+    function markActiveLang(lang) {
+      const code = (lang || "uk").toLowerCase();
+      ["uk", "en", "ru"].forEach(l => {
+        const b = document.getElementById("btn-lang-" + l);
+        if (b) {
+          b.classList.toggle("active-lang", l === code);
+          b.classList.toggle("sec", l !== code);
+        }
+      });
+    }
+
+    function renderStores(storesPayload) {
+      const box = document.getElementById("stores-list");
+      const hint = document.getElementById("stores-hint");
+      if (!box || !storesPayload) return;
+
+      setTxt("stores-city-title", storesPayload.city || "—");
+      if (hint) {
+        if (storesPayload.is_ukraine) {
+          hint.textContent = "Продуктові мережі та ринки на карті вашого міста в Україні:";
+        } else {
+          hint.textContent = `Місто за межами України (${storesPayload.city}) — підтягнуто Google Карти з найближчими супермаркетами, продуктовими магазинами та ринками:`;
+        }
+      }
+
+      box.innerHTML = "";
+      (storesPayload.stores || []).forEach(st => {
+        const a = document.createElement("a");
+        a.className = "store-link sec";
+        a.href = st.url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = st.name;
+        box.appendChild(a);
+      });
+    }
+
+    function renderRecipesList(recipes) {
+      const feed = document.getElementById("recipes-feed");
+      const colFeed = document.getElementById("collections-feed");
+      if (!feed) return;
+      if (!recipes || !recipes.length) {
+        feed.textContent = "Поки немає рецептів. Введіть назву страви вище!";
+        if (colFeed) colFeed.textContent = "Поки немає збережених рецептів.";
+        return;
+      }
+      feed.innerHTML = "";
+      if (colFeed) colFeed.innerHTML = "";
+      recipes.forEach(r => {
+        const div = document.createElement("div");
+        div.className = "recipe-item";
+        const srcHtml = r.source_url ? ` · <a href="${r.source_url}" target="_blank" rel="noopener noreferrer">🔗 Перейти на джерело</a>` : "";
+        div.innerHTML = `<strong>${r.title}</strong> (${r.servings || 2} порц.)${srcHtml}<div class="muted">${(r.ingredients || []).map(i => i.name + " (" + i.amount + ")").join(", ")}</div>`;
+        feed.appendChild(div);
+        if (colFeed && r.is_favorite) {
+          colFeed.appendChild(div.cloneNode(true));
+        }
+      });
+      if (colFeed && !colFeed.children.length) {
+        colFeed.textContent = "Поки немає улюблених рецептів.";
+      }
+    }
+
+    function renderProfile(user, storesPayload, recipes) {
+      if (!user) return;
+      setTxt("val-id", user.telegram_id ?? "—");
+      setTxt("val-name", user.name ?? "—");
+      setTxt("val-city", user.city ?? "—");
+      setTxt("val-lang", (user.lang || "uk").toUpperCase());
+      setTxt("val-plan", user.is_premium ? `Преміум (до ${user.premium_until_iso || ""})` : "Базовий");
+      markActiveLang(user.lang || "uk");
+
+      const nameInp = document.getElementById("inp-name");
+      const cityInp = document.getElementById("inp-city");
+      if (nameInp) nameInp.value = user.custom_name || user.name || "";
+      if (cityInp) cityInp.value = user.city || "";
+
+      if (storesPayload) renderStores(storesPayload);
+      if (recipes) renderRecipesList(recipes);
+      setTxt("status-text", "✅ Синхронізовано з ботом");
+    }
+
+    async function callApi(url, method, payload) {
+      const initData = getInitData();
+      const uid = getUnsafeUserId();
+      const headers = { "Content-Type": "application/json" };
+      if (initData) headers["X-Telegram-Init-Data"] = initData;
+
+      let fullUrl = url;
+      if (method === "GET") {
+        const q = [];
+        if (initData) q.push("initData=" + encodeURIComponent(initData));
+        if (uid) q.push("user_id=" + encodeURIComponent(String(uid)));
+        if (q.length) fullUrl += (url.includes("?") ? "&" : "?") + q.join("&");
+      }
+
+      const opts = { method, headers, cache: "no-store" };
+      if (method !== "GET") {
+        opts.body = JSON.stringify({
+          ...(payload || {}),
+          initData,
+          user_id: uid || undefined
+        });
+      }
+
+      const resp = await fetch(fullUrl, opts);
+      return await resp.json();
+    }
+
+    async function refreshAccount() {
+      setTxt("status-text", "Оновлення даних...");
+      try {
+        const data = await callApi("/api/user/profile", "GET", null);
+        if (data && data.ok && data.user) {
+          renderProfile(data.user, data.city_stores, data.recipes);
+        } else {
+          setTxt("status-text", (data && data.error) || "Не вдалося завантажити профіль");
+        }
+      } catch (e) {
+        setTxt("status-text", "Помилка мережі при завантаженні профілю");
+      }
+    }
+
+    async function saveProfile() {
+      const nameEl = document.getElementById("inp-name");
+      const cityEl = document.getElementById("inp-city");
+      const payload = {};
+      if (nameEl && nameEl.value.trim()) payload.name = nameEl.value.trim();
+      if (cityEl && cityEl.value.trim()) payload.city = cityEl.value.trim();
+      try {
+        const data = await callApi("/api/user/profile", "POST", payload);
+        if (data && data.ok && data.user) {
+          renderProfile(data.user, data.city_stores, data.recipes);
+          setTxt("status-text", "✅ Ім'я та місто збережено");
+        } else {
+          setTxt("status-text", (data && data.error) || "Помилка збереження");
+        }
+      } catch (e) {
+        setTxt("status-text", "Помилка мережі при збереженні");
+      }
+    }
+
+    async function createRecipeInApp() {
+      const inp = document.getElementById("inp-recipe-prompt");
+      const q = inp ? inp.value.trim() : "";
+      if (!q) return;
+      setTxt("recipe-gen-status", "⏳ Генеруємо рецепт...");
+      try {
+        const data = await callApi("/api/recipes/generate", "POST", { prompt: q });
+        if (data && data.ok) {
+          if (inp) inp.value = "";
+          setTxt("recipe-gen-status", "✅ Рецепт готовий!");
+          refreshAccount();
+        } else {
+          setTxt("recipe-gen-status", (data && data.error) || "Помилка генерації");
+        }
+      } catch (e) {
+        setTxt("recipe-gen-status", "Помилка мережі");
+      }
+    }
+
+    async function searchStoresForProduct() {
+      const prodEl = document.getElementById("inp-product");
+      const q = prodEl ? prodEl.value.trim() : "";
+      try {
+        const url = "/api/stores" + (q ? ("?q=" + encodeURIComponent(q)) : "");
+        const data = await callApi(url, "GET", null);
+        if (data && data.ok && data.city_stores) {
+          renderStores(data.city_stores);
+        }
+      } catch (e) {
+        setTxt("status-text", "Помилка пошуку магазинів");
+      }
+    }
+
+    async function changeLang(lang) {
+      markActiveLang(lang);
+      try {
+        const data = await callApi("/api/user/lang", "POST", { lang });
+        if (data && data.ok && data.user) {
+          renderProfile(data.user, data.city_stores, data.recipes);
+          setTxt("status-text", `✅ Мову змінено на ${lang.toUpperCase()} та синхронізовано`);
+        }
+      } catch (e) {
+        setTxt("status-text", "Помилка зміни мови");
+      }
+    }
+
+    async function requestInvoice(planDays) {
+      try {
+        const data = await callApi("/api/premium/invoice", "POST", { plan: planDays });
+        if (data && data.ok) {
+          setTxt("status-text", `💳 Рахунок на ${data.stars} Stars надіслано у чат із ботом`);
+        }
+      } catch (e) {
+        setTxt("status-text", "Помилка створення рахунку");
+      }
+    }
+
+    refreshAccount();
+  </script>
+</body>
+</html>
+"""
+
+
+@app.after_request
+def add_no_cache_headers(resp: Response) -> Response:
+    if resp.mimetype == "text/html":
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers["Expires"] = "0"
+    return resp
+
+
+@app.route("/miniapp", methods=["GET"])
+@app.route("/webapp", methods=["GET"])
+@app.route("/", methods=["GET"])
+def serve_miniapp():
+    return Response(MINI_APP_HTML, mimetype="text/html; charset=utf-8")
+
+
+def get_user_recipes_list(telegram_id: int) -> List[Dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM recipes WHERE telegram_id = ? ORDER BY id DESC LIMIT 15",
+            (telegram_id,),
+        ).fetchall()
+    result = []
+    for r in rows:
+        result.append({
+            "recipe_uid": r["recipe_uid"],
+            "title": r["title"],
+            "servings": r["servings"],
+            "source_url": r["source_url"],
+            "ingredients": json.loads(r["ingredients_json"] or "[]"),
+            "is_favorite": bool(r["is_favorite"]),
+        })
+    return result
+
+
+@app.route("/api/stores", methods=["GET"])
+def api_stores():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    product_q = request.args.get("q", "").strip()
+    return jsonify({
+        "ok": True,
+        "city_stores": build_city_stores(user["city"], product_query=product_q),
+    })
+
+
+@app.route("/api/recipes/generate", methods=["POST"])
+def api_generate_recipe():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify({"ok": False, "error": "Введіть запит або посилання"}), 400
+    rec = generate_recipe_structured(prompt, lang=user["lang"])
+    uid = save_recipe_for_user(user["telegram_id"], rec, is_favorite=0)
+    return jsonify({"ok": True, "recipe_uid": uid, "recipe": rec})
+
+
+@app.route("/api/bootstrap", methods=["GET"])
+@app.route("/api/auth/telegram", methods=["POST"])
+@app.route("/api/user/profile", methods=["GET"])
+def api_get_profile():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    return jsonify({
+        "ok": True,
+        "city_stores": build_city_stores(user["city"]),
+        "recipes": get_user_recipes_list(user["telegram_id"]),
+        "user": {
+            "telegram_id": user["telegram_id"],
+            "name": user["display_name"],
+            "custom_name": user["custom_name"],
+            "city": user["city"],
+            "lang": user["lang"],
+            "is_premium": user["is_premium"],
+            "plan": user["plan_label"],
+            "premium_until": user["premium_until"],
+            "premium_until_iso": user["premium_until_iso"],
+        },
+    })
+
+
+@app.route("/api/profile", methods=["POST"])
+@app.route("/api/user/profile", methods=["POST", "PATCH"])
+@app.route("/api/user/lang", methods=["POST"])
+def api_update_profile():
+    user, err = extract_authed_user()
+    if err:
+        return err
+
+    body = request.get_json(silent=True) or {}
+    updates: Dict[str, Any] = {}
+
+    if "lang" in body or "language" in body:
+        updates["lang"] = normalize_lang(str(body.get("lang") or body.get("language") or ""))
+
+    if "name" in body or "custom_name" in body:
+        raw_name = str(body.get("name") if "name" in body else body.get("custom_name") or "").strip()[:60]
+        if raw_name:
+            updates["custom_name"] = raw_name
+
+    if "city" in body:
+        raw_city = str(body.get("city") or "").strip()[:80]
+        if raw_city:
+            updates["city"] = raw_city
+
+    updated = update_user_fields(user["telegram_id"], **updates)
+
+    if "lang" in updates:
+        try:
+            bot.send_message(
+                updated["telegram_id"],
+                f"🌐 Мову синхронізовано з Mini App: <b>{LANG_LABELS[updated['lang']]}</b>",
+                reply_markup=main_menu_keyboard(updated["lang"]),
+            )
+        except Exception:
+            pass
+
+    return jsonify({
+        "ok": True,
+        "city_stores": build_city_stores(updated["city"]),
+        "recipes": get_user_recipes_list(updated["telegram_id"]),
+        "user": {
+            "telegram_id": updated["telegram_id"],
+            "name": updated["display_name"],
+            "custom_name": updated["custom_name"],
+            "city": updated["city"],
+            "lang": updated["lang"],
+            "is_premium": updated["is_premium"],
+            "plan": updated["plan_label"],
+            "premium_until": updated["premium_until"],
+            "premium_until_iso": updated["premium_until_iso"],
+        },
+    })
+
+
+@app.route("/api/premium/invoice", methods=["POST"])
+def api_create_premium_invoice():
+    user, err = extract_authed_user()
+    if err:
+        return err
+
+    body = request.get_json(silent=True) or {}
+    plan = str(body.get("plan") or "365").strip()
+    if plan in ("365", "1299", "year", "1y", "annual"):
+        days, stars = 365, PRICE_365_DAYS_STARS
+    else:
+        days, stars = 30, PRICE_30_DAYS_STARS
+
+    send_stars_invoice(user["telegram_id"], user["telegram_id"], days, stars, user["lang"])
+    return jsonify({"ok": True, "days": days, "stars": stars, "sent_to_chat": True})
+
+
+def start_bot_polling() -> None:
+    if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+        return
+    try:
+        bot.remove_webhook()
+    except Exception:
+        pass
+    bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
+
+
+init_db()
+threading.Thread(target=start_bot_polling, daemon=True).start()
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")), debug=False)

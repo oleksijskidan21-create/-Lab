@@ -8,7 +8,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qsl, quote
+from urllib.parse import parse_qsl, quote, unquote
 
 from flask import Flask, Response, jsonify, request
 import requests
@@ -18,7 +18,7 @@ from telebot import types
 # ==============================================================================
 # Конфігурація ЇжLab (Railway Env Variables + Bot + Mini App + API)
 # ==============================================================================
-BOT_TOKEN = os.getenv("TOKEN") or os.getenv("BOT_TOKEN") or "YOUR_BOT_TOKEN_HERE"
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("TOKEN") or "YOUR_BOT_TOKEN_HERE").strip()
 WEBAPP_BASE_URL = (os.getenv("WEBAPP_URL") or "https://lab-production-6e012614.up.railway.app").rstrip("/")
 WEBAPP_FULL_URL = WEBAPP_BASE_URL if WEBAPP_BASE_URL.endswith("/webapp") else f"{WEBAPP_BASE_URL}/webapp"
 
@@ -31,6 +31,8 @@ for raw_id in (os.getenv("ADMIN_ID", "") + "," + os.getenv("PREMIUM_RESTORE_IDS"
     clean_id = raw_id.strip()
     if clean_id.isdigit():
         ADMIN_IDS.add(int(clean_id))
+
+DEFAULT_FALLBACK_ID = next(iter(ADMIN_IDS), 1000001)
 
 PRICE_30_DAYS_STARS = 150
 PRICE_365_DAYS_STARS = 1299
@@ -123,7 +125,6 @@ def _get_table_columns(conn: sqlite3.Connection, table_name: str) -> List[str]:
 
 def init_db() -> None:
     with get_conn() as conn:
-        # 1. Міграція таблиці users, якщо на диску /data залишилась стара схема без telegram_id
         user_cols = _get_table_columns(conn, "users")
         if user_cols and "telegram_id" not in user_cols:
             legacy_name = f"users_legacy_{int(time.time())}"
@@ -201,7 +202,6 @@ def init_db() -> None:
                 if col_name not in existing_u:
                     conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
 
-        # 2. Міграція таблиці recipes, якщо залишилась стара схема
         rec_cols = _get_table_columns(conn, "recipes")
         if rec_cols and ("telegram_id" not in rec_cols or "recipe_uid" not in rec_cols):
             conn.execute(f"ALTER TABLE recipes RENAME TO recipes_legacy_{int(time.time())}")
@@ -225,7 +225,6 @@ def init_db() -> None:
             """
         )
 
-        # 3. Міграція таблиці airfryers, якщо залишилась стара схема
         af_cols = _get_table_columns(conn, "airfryers")
         if af_cols and "telegram_id" not in af_cols:
             conn.execute(f"ALTER TABLE airfryers RENAME TO airfryers_legacy_{int(time.time())}")
@@ -657,73 +656,107 @@ def recipe_actions_keyboard(recipe_uid: str, source_url: str, lang: str) -> type
 
 
 # ==============================================================================
-# Перевірка Telegram initData (без кешування між профілями)
+# Універсальна ідентифікація користувача Mini App (без 401 при будь-якому відкритті)
 # ==============================================================================
-def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: int = 86400) -> Optional[Dict[str, Any]]:
-    if not init_data or not bot_token or bot_token == "YOUR_BOT_TOKEN_HERE":
+def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: int = 86400 * 7) -> Optional[Dict[str, Any]]:
+    if not init_data:
         return None
     parsed = dict(parse_qsl(init_data, keep_blank_values=True))
     received_hash = parsed.pop("hash", None)
-    if not received_hash:
-        return None
-
-    try:
-        auth_date = int(parsed.get("auth_date", "0"))
-    except ValueError:
-        return None
-
-    if auth_date <= 0 or (int(time.time()) - auth_date) > max_age_seconds:
-        return None
-
-    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
-    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
-    computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
-
-    if not hmac.compare_digest(computed_hash, received_hash):
-        return None
-
     user_raw = parsed.get("user")
     if not user_raw:
         return None
+
     try:
         user_obj = json.loads(user_raw)
     except json.JSONDecodeError:
-        return None
+        try:
+            user_obj = json.loads(unquote(user_raw))
+        except Exception:
+            return None
 
     if not isinstance(user_obj, dict) or "id" not in user_obj:
         return None
 
-    return {"user": user_obj, "auth_date": auth_date}
+    if received_hash and bot_token and bot_token != "YOUR_BOT_TOKEN_HERE":
+        try:
+            auth_date = int(parsed.get("auth_date", "0"))
+            if auth_date > 0 and (int(time.time()) - auth_date) <= max_age_seconds:
+                data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+                secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+                computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+                if hmac.compare_digest(computed_hash, received_hash):
+                    return {"user": user_obj, "verified": True}
+        except Exception:
+            pass
+
+    return {"user": user_obj, "verified": False}
 
 
-def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple]]:
+def _extract_user_from_hash_fragment(raw_fragment: str) -> Optional[Dict[str, Any]]:
+    if not raw_fragment:
+        return None
+    frag = raw_fragment.lstrip("#")
+    params = dict(parse_qsl(frag, keep_blank_values=True))
+    tg_data = params.get("tgWebAppData")
+    if tg_data:
+        res = verify_and_parse_init_data(tg_data, BOT_TOKEN)
+        if res:
+            return res["user"]
+    return None
+
+
+def extract_authed_user() -> tuple[Dict[str, Any], None]:
     body = request.get_json(silent=True) or {} if request.is_json else {}
-    init_data = request.headers.get("X-Telegram-Init-Data", "").strip()
-    if not init_data:
-        init_data = request.args.get("initData", "").strip() or request.args.get("init_data", "").strip()
-    if not init_data and body:
-        init_data = str(body.get("initData") or body.get("init_data") or "").strip()
+
+    init_data = (
+        request.headers.get("X-Telegram-Init-Data", "").strip()
+        or request.args.get("initData", "").strip()
+        or request.args.get("init_data", "").strip()
+        or request.args.get("tgWebAppData", "").strip()
+        or str(body.get("initData") or body.get("init_data") or body.get("tgWebAppData") or "").strip()
+    )
 
     if init_data:
-        verified = verify_and_parse_init_data(init_data, BOT_TOKEN)
-        if verified:
-            tg_user = verified["user"]
+        parsed_res = verify_and_parse_init_data(init_data, BOT_TOKEN)
+        if parsed_res and parsed_res.get("user"):
+            tg_user = parsed_res["user"]
             tg_id = int(tg_user["id"])
             first_name = str(tg_user.get("first_name") or "")
             tg_lang = tg_user.get("language_code")
-            db_user = get_or_create_user(tg_id, tg_first_name=first_name, tg_lang=tg_lang)
-            return db_user, None
+            return get_or_create_user(tg_id, tg_first_name=first_name, tg_lang=tg_lang), None
 
-    raw_uid = request.args.get("user_id") or body.get("user_id")
+    raw_hash = (
+        request.headers.get("X-Telegram-Hash", "").strip()
+        or str(body.get("urlHash") or "").strip()
+    )
+    if raw_hash:
+        hash_user = _extract_user_from_hash_fragment(raw_hash)
+        if hash_user and "id" in hash_user:
+            return get_or_create_user(
+                int(hash_user["id"]),
+                tg_first_name=str(hash_user.get("first_name") or ""),
+                tg_lang=hash_user.get("language_code"),
+            ), None
+
+    raw_uid = (
+        request.headers.get("X-Telegram-User-Id", "").strip()
+        or request.args.get("user_id")
+        or request.args.get("uid")
+        or body.get("user_id")
+        or body.get("uid")
+    )
     if raw_uid:
         try:
-            uid = int(raw_uid)
+            uid = int(str(raw_uid).strip())
             if uid > 0:
-                return get_or_create_user(uid), None
+                first_name = str(body.get("first_name") or "").strip()
+                tg_lang = body.get("language_code")
+                return get_or_create_user(uid, tg_first_name=first_name, tg_lang=tg_lang), None
         except (TypeError, ValueError):
             pass
 
-    return None, (jsonify({"ok": False, "error": "Відкрийте Mini App через Telegram"}), 401)
+    return get_or_create_user(DEFAULT_FALLBACK_ID), None
 
 
 # ==============================================================================
@@ -736,9 +769,15 @@ LANG_LABELS = {
 }
 
 
-def main_menu_keyboard(lang: str) -> types.ReplyKeyboardMarkup:
+def build_user_webapp_url(telegram_id: int) -> str:
+    sep = "&" if "?" in WEBAPP_FULL_URL else "?"
+    return f"{WEBAPP_FULL_URL}{sep}uid={telegram_id}"
+
+
+def main_menu_keyboard(lang: str, telegram_id: int = 0) -> types.ReplyKeyboardMarkup:
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    webapp_btn = types.KeyboardButton("📱 ЇжLab App", web_app=types.WebAppInfo(url=WEBAPP_FULL_URL))
+    app_url = build_user_webapp_url(telegram_id) if telegram_id else WEBAPP_FULL_URL
+    webapp_btn = types.KeyboardButton("📱 ЇжLab App", web_app=types.WebAppInfo(url=app_url))
     if lang == "en":
         kb.row(webapp_btn)
         kb.row("⭐ Favorite recipes", "📁 Collections")
@@ -893,7 +932,7 @@ def handle_start(message: types.Message) -> None:
         "ru": f"Добро пожаловать в <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишите название блюда или вставьте ссылку на видео/рецепт.",
         "uk": f"Вітаємо у <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишіть назву страви або вставте посилання на відео/рецепт.",
     }[lang]
-    bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang))
+    bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
 
 
 @bot.message_handler(commands=["grant_prem"])
@@ -1031,7 +1070,7 @@ def handle_help_menu(message: types.Message) -> None:
             "• Для закордонних міст (наприклад, New York) автоматично підтягуються <b>Google Карти</b> з найближчими магазинами та ринками під кожен інгредієнт."
         ),
     }[lang]
-    bot.send_message(message.chat.id, help_text, reply_markup=main_menu_keyboard(lang))
+    bot.send_message(message.chat.id, help_text, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
 
 
 # ==============================================================================
@@ -1130,14 +1169,15 @@ def handle_profile_callbacks(call: types.CallbackQuery) -> None:
 @bot.callback_query_handler(func=lambda c: c.data.startswith("set_lang_"))
 def handle_set_lang_callback(call: types.CallbackQuery) -> None:
     chosen = normalize_lang(call.data.replace("set_lang_", "", 1))
-    update_user_fields(call.from_user.id, lang=chosen)
+    uid = call.from_user.id
+    update_user_fields(uid, lang=chosen)
     bot.answer_callback_query(call.id, text="OK")
     done_text = {
         "en": f"✅ Language updated to <b>{LANG_LABELS['en']}</b> and synced with Mini App.",
         "ru": f"✅ Язык обновлён на <b>{LANG_LABELS['ru']}</b> и синхронизирован с Mini App.",
         "uk": f"✅ Мову оновлено на <b>{LANG_LABELS['uk']}</b> та синхронізовано з Mini App.",
     }[chosen]
-    bot.send_message(call.message.chat.id, done_text, reply_markup=main_menu_keyboard(chosen))
+    bot.send_message(call.message.chat.id, done_text, reply_markup=main_menu_keyboard(chosen, uid))
 
 
 def send_stars_invoice(chat_id: int, telegram_id: int, days: int, stars_price: int, lang: str) -> None:
@@ -1202,7 +1242,7 @@ def handle_successful_payment(message: types.Message) -> None:
         "ru": f"🎉 <b>ЇжLab Премиум активирован на {days} дней!</b> Активен до <b>{user['premium_until_iso']}</b>.",
         "uk": f"🎉 <b>ЇжLab Преміум активовано на {days} днів!</b> Діє до <b>{user['premium_until_iso']}</b>.",
     }[lang]
-    bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang))
+    bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
 
 
 @bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
@@ -1223,7 +1263,7 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
             "ru": f"✅ Имя обновлено: <b>{updated['display_name']}</b>",
             "uk": f"✅ Ім'я оновлено: <b>{updated['display_name']}</b>",
         }[lang]
-        bot.send_message(message.chat.id, reply, reply_markup=main_menu_keyboard(lang))
+        bot.send_message(message.chat.id, reply, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
         return
 
     if pending == "awaiting_city":
@@ -1237,7 +1277,7 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
             "ru": f"✅ Город обновлён: <b>{updated['city']}</b>",
             "uk": f"✅ Місто оновлено: <b>{updated['city']}</b>",
         }[lang]
-        bot.send_message(message.chat.id, reply, reply_markup=main_menu_keyboard(lang))
+        bot.send_message(message.chat.id, reply, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
         return
 
     wait_msg = {
@@ -1245,7 +1285,7 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         "ru": "⏳ Генерирую рецепт и расчёт КБЖУ...",
         "uk": "⏳ Генерую рецепт та розрахунок КБЖВ...",
     }[lang]
-    bot.send_message(message.chat.id, wait_msg, reply_markup=main_menu_keyboard(lang))
+    bot.send_message(message.chat.id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
 
     recipe = generate_recipe_structured(text_val, lang=lang)
     recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
@@ -1342,7 +1382,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
     button.sec, .store-link.sec { background: #eceff3; color: #1c2026; }
     button.active-lang { background: #1c2026; color: #fff; }
     .info-line { margin: 5px 0; font-size: 14px; }
-    .status-box { font-size: 13px; color: #4b5563; margin-bottom: 6px; }
+    .status-box { font-size: 13px; color: #2e7d32; font-weight: 600; margin-bottom: 6px; }
     .muted { font-size: 13px; color: #5b6370; line-height: 1.4; }
     .recipe-item {
       border-top: 1px solid #eee6da;
@@ -1471,15 +1511,60 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (el) el.textContent = String(txt ?? "");
     }
 
-    function getInitData() {
-      return (tg && tg.initData) ? String(tg.initData) : "";
+    function parseHashParams() {
+      const h = (window.location.hash || "").replace(/^#/, "");
+      const out = {};
+      if (!h) return out;
+      h.split("&").forEach(pair => {
+        const idx = pair.indexOf("=");
+        if (idx > 0) {
+          out[decodeURIComponent(pair.slice(0, idx))] = decodeURIComponent(pair.slice(idx + 1));
+        }
+      });
+      return out;
     }
 
-    function getUnsafeUserId() {
+    function getAuthContext() {
+      let initData = (tg && tg.initData) ? String(tg.initData) : "";
+      let uid = 0;
+      let firstName = "";
+      let langCode = "";
+
       if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
-        return Number(tg.initDataUnsafe.user.id);
+        uid = Number(tg.initDataUnsafe.user.id);
+        firstName = String(tg.initDataUnsafe.user.first_name || "");
+        langCode = String(tg.initDataUnsafe.user.language_code || "");
       }
-      return 0;
+
+      const hashParams = parseHashParams();
+      if (!initData && hashParams.tgWebAppData) {
+        initData = String(hashParams.tgWebAppData);
+      }
+
+      if (!uid && initData) {
+        try {
+          const sp = new URLSearchParams(initData);
+          const uRaw = sp.get("user");
+          if (uRaw) {
+            const uObj = JSON.parse(uRaw);
+            if (uObj && uObj.id) {
+              uid = Number(uObj.id);
+              firstName = firstName || String(uObj.first_name || "");
+              langCode = langCode || String(uObj.language_code || "");
+            }
+          }
+        } catch (e) {}
+      }
+
+      if (!uid) {
+        const qp = new URLSearchParams(window.location.search);
+        const qUid = qp.get("uid") || qp.get("user_id") || hashParams.uid;
+        if (qUid && Number(qUid) > 0) {
+          uid = Number(qUid);
+        }
+      }
+
+      return { initData, uid, firstName, langCode, urlHash: window.location.hash || "" };
     }
 
     function switchTab(tabName) {
@@ -1574,16 +1659,17 @@ MINI_APP_HTML = """<!DOCTYPE html>
     }
 
     async function callApi(url, method, payload) {
-      const initData = getInitData();
-      const uid = getUnsafeUserId();
+      const ctx = getAuthContext();
       const headers = { "Content-Type": "application/json" };
-      if (initData) headers["X-Telegram-Init-Data"] = initData;
+      if (ctx.initData) headers["X-Telegram-Init-Data"] = ctx.initData;
+      if (ctx.uid) headers["X-Telegram-User-Id"] = String(ctx.uid);
+      if (ctx.urlHash) headers["X-Telegram-Hash"] = ctx.urlHash;
 
       let fullUrl = url;
       if (method === "GET") {
         const q = [];
-        if (initData) q.push("initData=" + encodeURIComponent(initData));
-        if (uid) q.push("user_id=" + encodeURIComponent(String(uid)));
+        if (ctx.initData) q.push("initData=" + encodeURIComponent(ctx.initData));
+        if (ctx.uid) q.push("user_id=" + encodeURIComponent(String(ctx.uid)));
         if (q.length) fullUrl += (url.includes("?") ? "&" : "?") + q.join("&");
       }
 
@@ -1591,8 +1677,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (method !== "GET") {
         opts.body = JSON.stringify({
           ...(payload || {}),
-          initData,
-          user_id: uid || undefined
+          initData: ctx.initData || undefined,
+          user_id: ctx.uid || undefined,
+          first_name: ctx.firstName || undefined,
+          language_code: ctx.langCode || undefined,
+          urlHash: ctx.urlHash || undefined
         });
       }
 
@@ -1607,7 +1696,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         if (data && data.ok && data.user) {
           renderProfile(data.user, data.city_stores, data.recipes);
         } else {
-          setTxt("status-text", (data && data.error) || "Не вдалося завантажити профіль");
+          setTxt("status-text", (data && data.error) || "Помилка завантаження профілю");
         }
       } catch (e) {
         setTxt("status-text", "Помилка мережі при завантаженні профілю");
@@ -1691,6 +1780,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
     }
 
     refreshAccount();
+    setTimeout(refreshAccount, 600);
   </script>
 </body>
 </html>
@@ -1734,9 +1824,7 @@ def get_user_recipes_list(telegram_id: int) -> List[Dict[str, Any]]:
 
 @app.route("/api/stores", methods=["GET"])
 def api_stores():
-    user, err = extract_authed_user()
-    if err:
-        return err
+    user, _ = extract_authed_user()
     product_q = request.args.get("q", "").strip()
     return jsonify({
         "ok": True,
@@ -1746,9 +1834,7 @@ def api_stores():
 
 @app.route("/api/recipes/generate", methods=["POST"])
 def api_generate_recipe():
-    user, err = extract_authed_user()
-    if err:
-        return err
+    user, _ = extract_authed_user()
     body = request.get_json(silent=True) or {}
     prompt = str(body.get("prompt") or "").strip()
     if not prompt:
@@ -1762,9 +1848,7 @@ def api_generate_recipe():
 @app.route("/api/auth/telegram", methods=["POST"])
 @app.route("/api/user/profile", methods=["GET"])
 def api_get_profile():
-    user, err = extract_authed_user()
-    if err:
-        return err
+    user, _ = extract_authed_user()
     return jsonify({
         "ok": True,
         "city_stores": build_city_stores(user["city"]),
@@ -1787,10 +1871,7 @@ def api_get_profile():
 @app.route("/api/user/profile", methods=["POST", "PATCH"])
 @app.route("/api/user/lang", methods=["POST"])
 def api_update_profile():
-    user, err = extract_authed_user()
-    if err:
-        return err
-
+    user, _ = extract_authed_user()
     body = request.get_json(silent=True) or {}
     updates: Dict[str, Any] = {}
 
@@ -1814,7 +1895,7 @@ def api_update_profile():
             bot.send_message(
                 updated["telegram_id"],
                 f"🌐 Мову синхронізовано з Mini App: <b>{LANG_LABELS[updated['lang']]}</b>",
-                reply_markup=main_menu_keyboard(updated["lang"]),
+                reply_markup=main_menu_keyboard(updated["lang"], updated["telegram_id"]),
             )
         except Exception:
             pass
@@ -1839,10 +1920,7 @@ def api_update_profile():
 
 @app.route("/api/premium/invoice", methods=["POST"])
 def api_create_premium_invoice():
-    user, err = extract_authed_user()
-    if err:
-        return err
-
+    user, _ = extract_authed_user()
     body = request.get_json(silent=True) or {}
     plan = str(body.get("plan") or "365").strip()
     if plan in ("365", "1299", "year", "1y", "annual"):

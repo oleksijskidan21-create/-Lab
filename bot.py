@@ -288,6 +288,7 @@ def init_db() -> None:
                     premium_until INTEGER DEFAULT 0,
                     weekly_recipes_used INTEGER DEFAULT 0,
                     week_start INTEGER DEFAULT 0,
+                    active_recipe_uid TEXT DEFAULT '',
                     pending_action TEXT DEFAULT NULL,
                     updated_at INTEGER DEFAULT 0
                 )
@@ -343,6 +344,7 @@ def init_db() -> None:
                 "premium_until": "INTEGER DEFAULT 0",
                 "weekly_recipes_used": "INTEGER DEFAULT 0",
                 "week_start": "INTEGER DEFAULT 0",
+                "active_recipe_uid": "TEXT DEFAULT ''",
                 "pending_action": "TEXT DEFAULT NULL",
                 "updated_at": "INTEGER DEFAULT 0",
             }
@@ -617,7 +619,7 @@ def get_or_create_user(telegram_id: int, tg_first_name: str = "", tg_lang: Optio
 
 
 def update_user_fields(telegram_id: int, **fields: Any) -> Dict[str, Any]:
-    allowed = {"custom_name", "city", "lang", "premium_until", "weekly_recipes_used", "week_start", "pending_action"}
+    allowed = {"custom_name", "city", "lang", "premium_until", "weekly_recipes_used", "week_start", "active_recipe_uid", "pending_action"}
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return get_or_create_user(telegram_id)
@@ -2533,7 +2535,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       margin: 0;
       padding: 14px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: #f6f2ec;
+      background: #fbf8f3;
       color: #1c2026;
     }
     .top-bar {
@@ -2604,12 +2606,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
     .info-line { margin: 5px 0; font-size: 14px; }
     .status-box { font-size: 13px; color: #2e7d32; font-weight: 600; margin-bottom: 6px; }
     .muted { font-size: 13px; color: #5b6370; line-height: 1.45; }
-    .recipe-item {
-      border-top: 1px solid #eee6da;
-      padding: 12px 0;
-    }
-    .recipe-item:first-child { border-top: none; padding-top: 0; }
-    .recipe-block { margin-top: 6px; font-size: 13px; line-height: 1.45; }
+    .err-text { color: #c62828; font-weight: 600; }
     .recipe-pill {
       display: inline-block;
       background: #f6efe6;
@@ -2621,7 +2618,220 @@ MINI_APP_HTML = """<!DOCTYPE html>
       margin-top: 6px;
       margin-right: 6px;
     }
-    .err-text { color: #c62828; font-weight: 600; }
+
+    .recipe-hero-title {
+      font-size: 18px;
+      font-weight: 800;
+      color: #1c2026;
+      margin-bottom: 4px;
+    }
+    .portion-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin: 10px 0 12px;
+    }
+    .portion-label {
+      font-size: 16px;
+      font-weight: 700;
+      color: #1c2026;
+    }
+    .portion-stepper {
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .step-circle-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      border: 1px solid #d5cfc5;
+      background: #fff;
+      color: #1c2026;
+      font-weight: 700;
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .primary-cta-btn {
+      width: 100%;
+      padding: 13px 16px;
+      border-radius: 12px;
+      border: none;
+      background: #c85a32;
+      color: #fff;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+      margin-bottom: 14px;
+    }
+    .section-head-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin: 14px 0 8px;
+    }
+    .section-head-title {
+      font-size: 16px;
+      font-weight: 800;
+      color: #1c2026;
+    }
+    .section-count-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 22px;
+      height: 22px;
+      padding: 0 6px;
+      border-radius: 999px;
+      background: #f2ece2;
+      color: #4b525d;
+      font-size: 12px;
+      font-weight: 700;
+      margin-left: 6px;
+    }
+    .outline-shop-btn {
+      width: 100%;
+      padding: 11px 14px;
+      border-radius: 12px;
+      border: 1px solid #d6c5b5;
+      background: #fffaf4;
+      color: #c85a32;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      margin-top: 8px;
+    }
+    .ing-table-box {
+      border: 1px solid #eee7dc;
+      border-radius: 12px;
+      background: #fff;
+      overflow: hidden;
+    }
+    .ing-row-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 11px 12px;
+      border-bottom: 1px solid #f2ede4;
+      font-size: 14px;
+      gap: 10px;
+    }
+    .ing-row-item:last-child { border-bottom: none; }
+    .ing-amt-val { font-weight: 600; color: #2b3038; white-space: nowrap; }
+
+    .nut-summary-box {
+      border: 1px solid #eee7dc;
+      border-radius: 12px;
+      padding: 12px;
+      background: #fff;
+    }
+    .nut-top-kcal {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 8px;
+    }
+    .nut-kcal-big { font-size: 20px; font-weight: 800; }
+    .nut-kcal-sub { font-size: 13px; font-weight: 700; color: #5b6370; }
+    .macro-bar-track {
+      display: flex;
+      height: 7px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: #ece6dc;
+      margin-bottom: 10px;
+    }
+    .macro-bar-p { background: #16a34a; }
+    .macro-bar-f { background: #eab308; }
+    .macro-bar-c { background: #ea580c; }
+    .macro-legend-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .nut-grid-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    .nut-grid-table th {
+      font-size: 12px;
+      color: #6b7280;
+      font-weight: 700;
+      padding: 6px 4px;
+      border-bottom: 1px solid #efe9df;
+    }
+    .nut-grid-table td {
+      padding: 8px 4px;
+      border-bottom: 1px solid #f5f0e8;
+    }
+    .nut-grid-table tr:last-child td { border-bottom: none; }
+    .nut-sub-row td:first-child { padding-left: 16px; color: #6b7280; font-size: 12px; }
+    .nut-num-col { text-align: right; font-weight: 700; white-space: nowrap; }
+    .nut-100-col { text-align: right; color: #5b6370; white-space: nowrap; }
+
+    .start-cook-banner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: #f8ece3;
+      border-radius: 14px;
+      padding: 12px 14px;
+      margin-bottom: 10px;
+      cursor: pointer;
+    }
+    .start-cook-arrow {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      background: #c85a32;
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+    }
+    .step-card-box {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      padding: 10px 12px;
+      border: 1px solid #eee7dc;
+      border-radius: 12px;
+      background: #fff;
+      margin-bottom: 8px;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .step-num-badge {
+      min-width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: #f6ece4;
+      color: #c85a32;
+      font-weight: 800;
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .col-item-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 0;
+      border-top: 1px solid #eee6da;
+      flex-wrap: wrap;
+    }
+    .col-item-row:first-child { border-top: none; padding-top: 0; }
   </style>
 </head>
 <body>
@@ -2641,7 +2851,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
     <button id="tab-btn-account" class="tab-btn" onclick="switchTab('account')">👤 Акаунт</button>
   </div>
 
-  <!-- Вкладка 1: Рецепти та пошук продуктів у місті -->
   <div id="tab-recipes">
     <div class="card">
       <div id="lbl-new-recipe-title" style="font-weight:700; margin-bottom:6px;">✨ Новий рецепт або посилання</div>
@@ -2654,27 +2863,17 @@ MINI_APP_HTML = """<!DOCTYPE html>
       <div id="recipe-gen-status" class="muted" style="margin-top:6px;"></div>
     </div>
 
-    <div class="card">
-      <div style="font-weight:700; margin-bottom:4px;"><span id="lbl-where-buy">🛒 Де купити продукти</span> (<span id="stores-city-title">—</span>)</div>
-      <div id="stores-hint" class="muted" style="margin-bottom:8px;">
-        Знаходить продуктові магазини, супермаркети та ринки на карті вашого міста.
-      </div>
-      <div class="row" style="margin-bottom:8px;">
-        <div class="col">
-          <input id="inp-product" type="text" placeholder="Що купити? (напр. куряче філе, молоко...)" />
-        </div>
-        <button id="btn-find-stores" class="action sec" onclick="searchStoresForProduct()">🔍 Знайти поруч</button>
-      </div>
-      <div id="stores-list" class="row"></div>
+    <div class="card" id="active-recipe-card">
+      <div id="active-recipe-container" class="muted">Завантаження...</div>
     </div>
 
-    <div class="card">
-      <div id="lbl-recent-recipes" style="font-weight:700; margin-bottom:8px;">📖 Останні рецепти</div>
-      <div id="recipes-feed" class="muted">Завантаження...</div>
+    <div class="card hidden" id="active-recipe-shopping-box">
+      <div style="font-weight:700; margin-bottom:6px;"><span id="lbl-where-buy">🛒 Де купити продукти</span> (<span id="stores-city-title">—</span>)</div>
+      <div id="stores-hint" class="muted" style="margin-bottom:8px;"></div>
+      <div id="stores-list" class="row"></div>
     </div>
   </div>
 
-  <!-- Вкладка 2: Колекції -->
   <div id="tab-collections" class="hidden">
     <div class="card">
       <div id="lbl-new-col-title" style="font-weight:700; margin-bottom:6px;">📁 Мої колекції</div>
@@ -2691,12 +2890,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
       </div>
     </div>
     <div class="card">
-      <div id="lbl-saved-recipes" style="font-weight:700; margin-bottom:8px;">⭐ Збережені та улюблені рецепти</div>
+      <div id="lbl-saved-recipes" style="font-weight:700; margin-bottom:8px;">⭐ Рецепти в колекції</div>
       <div id="collections-feed" class="muted">Завантаження...</div>
     </div>
   </div>
 
-  <!-- Вкладка 3: Аерогрилі -->
   <div id="tab-airfryers" class="hidden">
     <div class="card">
       <div id="lbl-add-airfryer" style="font-weight:700; margin-bottom:6px;">➕ Додати або змінити аерогриль</div>
@@ -2724,7 +2922,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- Вкладка 4: Акаунт (Ім'я + Місто + Мова + Преміум) -->
   <div id="tab-account" class="hidden">
     <div class="card">
       <div id="status-text" class="status-box">Завантаження даних акаунту...</div>
@@ -2733,6 +2930,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
       <div class="info-line"><strong id="lbl-acc-city">Місто:</strong> <span id="val-city">—</span></div>
       <div class="info-line"><strong id="lbl-acc-lang">Мова:</strong> <span id="val-lang">—</span></div>
       <div class="info-line"><strong id="lbl-acc-plan">Тариф:</strong> <span id="val-plan">—</span></div>
+      <div class="info-line" id="row-acc-quota"><strong id="lbl-acc-quota">Залишилось генерацій (7д):</strong> <span id="val-quota">—</span></div>
+      <div class="info-line" id="row-acc-reset"><strong id="lbl-acc-reset">До скидання лічильника:</strong> <span id="val-reset">—</span></div>
     </div>
 
     <div class="card">
@@ -2754,11 +2953,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
     <div class="card">
       <div id="lbl-prem-title" style="font-weight:700; margin-bottom:4px;">💎 ЇжLab Преміум (Telegram Stars)</div>
-      <div id="lbl-prem-desc" class="muted" style="margin-bottom:8px;">
-        • Безлімітні рецепти та точний розрахунок КБЖВ<br/>
-        • Профілі аерогрилів та адаптація приготування<br/>
-        • Пошук продуктових магазинів, супермаркетів і ринків на карті вашого міста (включно з Google Картами за кордоном)
-      </div>
+      <div id="lbl-prem-desc" class="muted" style="margin-bottom:8px;"></div>
       <div class="row">
         <button id="btn-prem-30" class="action sec" onclick="requestInvoice('30')">⭐ 30 днів — 150 Stars</button>
         <button id="btn-prem-365" class="action" onclick="requestInvoice('365')">👑 1 рік (365 днів) — 1299 Stars</button>
@@ -2776,9 +2971,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
     let currentLang = "uk";
     let lastUser = null;
     let lastStores = null;
-    let lastRecipes = null;
+    let lastRecipes = [];
     let lastCollections = [];
     let lastAirfryers = [];
+    let activeRecipe = null;
+    let displayServings = 2;
     let editingAirfryerId = null;
     let selectedCollectionFilter = "ALL";
 
@@ -2791,15 +2988,37 @@ MINI_APP_HTML = """<!DOCTYPE html>
         newRecipeTitle: "✨ Новий рецепт або посилання",
         recipePlaceholder: "Назва страви або посилання на відео...",
         createBtn: "Створити",
+        emptyActiveRecipe: "Згенеруйте новий рецепт вище або оберіть рецепт із розділу «Колекції».",
+        portionsTitle: "Порції",
+        addWeekMenu: "📅 Додати в меню тижня",
+        addedWeekMenu: "✅ Додано в меню тижня",
+        ingredientsTitle: "Інгредієнти",
+        addToShopping: "🛒 Додати до списку покупок",
+        nutritionTitle: "Харчова цінність",
+        perServingKcal: "ккал на порцію",
+        proteinsLbl: "Білки",
+        fatsLbl: "Жири",
+        carbsLbl: "Вуглеводи",
+        per100Col: "На 100 г",
+        perServCol: "Порція",
+        energyRow: "Енергія",
+        fatRow: "Жири",
+        satFatRow: "з них насичені",
+        carbRow: "Вуглеводи",
+        sugarsRow: "з них цукри",
+        fiberRow: "Клітковина",
+        protRow: "Білки",
+        sodiumRow: "Натрій",
+        prepTitle: "Приготування",
+        startCooking: "Почати готувати",
+        portionsCountLbl: "порцій",
+        openSource: "🔗 Джерело",
         whereBuy: "🛒 Де купити продукти",
         storesHintUa: "Продуктові мережі та ринки на карті вашого міста в Україні:",
-        storesHintWorld: "Місто за межами України ({city}) — підтягнуто Google Карти з найближчими супермаркетами, продуктовими магазинами та ринками:",
-        productPlaceholder: "Що купити? (напр. куряче філе, молоко...)",
-        findNearbyBtn: "🔍 Знайти поруч",
-        recentRecipes: "📖 Останні рецепти",
-        emptyRecipes: "Поки немає рецептів. Введіть назву страви вище!",
-        savedRecipes: "⭐ Збережені та улюблені рецепти",
-        emptySaved: "Поки немає збережених рецептів.",
+        storesHintWorld: "Місто за межами України ({city}) — Google Карти з найближчими супермаркетами та ринками:",
+        savedRecipes: "⭐ Рецепти в колекції",
+        emptySaved: "У цій колекції поки немає рецептів.",
+        openRecipeBtn: "🍳 Відкрити рецепт",
         myAirfryers: "🍟 Мої аерогрилі",
         accName: "Ім'я:",
         accCity: "Місто:",
@@ -2814,27 +3033,16 @@ MINI_APP_HTML = """<!DOCTYPE html>
         saveProfileBtn: "💾 Зберегти Ім'я та Місто",
         refreshBtn: "🔄 Оновити",
         premTitle: "💎 ЇжLab Преміум (Telegram Stars)",
-        premDesc: "• Безлімітні рецепти та точний розрахунок КБЖВ<br/>• Профілі аерогрилів та адаптація приготування<br/>• Пошук продуктових магазинів, супермаркетів і ринків на карті вашого міста (включно з Google Картами за кордоном)",
+        premDesc: "• Безлімітні рецепти та детальний розрахунок КБЖВ<br/>• Профілі аерогрилів та адаптація приготування<br/>• Пошук продуктових магазинів, супермаркетів і ринків на карті вашого міста",
         prem30Btn: "⭐ 30 днів — 150 Stars",
         prem365Btn: "👑 1 рік (365 днів) — 1299 Stars",
         syncedStatus: "✅ Синхронізовано з ботом",
         savedStatus: "✅ Ім'я та місто збережено",
         generatingStatus: "⏳ Генеруємо рецепт та розраховуємо КБЖВ...",
         generatedStatus: "✅ Рецепт готовий!",
-        servingsUnit: "порц.",
-        openSource: "🔗 Перейти на джерело",
-        ingTitle: "Інгредієнти:",
-        stepsTitle: "Приготування:",
-        kbzhuServ: "На порцію",
-        kbzhu100: "На 100 г",
         kcalUnit: "ккал",
-        protUnit: "Б",
-        fatUnit: "Ж",
-        carbUnit: "В",
+        mgUnit: "мг",
         gramUnit: "г",
-        airTipLabel: "🍟 Аерогриль:",
-        favBtn: "⭐ В улюблене",
-        favSavedBtn: "⭐ В улюбленому",
         invoiceSent: "💳 Рахунок на {stars} Stars надіслано у чат із ботом"
       },
       en: {
@@ -2842,18 +3050,40 @@ MINI_APP_HTML = """<!DOCTYPE html>
         tabCollections: "📁 Collections",
         tabAirfryers: "🍟 Air Fryers",
         tabAccount: "👤 Account",
-        newRecipeTitle: "✨ New recipe or video link",
+        newRecipeTitle: "✨ New recipe or link",
         recipePlaceholder: "Dish name or video/recipe URL...",
         createBtn: "Create",
+        emptyActiveRecipe: "Generate a new recipe above or pick a recipe from Collections.",
+        portionsTitle: "Servings",
+        addWeekMenu: "📅 Add to weekly menu",
+        addedWeekMenu: "✅ Added to weekly menu",
+        ingredientsTitle: "Ingredients",
+        addToShopping: "🛒 Add to shopping list",
+        nutritionTitle: "Nutrition facts",
+        perServingKcal: "kcal per serving",
+        proteinsLbl: "Protein",
+        fatsLbl: "Fat",
+        carbsLbl: "Carbs",
+        per100Col: "Per 100 g",
+        perServCol: "Serving",
+        energyRow: "Energy",
+        fatRow: "Fat",
+        satFatRow: "of which saturates",
+        carbRow: "Carbohydrate",
+        sugarsRow: "of which sugars",
+        fiberRow: "Fiber",
+        protRow: "Protein",
+        sodiumRow: "Sodium",
+        prepTitle: "Preparation",
+        startCooking: "Start cooking",
+        portionsCountLbl: "servings",
+        openSource: "🔗 Source",
         whereBuy: "🛒 Where to buy groceries",
         storesHintUa: "Grocery chains and markets on your city map in Ukraine:",
-        storesHintWorld: "City outside Ukraine ({city}) — Google Maps loaded with nearby supermarkets, grocery stores, and markets:",
-        productPlaceholder: "What to buy? (e.g. chicken breast, milk...)",
-        findNearbyBtn: "🔍 Find nearby",
-        recentRecipes: "📖 Recent recipes",
-        emptyRecipes: "No recipes yet. Enter a dish name above!",
-        savedRecipes: "⭐ Saved & favorite recipes",
-        emptySaved: "No saved recipes yet.",
+        storesHintWorld: "City outside Ukraine ({city}) — Google Maps with nearby supermarkets and markets:",
+        savedRecipes: "⭐ Recipes in collection",
+        emptySaved: "No recipes in this collection yet.",
+        openRecipeBtn: "🍳 Open recipe",
         myAirfryers: "🍟 My air fryers",
         accName: "Name:",
         accCity: "City:",
@@ -2868,27 +3098,16 @@ MINI_APP_HTML = """<!DOCTYPE html>
         saveProfileBtn: "💾 Save Name & City",
         refreshBtn: "🔄 Refresh",
         premTitle: "💎 ЇжLab Premium (Telegram Stars)",
-        premDesc: "• Unlimited recipes & exact calorie/macro breakdown<br/>• Air fryer profiles & cooking adaptation<br/>• Grocery stores, supermarkets & markets on your city map (including Google Maps worldwide)",
+        premDesc: "• Unlimited recipes & detailed macro/nutrition breakdown<br/>• Air fryer profiles & cooking adaptation<br/>• Grocery stores, supermarkets & markets on your city map",
         prem30Btn: "⭐ 30 days — 150 Stars",
         prem365Btn: "👑 1 year (365 days) — 1299 Stars",
         syncedStatus: "✅ Synced with bot",
         savedStatus: "✅ Name and city saved",
         generatingStatus: "⏳ Generating recipe & macros...",
         generatedStatus: "✅ Recipe ready!",
-        servingsUnit: "serv.",
-        openSource: "🔗 Open source",
-        ingTitle: "Ingredients:",
-        stepsTitle: "Instructions:",
-        kbzhuServ: "Per serving",
-        kbzhu100: "Per 100 g",
         kcalUnit: "kcal",
-        protUnit: "P",
-        fatUnit: "F",
-        carbUnit: "C",
+        mgUnit: "mg",
         gramUnit: "g",
-        airTipLabel: "🍟 Air Fryer:",
-        favBtn: "⭐ Save to favorites",
-        favSavedBtn: "⭐ Favorited",
         invoiceSent: "💳 Invoice for {stars} Stars sent to your bot chat"
       },
       ru: {
@@ -2899,15 +3118,37 @@ MINI_APP_HTML = """<!DOCTYPE html>
         newRecipeTitle: "✨ Новый рецепт или ссылка",
         recipePlaceholder: "Название блюда или ссылка на видео...",
         createBtn: "Создать",
+        emptyActiveRecipe: "Сгенерируйте новый рецепт выше или выберите рецепт из раздела «Коллекции».",
+        portionsTitle: "Порции",
+        addWeekMenu: "📅 Добавить в меню недели",
+        addedWeekMenu: "✅ Добавлено в меню недели",
+        ingredientsTitle: "Ингредиенты",
+        addToShopping: "🛒 Добавить в список покупок",
+        nutritionTitle: "Пищевая ценность",
+        perServingKcal: "ккал на порцию",
+        proteinsLbl: "Белки",
+        fatsLbl: "Жиры",
+        carbsLbl: "Углеводы",
+        per100Col: "На 100 г",
+        perServCol: "Порция",
+        energyRow: "Энергия",
+        fatRow: "Жиры",
+        satFatRow: "из них насыщенные",
+        carbRow: "Углеводы",
+        sugarsRow: "из них сахара",
+        fiberRow: "Клетчатка",
+        protRow: "Белки",
+        sodiumRow: "Натрий",
+        prepTitle: "Приготовление",
+        startCooking: "Начать готовить",
+        portionsCountLbl: "порций",
+        openSource: "🔗 Источник",
         whereBuy: "🛒 Где купить продукты",
         storesHintUa: "Продуктовые сети и рынки на карте вашего города в Украине:",
-        storesHintWorld: "Город за пределами Украины ({city}) — подтянуты Google Карты с ближайшими супермаркетами, магазинами и рынками:",
-        productPlaceholder: "Что купить? (напр. куриное филе, молоко...)",
-        findNearbyBtn: "🔍 Найти рядом",
-        recentRecipes: "📖 Последние рецепты",
-        emptyRecipes: "Пока нет рецептов. Введите название блюда выше!",
-        savedRecipes: "⭐ Сохранённые и избранные рецепты",
-        emptySaved: "Пока нет сохранённых рецептов.",
+        storesHintWorld: "Город за пределами Украины ({city}) — Google Карты с ближайшими супермаркетами и рынками:",
+        savedRecipes: "⭐ Рецепты в коллекции",
+        emptySaved: "В этой коллекции пока нет рецептов.",
+        openRecipeBtn: "🍳 Открыть рецепт",
         myAirfryers: "🍟 Мои аэрогрили",
         accName: "Имя:",
         accCity: "Город:",
@@ -2922,27 +3163,16 @@ MINI_APP_HTML = """<!DOCTYPE html>
         saveProfileBtn: "💾 Сохранить Имя и Город",
         refreshBtn: "🔄 Обновить",
         premTitle: "💎 ЇжLab Премиум (Telegram Stars)",
-        premDesc: "• Безлимитные рецепты и точный расчёт КБЖУ<br/>• Профили аэрогрилей и адаптация приготовления<br/>• Поиск продуктовых магазинов, супермаркетов и рынков на карте вашего города (включая Google Карты за рубежом)",
+        premDesc: "• Безлимитные рецепты и детальный расчёт КБЖУ<br/>• Профили аэрогрилей и адаптация приготовления<br/>• Поиск продуктовых магазинов, супермаркетов и рынков на карте вашего города",
         prem30Btn: "⭐ 30 дней — 150 Stars",
         prem365Btn: "👑 1 год (365 дней) — 1299 Stars",
         syncedStatus: "✅ Синхронизировано с ботом",
         savedStatus: "✅ Имя и город сохранены",
         generatingStatus: "⏳ Генерируем рецепт и рассчитываем КБЖУ...",
         generatedStatus: "✅ Рецепт готов!",
-        servingsUnit: "порц.",
-        openSource: "🔗 Перейти на источник",
-        ingTitle: "Ингредиенты:",
-        stepsTitle: "Приготовление:",
-        kbzhuServ: "На порцию",
-        kbzhu100: "На 100 г",
         kcalUnit: "ккал",
-        protUnit: "Б",
-        fatUnit: "Ж",
-        carbUnit: "У",
+        mgUnit: "мг",
         gramUnit: "г",
-        airTipLabel: "🍟 Аэрогриль:",
-        favBtn: "⭐ В избранное",
-        favSavedBtn: "⭐ В избранном",
         invoiceSent: "💳 Счёт на {stars} Stars отправлен в чат с ботом"
       }
     };
@@ -2985,9 +3215,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
       setPh("inp-recipe-prompt", t("recipePlaceholder"));
       setTxt("btn-create-recipe", t("createBtn"));
       setTxt("lbl-where-buy", t("whereBuy"));
-      setPh("inp-product", t("productPlaceholder"));
-      setTxt("btn-find-stores", t("findNearbyBtn"));
-      setTxt("lbl-recent-recipes", t("recentRecipes"));
       setTxt("lbl-saved-recipes", t("savedRecipes"));
       setTxt("lbl-my-airfryers", t("myAirfryers"));
       setTxt("lbl-acc-name", t("accName"));
@@ -3063,11 +3290,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
     }
 
     function switchTab(tabName) {
-      ["recipes", "collections", "airfryers", "account"].forEach(t => {
-        const panel = document.getElementById("tab-" + t);
-        const btn = document.getElementById("tab-btn-" + t);
-        if (panel) panel.classList.toggle("hidden", t !== tabName);
-        if (btn) btn.classList.toggle("active", t === tabName);
+      ["recipes", "collections", "airfryers", "account"].forEach(tName => {
+        const panel = document.getElementById("tab-" + tName);
+        const btn = document.getElementById("tab-btn-" + tName);
+        if (panel) panel.classList.toggle("hidden", tName !== tabName);
+        if (btn) btn.classList.toggle("active", tName === tabName);
       });
     }
 
@@ -3109,63 +3336,235 @@ MINI_APP_HTML = """<!DOCTYPE html>
       });
     }
 
-    function buildRecipeCardElement(r) {
-      const div = document.createElement("div");
-      div.className = "recipe-item";
+    function fmtNum(val, decimals = 1) {
+      const n = Number(val);
+      if (Number.isNaN(n)) return "0";
+      if (decimals === 0) return String(Math.round(n));
+      const fixed = n.toFixed(decimals);
+      return fixed.replace(/\.0$/, "");
+    }
 
-      const srcHtml = r.source_url
-        ? ` · <a href="${esc(r.source_url)}" target="_blank" rel="noopener noreferrer">${esc(t("openSource"))}</a>`
-        : "";
+    function scaleAmountString(rawAmt, ratio) {
+      const s = String(rawAmt || "").trim();
+      if (!s || ratio === 1) return s;
+      return s.replace(/(\d+(?:[.,]\d+)?)/g, (m) => {
+        const num = parseFloat(m.replace(",", "."));
+        if (Number.isNaN(num)) return m;
+        const scaled = num * ratio;
+        const formatted = Math.abs(scaled - Math.round(scaled)) < 0.05
+          ? String(Math.round(scaled))
+          : scaled.toFixed(1).replace(/\.0$/, "");
+        return m.includes(",") ? formatted.replace(".", ",") : formatted;
+      });
+    }
 
-      const ingItems = (r.ingredients || [])
-        .map(i => `• ${esc(i.name)}${i.amount ? " — " + esc(i.amount) : ""}`)
-        .join("<br/>");
+    function adjustPortions(delta) {
+      const nextVal = Math.max(1, Math.min(20, (displayServings || 2) + delta));
+      if (nextVal !== displayServings) {
+        displayServings = nextVal;
+        renderSingleActiveRecipe(activeRecipe);
+      }
+    }
 
-      const stepItems = (r.steps || [])
-        .map((st, idx) => `${idx + 1}. ${esc(st)}`)
-        .join("<br/>");
+    function addActiveRecipeToWeekMenu() {
+      if (!activeRecipe || !activeRecipe.recipe_uid) return;
+      toggleFavoriteInApp(activeRecipe.recipe_uid);
+      const btn = document.getElementById("btn-add-week-menu");
+      if (btn) btn.textContent = t("addedWeekMenu");
+    }
 
-      const nps = r.nutrition_per_serving || {};
-      const n100 = r.nutrition_per_100g || {};
+    function openShoppingForActiveRecipe() {
+      const shopCard = document.getElementById("active-recipe-shopping-box");
+      if (!shopCard) return;
+      shopCard.classList.remove("hidden");
+      if (lastStores) renderStores(lastStores);
+      shopCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
 
-      const nutServHtml = nps.kcal
-        ? `<span class="recipe-pill">🔥 ${esc(t("kbzhuServ"))}: ${esc(nps.kcal)} ${esc(t("kcalUnit"))} (${esc(t("protUnit"))}: ${esc(nps.p || 0)}${esc(t("gramUnit"))}, ${esc(t("fatUnit"))}: ${esc(nps.f || 0)}${esc(t("gramUnit"))}, ${esc(t("carbUnit"))}: ${esc(nps.c || 0)}${esc(t("gramUnit"))})</span>`
-        : "";
+    function scrollToStepsSection() {
+      const el = document.getElementById("recipe-steps-anchor");
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
 
-      const nut100Html = n100.kcal
-        ? `<span class="recipe-pill">⚖️ ${esc(t("kbzhu100"))}: ${esc(n100.kcal)} ${esc(t("kcalUnit"))} (${esc(t("protUnit"))}: ${esc(n100.p || 0)}${esc(t("gramUnit"))}, ${esc(t("fatUnit"))}: ${esc(n100.f || 0)}${esc(t("gramUnit"))}, ${esc(t("carbUnit"))}: ${esc(n100.c || 0)}${esc(t("gramUnit"))})</span>`
-        : "";
+    function renderSingleActiveRecipe(rec) {
+      const container = document.getElementById("active-recipe-container");
+      if (!container) return;
+      activeRecipe = rec || null;
+      if (!rec) {
+        container.innerHTML = `<div class="muted">${esc(t("emptyActiveRecipe"))}</div>`;
+        return;
+      }
 
-      const airHtml = r.airfryer_tip
-        ? `<div class="recipe-block"><strong>${esc(t("airTipLabel"))}</strong><br/>${r.airfryer_tip}</div>`
-        : "";
+      const baseServ = Math.max(1, Number(rec.servings || 2));
+      if (!displayServings || displayServings < 1) displayServings = baseServ;
+      const ratio = displayServings / baseServ;
 
-      const favLabel = r.is_favorite ? t("favSavedBtn") : t("favBtn");
-      const adaptLbl = currentLang === "en" ? "🍟 Adapt to air fryer" : (currentLang === "ru" ? "🍟 Под мой аэрогриль" : "🍟 Під мій аерогриль");
-      const noColLbl = currentLang === "en" ? "— No collection —" : (currentLang === "ru" ? "— Без коллекции —" : "— Без колекції —");
-      const curCol = String(r.collection_name || "").trim();
-      const colOpts = [`<option value="">${esc(noColLbl)}</option>`]
-        .concat((lastCollections || []).map(c => {
-          const sel = curCol.toLowerCase() === String(c.name || "").trim().toLowerCase() ? "selected" : "";
-          return `<option value="${esc(c.name)}" ${sel}>📁 ${esc(c.name)}</option>`;
-        }))
-        .join("");
+      const nps = rec.nutrition_per_serving || {};
+      const n100 = rec.nutrition_per_100g || {};
 
-      div.innerHTML = `
-        <div style="font-size:15px;"><strong>🍳 ${esc(r.title)}</strong> (${esc(r.servings || 2)} ${esc(t("servingsUnit"))})${srcHtml}</div>
-        ${ingItems ? `<div class="recipe-block"><strong>${esc(t("ingTitle"))}</strong><br/>${ingItems}</div>` : ""}
-        ${stepItems ? `<div class="recipe-block"><strong>${esc(t("stepsTitle"))}</strong><br/>${stepItems}</div>` : ""}
-        <div>${nutServHtml}${nut100Html}</div>
-        ${airHtml}
-        <div class="row" style="align-items:center;">
-          <button class="action sec" onclick="toggleFavoriteInApp('${esc(r.recipe_uid)}')">${esc(favLabel)}</button>
-          <button class="action sec" onclick="adaptRecipeAirfryerInApp('${esc(r.recipe_uid)}', this)">${esc(adaptLbl)}</button>
-          <select style="padding:9px 10px; border-radius:10px; border:1px solid #cfd6df; font-size:13px; background:#fff;" onchange="changeRecipeCollectionInApp('${esc(r.recipe_uid)}', this.value)">
-            ${colOpts}
-          </select>
+      const baseKcalServ = Number(nps.kcal || 300);
+      const baseWeightServ = Number(nps.weight_g || 280);
+      const pServ = Number(nps.p || 20) * ratio;
+      const fServ = Number(nps.f || 12) * ratio;
+      const cServ = Number(nps.c || 24) * ratio;
+      const kcalServ = baseKcalServ * ratio;
+      const weightServ = Math.round(baseWeightServ * ratio);
+
+      const kcal100 = Number(n100.kcal || (baseWeightServ > 0 ? (baseKcalServ * 100) / baseWeightServ : 120));
+      const p100 = Number(n100.p || (baseWeightServ > 0 ? (Number(nps.p || 20) * 100) / baseWeightServ : 8));
+      const f100 = Number(n100.f || (baseWeightServ > 0 ? (Number(nps.f || 12) * 100) / baseWeightServ : 5));
+      const c100 = Number(n100.c || (baseWeightServ > 0 ? (Number(nps.c || 24) * 100) / baseWeightServ : 10));
+
+      const satFatServ = fServ * 0.32;
+      const satFat100 = f100 * 0.32;
+      const sugarsServ = cServ * 0.16;
+      const sugars100 = c100 * 0.16;
+      const fiberServ = Math.max(1.5, cServ * 0.14);
+      const fiber100 = Math.max(0.8, c100 * 0.14);
+      const sodiumServ = Math.round(140 + pServ * 12);
+      const sodium100 = Math.round(baseWeightServ > 0 ? (sodiumServ * 100) / baseWeightServ : 150);
+
+      const macroTotal = Math.max(1, pServ + fServ + cServ);
+      const pPct = Math.round((pServ / macroTotal) * 100);
+      const fPct = Math.round((fServ / macroTotal) * 100);
+      const cPct = Math.max(0, 100 - pPct - fPct);
+
+      const ings = rec.ingredients || [];
+      const ingRowsHtml = ings.map(i => `
+        <div class="ing-row-item">
+          <span>${esc(i.name)}</span>
+          <span class="ing-amt-val">${esc(scaleAmountString(i.amount || "", ratio))}</span>
         </div>
+      `).join("");
+
+      const steps = rec.steps || [];
+      const stepsHtml = steps.map((st, idx) => `
+        <div class="step-card-box">
+          <span class="step-num-badge">${idx + 1}</span>
+          <div>${esc(st)}</div>
+        </div>
+      `).join("");
+
+      const srcLinkHtml = rec.source_url
+        ? `<div style="margin-bottom:8px;"><a href="${esc(rec.source_url)}" target="_blank" rel="noopener noreferrer">${esc(t("openSource"))}</a></div>`
+        : "";
+
+      const airTipHtml = rec.airfryer_tip
+        ? `<div class="recipe-pill" style="margin-bottom:10px;">🍟 ${rec.airfryer_tip}</div>`
+        : "";
+
+      container.innerHTML = `
+        <div class="recipe-hero-title">${esc(rec.title)}</div>
+        ${srcLinkHtml}
+        <div class="portion-bar">
+          <span class="portion-label">${esc(t("portionsTitle"))}</span>
+          <div class="portion-stepper">
+            <button class="step-circle-btn" onclick="adjustPortions(-1)">−</button>
+            <span>${displayServings}</span>
+            <button class="step-circle-btn" onclick="adjustPortions(1)">+</button>
+          </div>
+        </div>
+
+        <button id="btn-add-week-menu" class="primary-cta-btn" onclick="addActiveRecipeToWeekMenu()">
+          ${esc(rec.is_favorite ? t("addedWeekMenu") : t("addWeekMenu"))}
+        </button>
+
+        <div class="section-head-row">
+          <div>
+            <span class="section-head-title">${esc(t("ingredientsTitle"))}</span>
+            <span class="section-count-badge">${ings.length}</span>
+          </div>
+        </div>
+        <div class="ing-table-box">${ingRowsHtml}</div>
+        <button class="outline-shop-btn" onclick="openShoppingForActiveRecipe()">${esc(t("addToShopping"))}</button>
+
+        <div class="section-head-row">
+          <span class="section-head-title">${esc(t("nutritionTitle"))}</span>
+        </div>
+        <div class="nut-summary-box">
+          <div class="nut-top-kcal">
+            <div><span class="nut-kcal-big">${fmtNum(kcalServ, 0)}</span> <span>${esc(t("perServingKcal"))}</span></div>
+            <div class="nut-kcal-sub">~${weightServ}${esc(t("gramUnit"))}</div>
+          </div>
+          <div class="macro-bar-track">
+            <div class="macro-bar-p" style="width:${pPct}%"></div>
+            <div class="macro-bar-f" style="width:${fPct}%"></div>
+            <div class="macro-bar-c" style="width:${cPct}%"></div>
+          </div>
+          <div class="macro-legend-row">
+            <span style="color:#15803d;">● ${esc(t("proteinsLbl"))} ${fmtNum(pServ, 0)} ${esc(t("gramUnit"))}</span>
+            <span style="color:#ca8a04;">● ${esc(t("fatsLbl"))} ${fmtNum(fServ, 0)} ${esc(t("gramUnit"))}</span>
+            <span style="color:#ea580c;">● ${esc(t("carbsLbl"))} ${fmtNum(cServ, 0)} ${esc(t("gramUnit"))}</span>
+          </div>
+          <table class="nut-grid-table">
+            <thead>
+              <tr>
+                <th></th>
+                <th class="nut-100-col">${esc(t("per100Col"))}</th>
+                <th class="nut-num-col">${esc(t("perServCol"))}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>${esc(t("energyRow"))}</strong></td>
+                <td class="nut-100-col">${fmtNum(kcal100, 0)} ${esc(t("kcalUnit"))}</td>
+                <td class="nut-num-col"><strong>${fmtNum(kcalServ, 0)} ${esc(t("kcalUnit"))}</strong></td>
+              </tr>
+              <tr>
+                <td><strong>${esc(t("fatRow"))}</strong></td>
+                <td class="nut-100-col">${fmtNum(f100, 1)} ${esc(t("gramUnit"))}</td>
+                <td class="nut-num-col">${fmtNum(fServ, 0)} ${esc(t("gramUnit"))}</td>
+              </tr>
+              <tr class="nut-sub-row">
+                <td>${esc(t("satFatRow"))}</td>
+                <td class="nut-100-col">${fmtNum(satFat100, 1)} ${esc(t("gramUnit"))}</td>
+                <td class="nut-num-col">${fmtNum(satFatServ, 0)} ${esc(t("gramUnit"))}</td>
+              </tr>
+              <tr>
+                <td><strong>${esc(t("carbRow"))}</strong></td>
+                <td class="nut-100-col">${fmtNum(c100, 1)} ${esc(t("gramUnit"))}</td>
+                <td class="nut-num-col">${fmtNum(cServ, 0)} ${esc(t("gramUnit"))}</td>
+              </tr>
+              <tr class="nut-sub-row">
+                <td>${esc(t("sugarsRow"))}</td>
+                <td class="nut-100-col">${fmtNum(sugars100, 0)} ${esc(t("gramUnit"))}</td>
+                <td class="nut-num-col">${fmtNum(sugarsServ, 0)} ${esc(t("gramUnit"))}</td>
+              </tr>
+              <tr>
+                <td><strong>${esc(t("fiberRow"))}</strong></td>
+                <td class="nut-100-col">${fmtNum(fiber100, 0)} ${esc(t("gramUnit"))}</td>
+                <td class="nut-num-col">${fmtNum(fiberServ, 0)} ${esc(t("gramUnit"))}</td>
+              </tr>
+              <tr>
+                <td><strong>${esc(t("protRow"))}</strong></td>
+                <td class="nut-100-col">${fmtNum(p100, 1)} ${esc(t("gramUnit"))}</td>
+                <td class="nut-num-col">${fmtNum(pServ, 0)} ${esc(t("gramUnit"))}</td>
+              </tr>
+              <tr>
+                <td><strong>${esc(t("sodiumRow"))}</strong></td>
+                <td class="nut-100-col">${sodium100} ${esc(t("mgUnit"))}</td>
+                <td class="nut-num-col">${sodiumServ} ${esc(t("mgUnit"))}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div id="recipe-steps-anchor" class="section-head-row">
+          <div>
+            <span class="section-head-title">${esc(t("prepTitle"))}</span>
+            <span class="section-count-badge">${steps.length}</span>
+          </div>
+        </div>
+        ${airTipHtml}
+        <div class="start-cook-banner" onclick="scrollToStepsSection()">
+          <div>
+            <div style="font-weight:800; font-size:15px;">${esc(t("startCooking"))}</div>
+            <div class="muted">${displayServings} ${esc(t("portionsCountLbl"))}</div>
+          </div>
+          <span class="start-cook-arrow">→</span>
+        </div>
+        <div>${stepsHtml}</div>
       `;
-      return div;
     }
 
     function renderCollectionsChips(collections) {
@@ -3181,7 +3580,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       allBtn.onclick = () => {
         selectedCollectionFilter = "ALL";
         renderCollectionsChips(lastCollections);
-        renderRecipesList(lastRecipes);
+        renderCollectionRecipesList(lastRecipes);
       };
       box.appendChild(allBtn);
 
@@ -3195,7 +3594,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         b.onclick = () => {
           selectedCollectionFilter = c.name;
           renderCollectionsChips(lastCollections);
-          renderRecipesList(lastRecipes);
+          renderCollectionRecipesList(lastRecipes);
         };
         box.appendChild(b);
       });
@@ -3220,52 +3619,62 @@ MINI_APP_HTML = """<!DOCTYPE html>
       feed.innerHTML = "";
       lastAirfryers.forEach(af => {
         const row = document.createElement("div");
-        row.className = "recipe-item";
+        row.className = "col-item-row";
         const isAct = Number(af.is_active) === 1;
         const badge = isAct ? "✅" : "⚪";
         const useLbl = currentLang === "en" ? "Use" : (currentLang === "ru" ? "Выбрать" : "Обрати");
         row.innerHTML = `
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-            <div><strong>${badge} ${esc(af.model_name)}</strong> (${esc(af.volume_l)} L, ${esc(af.power_w)} W)</div>
-            <div style="display:flex; gap:6px;">
-              ${!isAct ? `<button class="action sec" onclick="activateAirfryerInApp(${af.id})">${esc(useLbl)}</button>` : ""}
-              <button class="action sec" onclick="startEditAirfryerInApp(${af.id})">✏️</button>
-              <button class="action sec" onclick="deleteAirfryerInApp(${af.id})">🗑</button>
-            </div>
+          <div><strong>${badge} ${esc(af.model_name)}</strong> (${esc(af.volume_l)} L, ${esc(af.power_w)} W)</div>
+          <div style="display:flex; gap:6px;">
+            ${!isAct ? `<button class="action sec" onclick="activateAirfryerInApp(${af.id})">${esc(useLbl)}</button>` : ""}
+            <button class="action sec" onclick="startEditAirfryerInApp(${af.id})">✏️</button>
+            <button class="action sec" onclick="deleteAirfryerInApp(${af.id})">🗑</button>
           </div>
         `;
         feed.appendChild(row);
       });
     }
 
-    function renderRecipesList(recipes) {
-      const feed = document.getElementById("recipes-feed");
-      const colFeed = document.getElementById("collections-feed");
-      lastRecipes = recipes || [];
-      if (!feed) return;
-      if (!recipes || !recipes.length) {
-        feed.textContent = t("emptyRecipes");
-        if (colFeed) colFeed.textContent = t("emptySaved");
-        return;
-      }
-      feed.innerHTML = "";
-      if (colFeed) colFeed.innerHTML = "";
-      recipes.forEach(r => {
-        feed.appendChild(buildRecipeCardElement(r));
-        if (colFeed) {
-          if (selectedCollectionFilter === "ALL") {
-            if (r.is_favorite) colFeed.appendChild(buildRecipeCardElement(r));
-          } else if (String(r.collection_name || "").trim().toLowerCase() === selectedCollectionFilter.trim().toLowerCase()) {
-            colFeed.appendChild(buildRecipeCardElement(r));
-          }
-        }
-      });
-      if (colFeed && !colFeed.children.length) {
-        colFeed.textContent = t("emptySaved");
+    async function selectRecipeFromCollection(recipeUid) {
+      const data = await callApi("/api/recipes/select_active", "POST", { recipe_uid: recipeUid });
+      if (data && data.ok && data.active_recipe) {
+        displayServings = Number(data.active_recipe.servings || 2);
+        renderSingleActiveRecipe(data.active_recipe);
+        switchTab("recipes");
       }
     }
 
-    function renderProfile(user, storesPayload, recipes, collections) {
+    function renderCollectionRecipesList(recipes) {
+      const colFeed = document.getElementById("collections-feed");
+      lastRecipes = recipes || [];
+      if (!colFeed) return;
+      const filtered = (recipes || []).filter(r => {
+        if (selectedCollectionFilter === "ALL") return Boolean(r.is_favorite) || Boolean(r.collection_name);
+        return String(r.collection_name || "").trim().toLowerCase() === selectedCollectionFilter.trim().toLowerCase();
+      });
+
+      if (!filtered.length) {
+        colFeed.textContent = t("emptySaved");
+        return;
+      }
+
+      colFeed.innerHTML = "";
+      filtered.forEach(r => {
+        const kcalVal = (r.nutrition_per_serving && r.nutrition_per_serving.kcal) ? `${r.nutrition_per_serving.kcal} ${t("kcalUnit")}` : "";
+        const row = document.createElement("div");
+        row.className = "col-item-row";
+        row.innerHTML = `
+          <div>
+            <div><strong>🍳 ${esc(r.title)}</strong></div>
+            <div class="muted">${esc(r.servings || 2)} ${esc(t("portionsCountLbl"))}${kcalVal ? " · " + esc(kcalVal) : ""}</div>
+          </div>
+          <button class="action" onclick="selectRecipeFromCollection('${esc(r.recipe_uid)}')">${esc(t("openRecipeBtn"))}</button>
+        `;
+        colFeed.appendChild(row);
+      });
+    }
+
+    function renderProfile(user, storesPayload, recipes, collections, quotaObj) {
       if (!user) return;
       lastUser = user;
       const lang = user.lang || "uk";
@@ -3290,6 +3699,20 @@ MINI_APP_HTML = """<!DOCTYPE html>
           : t("planBasic")
       );
 
+      const qRow = document.getElementById("row-acc-quota");
+      const rRow = document.getElementById("row-acc-reset");
+      if (user.is_premium) {
+        if (qRow) qRow.classList.add("hidden");
+        if (rRow) rRow.classList.add("hidden");
+      } else if (quotaObj) {
+        if (qRow) qRow.classList.remove("hidden");
+        if (rRow) rRow.classList.remove("hidden");
+        setTxt("lbl-acc-quota", lang === "en" ? "Generations left (7d):" : (lang === "ru" ? "Осталось генераций (7д):" : "Залишилось генерацій (7д):"));
+        setTxt("lbl-acc-reset", lang === "en" ? "Reset in:" : (lang === "ru" ? "До сброса счётчика:" : "До скидання лічильника:"));
+        setTxt("val-quota", `${quotaObj.remaining ?? 0} / ${quotaObj.limit ?? 10}`);
+        setTxt("val-reset", quotaObj.reset_in_text || "—");
+      }
+
       const nameInp = document.getElementById("inp-name");
       const cityInp = document.getElementById("inp-city");
       if (nameInp) nameInp.value = user.custom_name || user.name || "";
@@ -3302,7 +3725,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (afTab) afTab.textContent = (lang === "en" ? "🍟 Air Fryers" : (lang === "ru" ? "🍟 Аэрогрили" : "🍟 Аерогрилі")) + (isPrem ? "" : " 🔒");
       if (collections) renderCollectionsChips(collections);
       if (storesPayload) renderStores(storesPayload);
-      if (recipes) renderRecipesList(recipes);
+      if (recipes) renderCollectionRecipesList(recipes);
       setTxt("status-text", t("syncedStatus"));
     }
 
@@ -3326,28 +3749,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (data && data.ok) {
         selectedCollectionFilter = "ALL";
         refreshAccount();
-      }
-    }
-
-    async function changeRecipeCollectionInApp(recipeUid, collectionName) {
-      const data = await callApi("/api/recipes/collection", "POST", {
-        recipe_uid: recipeUid,
-        collection_name: collectionName
-      });
-      if (data && data.ok) {
-        refreshAccount();
-      }
-    }
-
-    async function adaptRecipeAirfryerInApp(recipeUid, btnEl) {
-      if (btnEl) btnEl.disabled = true;
-      try {
-        const data = await callApi("/api/recipes/adapt_airfryer", "POST", { recipe_uid: recipeUid });
-        if (data && data.ok) {
-          refreshAccount();
-        }
-      } finally {
-        if (btnEl) btnEl.disabled = false;
       }
     }
 
@@ -3434,7 +3835,14 @@ MINI_APP_HTML = """<!DOCTYPE html>
       try {
         const data = await callApi("/api/user/profile", "GET", null);
         if (data && data.ok && data.user) {
-          renderProfile(data.user, data.city_stores, data.recipes, data.collections);
+          renderProfile(data.user, data.city_stores, data.recipes, data.collections, data.quota);
+          const chosenRec = data.active_recipe || (data.recipes && data.recipes[0]) || null;
+          if (chosenRec) {
+            displayServings = Number(chosenRec.servings || 2);
+            renderSingleActiveRecipe(chosenRec);
+          } else {
+            renderSingleActiveRecipe(null);
+          }
           if (data.airfryers) renderAirfryersList(data.airfryers);
         } else {
           setTxt("status-text", (data && data.error) || "Error");
@@ -3464,7 +3872,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       try {
         const data = await callApi("/api/user/profile", "POST", payload);
         if (data && data.ok && data.user) {
-          renderProfile(data.user, data.city_stores, data.recipes);
+          renderProfile(data.user, data.city_stores, data.recipes, data.collections, data.quota);
           setTxt("status-text", t("savedStatus"));
         }
       } catch (e) {}
@@ -3483,7 +3891,12 @@ MINI_APP_HTML = """<!DOCTYPE html>
         const data = await callApi("/api/recipes/generate", "POST", { prompt: q });
         if (data && data.ok) {
           if (inp) inp.value = "";
-          if (statusEl) statusEl.textContent = t("generatedStatus");
+          const remTxt = (data.quota && !data.quota.is_premium) ? ` (${data.quota.remaining}/${data.quota.limit})` : "";
+          if (statusEl) statusEl.textContent = t("generatedStatus") + remTxt;
+          if (data.active_recipe) {
+            displayServings = Number(data.active_recipe.servings || 2);
+            renderSingleActiveRecipe(data.active_recipe);
+          }
           refreshAccount();
         } else if (statusEl) {
           statusEl.classList.add("err-text");
@@ -3501,29 +3914,18 @@ MINI_APP_HTML = """<!DOCTYPE html>
       } catch (e) {}
     }
 
-    async function searchStoresForProduct() {
-      const prodEl = document.getElementById("inp-product");
-      const q = prodEl ? prodEl.value.trim() : "";
-      try {
-        const url = "/api/stores" + (q ? ("?q=" + encodeURIComponent(q)) : "");
-        const data = await callApi(url, "GET", null);
-        if (data && data.ok && data.city_stores) {
-          renderStores(data.city_stores);
-        }
-      } catch (e) {}
-    }
-
     async function changeLang(lang) {
       applyTranslations(lang);
       markActiveLang(lang);
       if (lastUser) {
         lastUser.lang = lang;
-        renderProfile(lastUser, lastStores, lastRecipes);
+        renderProfile(lastUser, lastStores, lastRecipes, lastCollections);
+        if (activeRecipe) renderSingleActiveRecipe(activeRecipe);
       }
       try {
         const data = await callApi("/api/user/lang", "POST", { lang });
         if (data && data.ok && data.user) {
-          renderProfile(data.user, data.city_stores, data.recipes);
+          renderProfile(data.user, data.city_stores, data.recipes, data.collections, data.quota);
         }
       } catch (e) {}
     }
@@ -3585,6 +3987,23 @@ def get_user_recipes_list(telegram_id: int) -> List[Dict[str, Any]]:
         })
     return result
 
+def set_active_recipe_for_user(telegram_id: int, recipe_uid: str) -> None:
+    update_user_fields(telegram_id, active_recipe_uid=str(recipe_uid or "").strip())
+
+
+def get_active_recipe_for_user(telegram_id: int) -> Optional[Dict[str, Any]]:
+    user = get_or_create_user(telegram_id)
+    active_uid = str(user.get("active_recipe_uid") or "").strip()
+    all_recs = get_user_recipes_list(telegram_id)
+    if not all_recs:
+        return None
+    if active_uid:
+        matched = next((r for r in all_recs if r.get("recipe_uid") == active_uid), None)
+        if matched:
+            return matched
+    return all_recs[0]
+
+
 
 @app.route("/api/stores", methods=["GET"])
 def api_stores():
@@ -3616,7 +4035,8 @@ def api_generate_recipe():
         return jsonify({"ok": False, "error": clean_err}), 502
 
     uid = save_recipe_for_user(user["telegram_id"], rec, is_favorite=0)
-    return jsonify({"ok": True, "recipe_uid": uid, "recipe": rec})
+    set_active_recipe_for_user(user["telegram_id"], uid)
+    return jsonify({"ok": True, "recipe_uid": uid, "recipe": rec, "active_recipe": get_active_recipe_for_user(user["telegram_id"])})
 
 
 @app.route("/api/recipes/favorite", methods=["POST"])
@@ -3757,6 +4177,22 @@ def api_airfryers():
     return jsonify({"ok": True, "airfryers": get_user_airfryers(uid)})
 
 
+
+@app.route("/api/recipes/select_active", methods=["POST"])
+def api_select_active_recipe():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    recipe_uid = str(body.get("recipe_uid") or "").strip()
+    if not recipe_uid:
+        return jsonify({"ok": False, "error": "Missing recipe_uid"}), 400
+    rec = get_recipe_by_uid(recipe_uid)
+    if not rec:
+        return jsonify({"ok": False, "error": "Recipe not found"}), 404
+    set_active_recipe_for_user(user["telegram_id"], recipe_uid)
+    return jsonify({"ok": True, "recipe_uid": recipe_uid, "active_recipe": get_active_recipe_for_user(user["telegram_id"])})
+
 @app.route("/api/bootstrap", methods=["GET"])
 @app.route("/api/auth/telegram", methods=["POST"])
 @app.route("/api/user/profile", methods=["GET"])
@@ -3768,6 +4204,7 @@ def api_get_profile():
         "ok": True,
         "city_stores": build_city_stores(user["city"], lang=user["lang"]),
         "recipes": get_user_recipes_list(user["telegram_id"]),
+        "active_recipe": get_active_recipe_for_user(user["telegram_id"]),
         "collections": get_user_collections(user["telegram_id"], lang=user["lang"]),
         "airfryers": get_user_airfryers(user["telegram_id"]),
         "user": {

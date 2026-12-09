@@ -413,6 +413,31 @@ def init_db() -> None:
 
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS user_collections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(telegram_id, name)
+            )
+            """
+        )
+
+        # Синхронізуємо всі існуючі назви колекцій з recipes у user_collections
+        existing_col_rows = conn.execute(
+            "SELECT DISTINCT telegram_id, collection_name FROM recipes WHERE collection_name IS NOT NULL AND TRIM(collection_name) != ''"
+        ).fetchall()
+        now_col = int(time.time())
+        for cr in existing_col_rows:
+            c_name = str(cr["collection_name"]).strip()
+            if c_name:
+                conn.execute(
+                    "INSERT OR IGNORE INTO user_collections (telegram_id, name, created_at) VALUES (?, ?, ?)",
+                    (int(cr["telegram_id"]), c_name, now_col),
+                )
+
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS star_payments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 telegram_id INTEGER NOT NULL,
@@ -753,7 +778,7 @@ def generate_recipe_structured(prompt_text: str, lang: str = "uk") -> Dict[str, 
     if url_context:
         user_content += f"\n\nExtracted page/video context:\n{url_context}"
 
-    models_to_try = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+    models_to_try = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
     last_error = "Gemini API request failed"
 
     for model_name in models_to_try:
@@ -792,6 +817,110 @@ def generate_recipe_structured(prompt_text: str, lang: str = "uk") -> Dict[str, 
             last_error = str(exc)
 
     raise RuntimeError(f"GEMINI_ERROR: {last_error}")
+import random
+
+CULINARY_FACTS = {
+    "uk": [
+        "Сіль у воді для пасти підвищує температуру кипіння лише на частки градуса — її додають насамперед заради смаку самих макаронів і соусу.",
+        "Крохмаль із води, в якій варилася паста, працює як природний емульгатор і робить соус шовковистим, щоб він огортав кожен шматочок.",
+        "Перед обсмажуванням м'ясо або рибу варто промокнути паперовим рушником: зайва волога охолоджує сковороду і заважає утворенню рум'яної скоринки.",
+        "В аерогрилі гаряче повітря циркулює значно інтенсивніше, ніж у звичайній духовці, тому температуру зазвичай знижують на 10–15 °C.",
+        "Цілі спеції (зіра, коріандр, перець) розкривають аромат у рази яскравіше, якщо прогріти їх 20–30 секунд на сухій сковороді.",
+        "Кислота (лимонний сік, йогурт, оцет або томати) у маринаді розм'якшує м'ясні волокна і робить смак страви глибшим.",
+        "Холодне вершкове масло, вмішане в гарячий соус у самому кінці приготування, надає йому ресторанного блиску та ніжної текстури.",
+        "Тверді трави (розмарин, чебрець) додають на початку готування, а ніжні (базилік, кінзу, петрушку, кріп) — перед подачею.",
+    ],
+    "ru": [
+        "Соль в воде для пасты повышает температуру кипения лишь на доли градуса — её добавляют в первую очередь ради вкуса самой пасты и соуса.",
+        "Крахмал из воды, в которой варились макароны, работает как природный эмульгатор и помогает соусу равномерно обволакивать блюдо.",
+        "Перед обжаркой мясо или рыбу лучше обсушить бумажным полотенцем: влага охлаждает поверхность и мешает образованию румяной корочки (реакции Майяра).",
+        "В аэрогриле горячий воздух циркулирует намного интенсивнее, чем в духовке, поэтому температуру обычно снижают на 10–15 °C.",
+        "Целые специи (зира, кориандр, чёрный перец) раскрывают аромат в разы ярче, если прогреть их 20–30 секунд на сухой сковороде.",
+        "Кислота (лимонный сок, йогурт, уксус или томаты) в маринаде мягко размягчает волокна мяса и балансирует вкус.",
+        "Холодное сливочное масло, вмешиваемое в горячий соус в самом конце, делает его глянцевым и шелковистым.",
+        "Жёсткие травы (розмарин, тимьян) закладывают в начале готовки, а нежные (базилик, укроп, петрушку, кинзу) — в самом конце.",
+    ],
+    "en": [
+        "Salting pasta water barely raises its boiling point — you salt it to season the pasta from the inside out.",
+        "Starchy pasta water acts as a natural emulsifier, helping sauces cling smoothly to every strand instead of pooling at the bottom.",
+        "Patting meat or fish dry before searing prevents steaming and lets the Maillard reaction build a deep golden crust.",
+        "Because air fryers circulate hot air much faster than conventional ovens, lowering the oven temperature by 10–15 °C usually gives the best result.",
+        "Toasting whole spices like cumin or coriander in a dry pan for 20–30 seconds unlocks essential oils and deepens flavor.",
+        "Adding a splash of acid (lemon juice, vinegar, yogurt, or tomatoes) tenderizes proteins and brightens rich dishes.",
+        "Swirling cold butter into a warm pan sauce off the heat creates a glossy, velvety restaurant-style finish.",
+        "Woody herbs like rosemary and thyme belong early in cooking, while delicate herbs like basil and cilantro shine when added at the very end.",
+    ],
+}
+
+
+def get_random_culinary_fact(lang: str = "uk") -> str:
+    pool = CULINARY_FACTS.get(lang) or CULINARY_FACTS["uk"]
+    return random.choice(pool)
+
+
+def get_user_collections(telegram_id: int, lang: str = "uk") -> List[Dict[str, Any]]:
+    default_col = {"en": "Favorites", "ru": "Избранное", "uk": "Улюблені"}.get(lang, "Улюблені")
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO user_collections (telegram_id, name, created_at) VALUES (?, ?, ?)",
+            (telegram_id, default_col, int(time.time())),
+        )
+        rec_cols = conn.execute(
+            "SELECT DISTINCT collection_name FROM recipes WHERE telegram_id = ? AND collection_name IS NOT NULL AND TRIM(collection_name) != ''",
+            (telegram_id,),
+        ).fetchall()
+        for rc in rec_cols:
+            cname = str(rc["collection_name"]).strip()
+            if cname:
+                conn.execute(
+                    "INSERT OR IGNORE INTO user_collections (telegram_id, name, created_at) VALUES (?, ?, ?)",
+                    (telegram_id, cname, int(time.time())),
+                )
+        conn.commit()
+
+        rows = conn.execute(
+            """
+            SELECT uc.id, uc.name, COUNT(r.id) as cnt
+            FROM user_collections uc
+            LEFT JOIN recipes r
+              ON r.telegram_id = uc.telegram_id
+             AND LOWER(TRIM(r.collection_name)) = LOWER(TRIM(uc.name))
+            WHERE uc.telegram_id = ?
+            GROUP BY uc.id, uc.name
+            ORDER BY uc.id ASC
+            """,
+            (telegram_id,),
+        ).fetchall()
+    return [{"id": int(r["id"]), "name": r["name"], "count": int(r["cnt"] or 0)} for r in rows]
+
+
+def create_user_collection(telegram_id: int, raw_name: str) -> str:
+    clean_name = re.sub(r"\s+", " ", (raw_name or "")).strip()[:60]
+    if not clean_name:
+        return ""
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO user_collections (telegram_id, name, created_at) VALUES (?, ?, ?)",
+            (telegram_id, clean_name, int(time.time())),
+        )
+        conn.commit()
+    return clean_name
+
+
+def assign_recipe_to_collection(telegram_id: int, recipe_uid: str, collection_name: str) -> bool:
+    clean_name = re.sub(r"\s+", " ", (collection_name or "")).strip()[:60]
+    if not clean_name or not recipe_uid:
+        return False
+    create_user_collection(telegram_id, clean_name)
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE recipes SET collection_name = ?, is_favorite = 1 WHERE recipe_uid = ? AND telegram_id = ?",
+            (clean_name, recipe_uid, telegram_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
 def save_recipe_for_user(telegram_id: int, recipe: Dict[str, Any], is_favorite: int = 0) -> str:
     recipe_uid = f"r_{telegram_id}_{int(time.time() * 1000)}"
     RECIPE_CACHE[recipe_uid] = recipe
@@ -913,19 +1042,28 @@ def format_generation_error(err: Exception, lang: str) -> str:
 def recipe_actions_keyboard(recipe_uid: str, source_url: str, lang: str) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
     if lang == "en":
-        kb.row(types.InlineKeyboardButton("⭐ Save to favorites", callback_data=f"fav_{recipe_uid}"))
+        kb.row(
+            types.InlineKeyboardButton("⭐ Favorite", callback_data=f"fav_{recipe_uid}"),
+            types.InlineKeyboardButton("📁 To collection", callback_data=f"colpick_{recipe_uid}"),
+        )
         kb.row(types.InlineKeyboardButton("🛍 Shopping list (stores)", callback_data=f"shop_{recipe_uid}"))
         kb.row(types.InlineKeyboardButton("🍟 Adapt for air fryer", callback_data=f"air_{recipe_uid}"))
         if source_url:
             kb.row(types.InlineKeyboardButton("🔗 Open source", url=source_url))
     elif lang == "ru":
-        kb.row(types.InlineKeyboardButton("⭐ Добавить в избранное", callback_data=f"fav_{recipe_uid}"))
+        kb.row(
+            types.InlineKeyboardButton("⭐ В избранное", callback_data=f"fav_{recipe_uid}"),
+            types.InlineKeyboardButton("📁 В коллекцию", callback_data=f"colpick_{recipe_uid}"),
+        )
         kb.row(types.InlineKeyboardButton("🛍 Список покупок (магазины)", callback_data=f"shop_{recipe_uid}"))
         kb.row(types.InlineKeyboardButton("🍟 Оптимизировать для аэрогриля", callback_data=f"air_{recipe_uid}"))
         if source_url:
             kb.row(types.InlineKeyboardButton("🔗 Перейти на источник", url=source_url))
     else:
-        kb.row(types.InlineKeyboardButton("⭐ Додати в улюблене", callback_data=f"fav_{recipe_uid}"))
+        kb.row(
+            types.InlineKeyboardButton("⭐ В улюблене", callback_data=f"fav_{recipe_uid}"),
+            types.InlineKeyboardButton("📁 У колекцію", callback_data=f"colpick_{recipe_uid}"),
+        )
         kb.row(types.InlineKeyboardButton("🛍 Список покупок (магазини)", callback_data=f"shop_{recipe_uid}"))
         kb.row(types.InlineKeyboardButton("🍟 Оптимізувати для аерогрилю", callback_data=f"air_{recipe_uid}"))
         if source_url:
@@ -1163,34 +1301,63 @@ def format_profile_text(user: Dict[str, Any]) -> str:
 
 def format_premium_text(user: Dict[str, Any]) -> str:
     lang = user.get("lang", DEFAULT_LANG)
+    if user.get("is_premium"):
+        until = user.get("premium_until_iso") or ""
+        status_line = {
+            "en": f"✅ <b>Your status:</b> Active ({until})\n\n",
+            "ru": f"✅ <b>Ваш статус:</b> Активен ({until})\n\n",
+            "uk": f"✅ <b>Ваш статус:</b> Активний ({until})\n\n",
+        }[lang]
+    else:
+        status_line = {
+            "en": f"📊 <b>Current plan:</b> Basic (up to {FREE_WEEKLY_LIMIT} generations/week)\n\n",
+            "ru": f"📊 <b>Текущий тариф:</b> Базовый (до {FREE_WEEKLY_LIMIT} генераций в неделю)\n\n",
+            "uk": f"📊 <b>Поточний тариф:</b> Базовий (до {FREE_WEEKLY_LIMIT} генерацій на тиждень)\n\n",
+        }[lang]
+
     if lang == "en":
         return (
-            f"💎 <b>ЇжLab Premium</b> 🚀\n\n"
-            f"• ♾️ Unlimited recipes & calorie/macro breakdown\n"
-            f"• 🍟 Air fryer profiles & recipe adaptation\n"
-            f"• 🗺 Finds grocery stores, supermarkets & markets on the map of your city (including Google Maps worldwide)\n"
-            f"• 🔄 Full sync between bot & Mini App\n\n"
-            f"• 30 days — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
-            f"• 1 year (365 days) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
+            f"💎 <b>ЇжLab Premium — Full Culinary Assistant</b> 🚀\n\n"
+            f"{status_line}"
+            f"<b>What you get with Premium:</b>\n"
+            f"• ♾️ <b>Unlimited generations:</b> extract recipes from Pinterest, TikTok, Instagram, YouTube, websites, or text prompts with zero weekly caps\n"
+            f"• 🔥 <b>Detailed macros & scaling:</b> exact calories, protein, fats, and carbs per 100 g and per serving\n"
+            f"• 🍟 <b>Smart Air Fryer mode:</b> custom profiles with exact temperature (°C) and cooking time for your air fryer model\n"
+            f"• 📁 <b>Unlimited collections:</b> organize your recipes into custom folders synced across the bot and Mini App\n"
+            f"• 🛍 <b>City-aware grocery finder:</b> instant search across local supermarkets and Google Maps stores & markets worldwide\n"
+            f"• ⚡ <b>Priority AI processing:</b> faster recipe parsing and early access to new Mini App features\n\n"
+            f"<b>Choose a plan (Telegram Stars):</b>\n"
+            f"• ⭐ 30 days — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
+            f"• 👑 1 year (365 days) — <b>{PRICE_365_DAYS_STARS} Stars</b> <i>(best value)</i>"
         )
     if lang == "ru":
         return (
-            f"💎 <b>ЇжLab Премиум</b> 🚀\n\n"
-            f"• ♾️ Безлимитные рецепты и расчёт КБЖУ\n"
-            f"• 🍟 Профили аэрогрилей и адаптация рецептов\n"
-            f"• 🗺 Находит продуктовые магазины, супермаркеты и рынки на карте вашего города (через Google Карты по всему миру)\n"
-            f"• 🔄 Полная синхронизация бота и Mini App\n\n"
-            f"• 30 дней — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
-            f"• 1 год (365 дней) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
+            f"💎 <b>ЇжLab Премиум — максимум возможностей</b> 🚀\n\n"
+            f"{status_line}"
+            f"<b>Преимущества подписки:</b>\n"
+            f"• ♾️ <b>Безлимитная генерация рецептов:</b> разбор ссылок из Pinterest, TikTok, Instagram, YouTube, сайтов и текстовых запросов без недельных лимитов\n"
+            f"• 🔥 <b>Точный расчёт КБЖУ:</b> калории, белки, жиры и углеводы на 100 г и на порцию под ваши цели\n"
+            f"• 🍟 <b>Умная адаптация под аэрогриль:</b> индивидуальные профили техники с точной температурой (°C) и временем готовки\n"
+            f"• 📁 <b>Безлимитные коллекции:</b> создавайте сколько угодно папок для рецептов с полной синхронизацией в Mini App\n"
+            f"• 🛍 <b>Умный список покупок по городу:</b> мгновенный поиск продуктов в Сільпо, АТБ, Varus и на Google Картах по всему миру\n"
+            f"• ⚡ <b>Приоритетная скорость ИИ:</b> быстрая обработка сложных ссылок и ранний доступ к новым функциям\n\n"
+            f"<b>Тарифы (оплата Telegram Stars):</b>\n"
+            f"• ⭐ 30 дней — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
+            f"• 👑 1 год (365 дней) — <b>{PRICE_365_DAYS_STARS} Stars</b> <i>(выгоднее на 28%)</i>"
         )
     return (
-        f"💎 <b>ЇжLab Преміум</b> 🚀\n\n"
-        f"• ♾️ Безлімітні рецепти та розрахунок КБЖВ\n"
-        f"• 🍟 Профілі аерогрилів та адаптація рецептів\n"
-        f"• 🗺 Знаходить продуктові магазини, супермаркети та ринки на карті вашого міста (через Google Карти по всьому світу)\n"
-        f"• 🔄 Повна синхронізація бота та Mini App\n\n"
-        f"• 30 днів — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
-        f"• 1 рік (365 днів) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
+        f"💎 <b>ЇжLab Преміум — максимум можливостей</b> 🚀\n\n"
+        f"{status_line}"
+        f"<b>Переваги підписки:</b>\n"
+        f"• ♾️ <b>Безлімітна генерація рецептів:</b> розбір посилань із Pinterest, TikTok, Instagram, YouTube, сайтів та текстових запитів без тижневих лімітів\n"
+        f"• 🔥 <b>Точний розрахунок КБЖВ:</b> калорії, білки, жири та вуглеводи на 100 г і на порцію під ваші цілі\n"
+        f"• 🍟 <b>Розумна адаптація під аерогриль:</b> індивідуальні профілі техніки з точною температурою (°C) та часом готування\n"
+        f"• 📁 <b>Безлімітні колекції:</b> створюйте скільки завгодно папок для рецептів із повною синхронізацією в Mini App\n"
+        f"• 🛍 <b>Розумний список покупок по місту:</b> миттєвий пошук продуктів у Сільпо, АТБ, Varus та на Google Картах по всьому світу\n"
+        f"• ⚡ <b>Пріоритетна швидкість ШІ:</b> швидка обробка складних посилань і ранній доступ до нових функцій\n\n"
+        f"<b>Тарифи (оплата Telegram Stars):</b>\n"
+        f"• ⭐ 30 днів — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
+        f"• 👑 1 рік (365 днів) — <b>{PRICE_365_DAYS_STARS} Stars</b> <i>(вигідніше на 28%)</i>"
     )
 
 
@@ -1261,34 +1428,45 @@ def handle_favorites_menu(message: types.Message) -> None:
             )
 
 
+def build_collections_keyboard(telegram_id: int, lang: str) -> types.InlineKeyboardMarkup:
+    cols = get_user_collections(telegram_id, lang=lang)
+    unit_lbl = {"en": "rec.", "ru": "рец.", "uk": "рец."}[lang]
+    kb = types.InlineKeyboardMarkup()
+    for c in cols:
+        kb.row(
+            types.InlineKeyboardButton(
+                f"📂 {c['name']} ({c['count']} {unit_lbl})",
+                callback_data=f"colview_{c['id']}",
+            )
+        )
+    create_lbl = {
+        "en": "➕ Create new collection",
+        "ru": "➕ Создать новую коллекцию",
+        "uk": "➕ Створити нову колекцію",
+    }[lang]
+    kb.row(types.InlineKeyboardButton(create_lbl, callback_data="col_create"))
+    return kb
+
+
 @bot.message_handler(func=lambda m: m.text in (
     "📁 Колекції", "📁 Collections", "📁 Коллекции"
 ))
 def handle_collections_menu(message: types.Message) -> None:
     user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     lang = user["lang"]
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT collection_name, COUNT(*) as cnt FROM recipes WHERE telegram_id = ? GROUP BY collection_name",
-            (user["telegram_id"],),
-        ).fetchall()
-    if not rows:
-        empty_msg = {
-            "en": "📁 Your collections are empty so far. Send any recipe or link!",
-            "ru": "📁 Ваши коллекции пока пусты. Отправьте любой рецепт или ссылку!",
-            "uk": "📁 Ваші колекції поки порожні. Надішліть будь-який рецепт або посилання!",
-        }[lang]
-        bot.send_message(message.chat.id, empty_msg)
-        return
-
+    cols = get_user_collections(user["telegram_id"], lang=lang)
     unit_lbl = {"en": "rec.", "ru": "рец.", "uk": "рец."}[lang]
     header_lbl = {
-        "en": "📁 <b>Your recipe collections:</b>",
-        "ru": "📁 <b>Ваши коллекции рецептов:</b>",
-        "uk": "📁 <b>Ваші колекції рецептів:</b>",
+        "en": "📁 <b>Your recipe collections:</b>\nTap a collection to view its recipes or create a new folder:",
+        "ru": "📁 <b>Ваши коллекции рецептов:</b>\nНажмите на коллекцию, чтобы открыть рецепты, или создайте новую:",
+        "uk": "📁 <b>Ваші колекції рецептів:</b>\nНатисніть на колекцію, щоб відкрити рецепти, або створіть нову:",
     }[lang]
-    lines = "\n".join(f"• <b>{r['collection_name']}</b> — {r['cnt']} {unit_lbl}" for r in rows)
-    bot.send_message(message.chat.id, f"{header_lbl}\n\n{lines}")
+    lines = "\n".join(f"• <b>{c['name']}</b> — {c['count']} {unit_lbl}" for c in cols)
+    bot.send_message(
+        message.chat.id,
+        f"{header_lbl}\n\n{lines}",
+        reply_markup=build_collections_keyboard(user["telegram_id"], lang),
+    )
 
 
 @bot.message_handler(func=lambda m: m.text in (
@@ -1351,27 +1529,58 @@ def handle_language_menu(message: types.Message) -> None:
 def handle_help_menu(message: types.Message) -> None:
     user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     lang = user["lang"]
+    fact = get_random_culinary_fact(lang)
     help_text = {
         "en": (
-            "ℹ️ <b>How ЇжLab works</b>\n\n"
-            "• Send any dish prompt or recipe link — get ingredients, steps, and exact calories/macros.\n"
-            "• Set your <b>City</b> in Profile (Ukraine or any city abroad).\n"
-            "• For Ukrainian cities, Shopping List shows local stores + Google Maps.\n"
-            "• For any city abroad (like New York), Shopping List automatically opens <b>Google Maps</b> with nearby stores and markets for every ingredient."
+            "ℹ️ <b>ЇжLab — Complete User Guide</b>\n\n"
+            "<b>1. Recipes from text or links</b>\n"
+            "• Send any dish name (e.g. <i>«Creamy salmon pasta»</i>) or a list of ingredients in your fridge.\n"
+            "• Paste a link from <b>Pinterest, TikTok, Instagram, YouTube, or any recipe site</b> — the bot extracts ingredients, step-by-step instructions, and calculates calories & macros per 100 g and per serving.\n\n"
+            "<b>2. Air Fryer Adaptation</b>\n"
+            "• Tap <b>🍟 Adapt for air fryer</b> under any recipe to get exact temperature (°C), cooking time, and flipping tips tailored to your air fryer profile.\n\n"
+            "<b>3. Favorites & Custom Collections</b>\n"
+            "• Save recipes to <b>⭐ Favorites</b> or organize them into custom <b>📁 Collections</b> (e.g. Breakfast, Dinner, Healthy). Everything syncs with the Mini App.\n\n"
+            "<b>4. Smart City Shopping List</b>\n"
+            "• Set your <b>City</b> in Profile (Ukraine or anywhere in the world).\n"
+            "• In Ukraine, each ingredient links directly to <b>Сільпо, VARUS, АТБ, and Google Maps</b>.\n"
+            "• Abroad (e.g. New York, Warsaw), it opens <b>Google Maps</b> with nearby supermarkets and farmers markets.\n\n"
+            "<b>5. Mini App (📱 ЇжLab App)</b>\n"
+            "• Open the visual app to browse recipes, manage collections, search nearby stores, and sync profile settings.\n\n"
+            f"💡 <b>Culinary Tip of the Moment:</b>\n<i>{fact}</i>"
         ),
         "ru": (
-            "ℹ️ <b>Как работает ЇжLab</b>\n\n"
-            "• Отправьте название блюда или ссылку на рецепт — получите ингредиенты, шаги и расчёт КБЖУ.\n"
-            "• Укажите свой <b>Город</b> в Профиле (Украина или любой город за рубежом).\n"
-            "• Для городов Украины доступны локальные сети + Google Карты.\n"
-            "• Для зарубежных городов (например, New York) автоматически подтягиваются <b>Google Карты</b> с ближайшими магазинами и рынками под каждый ингредиент."
+            "ℹ️ <b>ЇжLab — подробная инструкция</b>\n\n"
+            "<b>1. Рецепты по названию, продуктам или ссылке</b>\n"
+            "• Напишите название блюда (например: <i>«Курица терияки с рисом»</i>) или перечислите продукты, которые есть дома.\n"
+            "• Вставьте ссылку из <b>Pinterest, TikTok, Instagram, YouTube или кулинарного сайта</b> — бот извлечёт ингредиенты, пошаговый рецепт и рассчитает КБЖУ на 100 г и на порцию.\n\n"
+            "<b>2. Адаптация под аэрогриль</b>\n"
+            "• Нажмите <b>🍟 Оптимизировать для аэрогриля</b> под любым рецептом — получите точную температуру (°C), время и советы для вашей модели.\n\n"
+            "<b>3. Избранное и свои коллекции</b>\n"
+            "• Сохраняйте блюда в <b>⭐ Избранное</b> или раскладывайте по папкам в <b>📁 Коллекциях</b> (Завтраки, ПП, Ужин). Всё синхронизируется с Mini App.\n\n"
+            "<b>4. Умный список покупок по вашему городу</b>\n"
+            "• Укажите свой <b>Город</b> в Профиле (Украина или любой город мира).\n"
+            "• Для Украины каждый продукт открывается в <b>Сільпо, VARUS, АТБ и на Google Картах</b>.\n"
+            "• За рубежом (например, New York, Варшава) автоматически подбираются <b>Google Карты</b> с ближайшими супермаркетами и рынками.\n\n"
+            "<b>5. Визуальный Mini App (📱 ЇжLab App)</b>\n"
+            "• Удобный интерфейс с карточками рецептов, коллекциями, поиском магазинов рядом и настройками профиля.\n\n"
+            f"💡 <b>Кулинарный факт дня:</b>\n<i>{fact}</i>"
         ),
         "uk": (
-            "ℹ️ <b>Як працює ЇжLab</b>\n\n"
-            "• Надішліть назву страви або посилання на рецепт — отримайте інгредієнти, кроки та точний розрахунок КБЖВ.\n"
-            "• Вкажіть своє <b>Місто</b> у Профілі (Україна або будь-яке місто за кордоном).\n"
-            "• Для міст України доступні локальні мережі + Google Карти.\n"
-            "• Для закордонних міст (наприклад, New York) автоматично підтягуються <b>Google Карти</b> з найближчими магазинами та ринками під кожен інгредієнт."
+            "ℹ️ <b>ЇжLab — детальна інструкція</b>\n\n"
+            "<b>1. Рецепти за назвою, продуктами або посиланням</b>\n"
+            "• Напишіть назву страви (наприклад: <i>«Курка теріякі з рисом»</i>) або перелічіть продукти, які є вдома.\n"
+            "• Вставте посилання з <b>Pinterest, TikTok, Instagram, YouTube або кулінарного сайту</b> — бот витягне інгредієнти, покроковий рецепт та розрахує КБЖВ на 100 г і на порцію.\n\n"
+            "<b>2. Адаптація під аерогриль</b>\n"
+            "• Натисніть <b>🍟 Оптимізувати для аерогрилю</b> під будь-яким рецептом — отримайте точну температуру (°C), час і поради для вашої моделі.\n\n"
+            "<b>3. Улюблене та власні колекції</b>\n"
+            "• Зберігайте страви в <b>⭐ Улюблене</b> або розкладайте по папках у <b>📁 Колекціях</b> (Сніданки, ПП, Вечеря). Усе синхронізується з Mini App.\n\n"
+            "<b>4. Розумний список покупок по вашому місту</b>\n"
+            "• Вкажіть своє <b>Місто</b> у Профілі (Україна або будь-яке місто світу).\n"
+            "• Для України кожен продукт відкривається в <b>Сільпо, VARUS, АТБ та на Google Картах</b>.\n"
+            "• За кордоном (наприклад, New York, Варшава) автоматично підбираються <b>Google Карти</b> з найближчими супермаркетами та ринками.\n\n"
+            "<b>5. Візуальний Mini App (📱 ЇжLab App)</b>\n"
+            "• Зручний інтерфейс із картками рецептів, колекціями, пошуком магазинів поруч та налаштуваннями профілю.\n\n"
+            f"💡 <b>Кулінарний факт дня:</b>\n<i>{fact}</i>"
         ),
     }[lang]
     bot.send_message(message.chat.id, help_text, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
@@ -1380,6 +1589,122 @@ def handle_help_menu(message: types.Message) -> None:
 # ==============================================================================
 # Callback-обробники кнопок під рецептом і в профілі
 # ==============================================================================
+@bot.callback_query_handler(func=lambda c: c.data == "col_create" or c.data.startswith(("colview_", "colpick_", "colset_")))
+def handle_collection_callbacks(call: types.CallbackQuery) -> None:
+    user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
+    lang = user["lang"]
+    uid = user["telegram_id"]
+
+    if call.data == "col_create":
+        update_user_fields(uid, pending_action="awaiting_collection_name")
+        bot.answer_callback_query(call.id)
+        msg = {
+            "en": "📁 Enter a name for your new collection (e.g., <i>Breakfast</i>, <i>Air Fryer</i>, <i>Healthy</i>):",
+            "ru": "📁 Введите название новой коллекции (например: <i>Завтраки</i>, <i>ПП</i>, <i>Для аэрогриля</i>):",
+            "uk": "📁 Введіть назву нової колекції (наприклад: <i>Сніданки</i>, <i>ПП</i>, <i>Для аерогрилю</i>):",
+        }[lang]
+        bot.send_message(call.message.chat.id, msg)
+        return
+
+    if call.data.startswith("colview_"):
+        col_id_str = call.data.replace("colview_", "", 1)
+        if not col_id_str.isdigit():
+            bot.answer_callback_query(call.id)
+            return
+        with get_conn() as conn:
+            col_row = conn.execute(
+                "SELECT name FROM user_collections WHERE id = ? AND telegram_id = ?",
+                (int(col_id_str), uid),
+            ).fetchone()
+            if not col_row:
+                bot.answer_callback_query(call.id, "Not found")
+                return
+            col_name = col_row["name"]
+            rec_rows = conn.execute(
+                "SELECT recipe_uid FROM recipes WHERE telegram_id = ? AND LOWER(TRIM(collection_name)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 15",
+                (uid, col_name),
+            ).fetchall()
+
+        bot.answer_callback_query(call.id)
+        if not rec_rows:
+            empty_msg = {
+                "en": f"📂 Collection <b>{html_lib.escape(col_name)}</b> is empty so far. Tap «📁 To collection» under any recipe to add it here!",
+                "ru": f"📂 Коллекция <b>{html_lib.escape(col_name)}</b> пока пуста. Нажмите «📁 В коллекцию» под любым рецептом, чтобы добавить его сюда!",
+                "uk": f"📂 Колекція <b>{html_lib.escape(col_name)}</b> поки порожня. Натисніть «📁 У колекцію» під будь-яким рецептом, щоб додати його сюди!",
+            }[lang]
+            bot.send_message(call.message.chat.id, empty_msg)
+            return
+
+        title_msg = {
+            "en": f"📂 <b>Collection: {html_lib.escape(col_name)}</b>",
+            "ru": f"📂 <b>Коллекция: {html_lib.escape(col_name)}</b>",
+            "uk": f"📂 <b>Колекція: {html_lib.escape(col_name)}</b>",
+        }[lang]
+        bot.send_message(call.message.chat.id, title_msg)
+        for rr in rec_rows:
+            rec = get_recipe_by_uid(rr["recipe_uid"])
+            if rec:
+                bot.send_message(
+                    call.message.chat.id,
+                    format_recipe_message_html(rec, lang),
+                    reply_markup=recipe_actions_keyboard(rec["recipe_uid"], rec.get("source_url", ""), lang),
+                    disable_web_page_preview=True,
+                )
+        return
+
+    if call.data.startswith("colpick_"):
+        recipe_uid = call.data.replace("colpick_", "", 1)
+        cols = get_user_collections(uid, lang=lang)
+        kb = types.InlineKeyboardMarkup()
+        for c in cols:
+            kb.row(
+                types.InlineKeyboardButton(
+                    f"📁 {c['name']}",
+                    callback_data=f"colset_{c['id']}_{recipe_uid}",
+                )
+            )
+        new_btn = {
+            "en": "➕ Create new collection",
+            "ru": "➕ Создать новую коллекцию",
+            "uk": "➕ Створити нову колекцію",
+        }[lang]
+        kb.row(types.InlineKeyboardButton(new_btn, callback_data="col_create"))
+        bot.answer_callback_query(call.id)
+        ask_txt = {
+            "en": "📁 Choose a collection for this recipe:",
+            "ru": "📁 Выберите коллекцию для этого рецепта:",
+            "uk": "📁 Оберіть колекцію для цього рецепта:",
+        }[lang]
+        bot.send_message(call.message.chat.id, ask_txt, reply_markup=kb)
+        return
+
+    if call.data.startswith("colset_"):
+        rest = call.data.replace("colset_", "", 1)
+        parts = rest.split("_", 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            bot.answer_callback_query(call.id)
+            return
+        col_id = int(parts[0])
+        recipe_uid = parts[1]
+        with get_conn() as conn:
+            col_row = conn.execute(
+                "SELECT name FROM user_collections WHERE id = ? AND telegram_id = ?",
+                (col_id, uid),
+            ).fetchone()
+        if not col_row:
+            bot.answer_callback_query(call.id, "Collection not found")
+            return
+        col_name = col_row["name"]
+        assign_recipe_to_collection(uid, recipe_uid, col_name)
+        done_txt = {
+            "en": f"✅ Added to collection «{col_name}»!",
+            "ru": f"✅ Добавлено в коллекцию «{col_name}»!",
+            "uk": f"✅ Додано до колекції «{col_name}»!",
+        }[lang]
+        bot.answer_callback_query(call.id, done_txt)
+        bot.send_message(call.message.chat.id, f"📁 <b>{html_lib.escape(done_txt)}</b>")
+
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith(("fav_", "shop_", "air_")))
 def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
     user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
@@ -1598,10 +1923,34 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         bot.send_message(message.chat.id, reply, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
         return
 
+    if pending == "awaiting_collection_name":
+        created_col = create_user_collection(user["telegram_id"], text_val)
+        if not created_col:
+            err = {
+                "en": "❌ Collection name cannot be empty.",
+                "ru": "❌ Название коллекции не может быть пустым.",
+                "uk": "❌ Назва колекції не може бути порожньою.",
+            }[lang]
+            bot.send_message(message.chat.id, err)
+            return
+        update_user_fields(user["telegram_id"], pending_action=None)
+        reply = {
+            "en": f"✅ Collection <b>«{html_lib.escape(created_col)}»</b> created and synced with Mini App!",
+            "ru": f"✅ Коллекция <b>«{html_lib.escape(created_col)}»</b> создана и синхронизирована с Mini App!",
+            "uk": f"✅ Колекцію <b>«{html_lib.escape(created_col)}»</b> створено та синхронізовано з Mini App!",
+        }[lang]
+        bot.send_message(
+            message.chat.id,
+            reply,
+            reply_markup=build_collections_keyboard(user["telegram_id"], lang),
+        )
+        return
+
+    fact = get_random_culinary_fact(lang)
     wait_msg = {
-        "en": "⏳ Generating recipe & macros...",
-        "ru": "⏳ Генерирую рецепт и расчёт КБЖУ...",
-        "uk": "⏳ Генерую рецепт та розрахунок КБЖВ...",
+        "en": f"⏳ Generating recipe & macros...\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
+        "ru": f"⏳ Генерирую рецепт и расчёт КБЖУ...\n\n💡 <b>Знаете ли вы?</b>\n<i>{fact}</i>",
+        "uk": f"⏳ Генерую рецепт та розрахунок КБЖВ...\n\n💡 <b>Чи знали ви?</b>\n<i>{fact}</i>",
     }[lang]
     bot.send_message(message.chat.id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
 
@@ -1780,6 +2129,16 @@ MINI_APP_HTML = """<!DOCTYPE html>
   <!-- Вкладка 2: Колекції -->
   <div id="tab-collections" class="hidden">
     <div class="card">
+      <div id="lbl-new-col-title" style="font-weight:700; margin-bottom:6px;">📁 Мої колекції</div>
+      <div class="row" style="margin-bottom:8px;">
+        <div class="col">
+          <input id="inp-new-col" type="text" placeholder="Назва нової колекції (напр. Сніданки, ПП)..." />
+        </div>
+        <button id="btn-create-col" class="action" onclick="createCollectionInApp()">➕ Створити</button>
+      </div>
+      <div id="collections-chips" class="row"></div>
+    </div>
+    <div class="card">
       <div id="lbl-saved-recipes" style="font-weight:700; margin-bottom:8px;">⭐ Збережені та улюблені рецепти</div>
       <div id="collections-feed" class="muted">Завантаження...</div>
     </div>
@@ -1846,6 +2205,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
     let lastUser = null;
     let lastStores = null;
     let lastRecipes = null;
+    let lastCollections = [];
+    let selectedCollectionFilter = "ALL";
 
     const I18N = {
       uk: {
@@ -2220,6 +2581,36 @@ MINI_APP_HTML = """<!DOCTYPE html>
       return div;
     }
 
+    function renderCollectionsChips(collections) {
+      const box = document.getElementById("collections-chips");
+      if (!box) return;
+      lastCollections = collections || [];
+      box.innerHTML = "";
+
+      const allBtn = document.createElement("button");
+      allBtn.className = "action " + (selectedCollectionFilter === "ALL" ? "active-lang" : "sec");
+      allBtn.textContent = currentLang === "en" ? "📚 All saved" : (currentLang === "ru" ? "📚 Все сохранённые" : "📚 Усі збережені");
+      allBtn.onclick = () => {
+        selectedCollectionFilter = "ALL";
+        renderCollectionsChips(lastCollections);
+        renderRecipesList(lastRecipes);
+      };
+      box.appendChild(allBtn);
+
+      lastCollections.forEach(c => {
+        const b = document.createElement("button");
+        const isSel = selectedCollectionFilter.toLowerCase() === String(c.name || "").toLowerCase();
+        b.className = "action " + (isSel ? "active-lang" : "sec");
+        b.textContent = `📁 ${c.name} (${c.count})`;
+        b.onclick = () => {
+          selectedCollectionFilter = c.name;
+          renderCollectionsChips(lastCollections);
+          renderRecipesList(lastRecipes);
+        };
+        box.appendChild(b);
+      });
+    }
+
     function renderRecipesList(recipes) {
       const feed = document.getElementById("recipes-feed");
       const colFeed = document.getElementById("collections-feed");
@@ -2234,8 +2625,12 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (colFeed) colFeed.innerHTML = "";
       recipes.forEach(r => {
         feed.appendChild(buildRecipeCardElement(r));
-        if (colFeed && r.is_favorite) {
-          colFeed.appendChild(buildRecipeCardElement(r));
+        if (colFeed) {
+          if (selectedCollectionFilter === "ALL") {
+            if (r.is_favorite) colFeed.appendChild(buildRecipeCardElement(r));
+          } else if (String(r.collection_name || "").trim().toLowerCase() === selectedCollectionFilter.trim().toLowerCase()) {
+            colFeed.appendChild(buildRecipeCardElement(r));
+          }
         }
       });
       if (colFeed && !colFeed.children.length) {
@@ -2243,12 +2638,19 @@ MINI_APP_HTML = """<!DOCTYPE html>
       }
     }
 
-    function renderProfile(user, storesPayload, recipes) {
+    function renderProfile(user, storesPayload, recipes, collections) {
       if (!user) return;
       lastUser = user;
       const lang = user.lang || "uk";
       applyTranslations(lang);
       markActiveLang(lang);
+
+      const newColTitle = document.getElementById("lbl-new-col-title");
+      const newColInp = document.getElementById("inp-new-col");
+      const newColBtn = document.getElementById("btn-create-col");
+      if (newColTitle) newColTitle.textContent = lang === "en" ? "📁 My collections" : (lang === "ru" ? "📁 Мои коллекции" : "📁 Мої колекції");
+      if (newColInp) newColInp.placeholder = lang === "en" ? "New collection name (e.g. Breakfast)..." : (lang === "ru" ? "Название новой коллекции (напр. Завтраки)..." : "Назва нової колекції (напр. Сніданки)...");
+      if (newColBtn) newColBtn.textContent = lang === "en" ? "➕ Create" : (lang === "ru" ? "➕ Создать" : "➕ Створити");
 
       setTxt("val-id", user.telegram_id ?? "—");
       setTxt("val-name", user.name ?? "—");
@@ -2266,6 +2668,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (nameInp) nameInp.value = user.custom_name || user.name || "";
       if (cityInp) cityInp.value = user.city || "";
 
+      if (collections) renderCollectionsChips(collections);
       if (storesPayload) renderStores(storesPayload);
       if (recipes) renderRecipesList(recipes);
       setTxt("status-text", t("syncedStatus"));
@@ -2306,9 +2709,22 @@ MINI_APP_HTML = """<!DOCTYPE html>
       try {
         const data = await callApi("/api/user/profile", "GET", null);
         if (data && data.ok && data.user) {
-          renderProfile(data.user, data.city_stores, data.recipes);
+          renderProfile(data.user, data.city_stores, data.recipes, data.collections);
         } else {
           setTxt("status-text", (data && data.error) || "Error");
+        }
+      } catch (e) {}
+    }
+
+    async function createCollectionInApp() {
+      const inp = document.getElementById("inp-new-col");
+      const name = inp ? inp.value.trim() : "";
+      if (!name) return;
+      try {
+        const data = await callApi("/api/collections", "POST", { name });
+        if (data && data.ok) {
+          if (inp) inp.value = "";
+          if (data.collections) renderCollectionsChips(data.collections);
         }
       } catch (e) {}
     }
@@ -2500,6 +2916,23 @@ def api_toggle_favorite():
     return jsonify({"ok": True, "is_favorite": bool(new_val)})
 
 
+@app.route("/api/collections", methods=["GET", "POST"])
+def api_collections():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        name = str(body.get("name") or "").strip()
+        if not name:
+            return jsonify({"ok": False, "error": "Collection name required"}), 400
+        create_user_collection(user["telegram_id"], name)
+    return jsonify({
+        "ok": True,
+        "collections": get_user_collections(user["telegram_id"], lang=user["lang"]),
+    })
+
+
 @app.route("/api/bootstrap", methods=["GET"])
 @app.route("/api/auth/telegram", methods=["POST"])
 @app.route("/api/user/profile", methods=["GET"])
@@ -2511,6 +2944,7 @@ def api_get_profile():
         "ok": True,
         "city_stores": build_city_stores(user["city"], lang=user["lang"]),
         "recipes": get_user_recipes_list(user["telegram_id"]),
+        "collections": get_user_collections(user["telegram_id"], lang=user["lang"]),
         "user": {
             "telegram_id": user["telegram_id"],
             "name": user["display_name"],

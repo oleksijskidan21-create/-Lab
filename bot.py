@@ -37,6 +37,9 @@ PORT = int(os.getenv("PORT", "8080") or "8080")
 
 logging.basicConfig(level=logging.INFO)
 
+if not TOKEN:
+    raise RuntimeError("TOKEN / BOT_TOKEN is missing in environment variables.")
+
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
@@ -65,6 +68,7 @@ ALLOWED_THEMES = {
 BASE_DIR = Path(__file__).resolve().parent
 DB_DIR = "/data" if os.path.isdir("/data") else str(BASE_DIR)
 DB_FILE = os.path.join(DB_DIR, "recipes_lab.db")
+WEBAPP_HTML_FILE = BASE_DIR / "webapp_index.html"
 
 
 def _connect_db() -> sqlite3.Connection:
@@ -360,7 +364,7 @@ def tr(lang: str, key: str, **kwargs) -> str:
 
 
 def save_recipe_token(token: str, recipe: dict, source_url: str = "", user_id: int = 0):
-    PENDING_RECIPE_BY_TOKEN[token] = {"recipe": recipe, "url": source_url}
+    PENDING_RECIPE_BY_TOKEN[token] = {"recipe": recipe, "url": source_url, "user_id": int(user_id or 0)}
     try:
         conn = _connect_db()
         cursor = conn.cursor()
@@ -372,7 +376,7 @@ def save_recipe_token(token: str, recipe: dict, source_url: str = "", user_id: i
                 recipe_json=excluded.recipe_json,
                 source_url=CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE recipe_tokens.source_url END
             """,
-            (token, int(user_id or 0), json.dumps(recipe, ensure_ascii=False), source_url or "")
+            (token, int(user_id or 0), json.dumps(recipe, ensure_ascii=False), source_url or ""),
         )
         conn.commit()
         conn.close()
@@ -453,31 +457,36 @@ def _parse_recipe_from_message_text(msg_text: str) -> dict | None:
 
 def get_recipe_token(token: str, user_id: int = 0, fallback_msg_text: str = "") -> dict | None:
     if token in PENDING_RECIPE_BY_TOKEN:
-        return PENDING_RECIPE_BY_TOKEN[token]
+        cached = PENDING_RECIPE_BY_TOKEN[token]
+        if not user_id or not cached.get("user_id") or int(cached["user_id"]) == int(user_id):
+            return cached
     try:
         conn = _connect_db()
         cursor = conn.cursor()
-        cursor.execute("SELECT recipe_json, source_url FROM recipe_tokens WHERE token = ?", (token,))
+        cursor.execute("SELECT user_id, recipe_json, source_url FROM recipe_tokens WHERE token = ?", (token,))
         row = cursor.fetchone()
-        if row and row[0]:
-            conn.close()
-            entry = {"recipe": json.loads(row[0]), "url": row[1] or ""}
-            PENDING_RECIPE_BY_TOKEN[token] = entry
-            return entry
+        if row and row[1]:
+            owner_id = int(row[0] or 0)
+            if not user_id or not owner_id or owner_id == int(user_id):
+                conn.close()
+                entry = {"recipe": json.loads(row[1]), "url": row[2] or "", "user_id": owner_id}
+                PENDING_RECIPE_BY_TOKEN[token] = entry
+                return entry
 
         parts = token.split("_", 1)
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             uid_part, fav_part = int(parts[0]), int(parts[1])
-            cursor.execute(
-                "SELECT title, url, recipe_data FROM favorites WHERE user_id = ? AND rowid = ?",
-                (uid_part, fav_part)
-            )
-            frow = cursor.fetchone()
-            if frow and frow[2]:
-                conn.close()
-                entry = {"recipe": json.loads(frow[2]), "url": frow[1] or ""}
-                save_recipe_token(token, entry["recipe"], source_url=entry["url"], user_id=uid_part)
-                return entry
+            if not user_id or uid_part == int(user_id):
+                cursor.execute(
+                    "SELECT title, url, recipe_data FROM favorites WHERE user_id = ? AND rowid = ?",
+                    (uid_part, fav_part),
+                )
+                frow = cursor.fetchone()
+                if frow and frow[2]:
+                    conn.close()
+                    entry = {"recipe": json.loads(frow[2]), "url": frow[1] or "", "user_id": uid_part}
+                    save_recipe_token(token, entry["recipe"], source_url=entry["url"], user_id=uid_part)
+                    return entry
 
         uid_lookup = int(user_id or (int(parts[0]) if parts and parts[0].isdigit() else 0))
         title_hint = ""
@@ -489,12 +498,12 @@ def get_recipe_token(token: str, user_id: int = 0, fallback_msg_text: str = "") 
         if uid_lookup and title_hint:
             cursor.execute(
                 "SELECT url, recipe_data FROM favorites WHERE user_id = ? AND lower(trim(title)) = lower(trim(?)) LIMIT 1",
-                (uid_lookup, title_hint)
+                (uid_lookup, title_hint),
             )
             trow = cursor.fetchone()
             if trow and trow[1]:
                 conn.close()
-                entry = {"recipe": json.loads(trow[1]), "url": trow[0] or ""}
+                entry = {"recipe": json.loads(trow[1]), "url": trow[0] or "", "user_id": uid_lookup}
                 save_recipe_token(token, entry["recipe"], source_url=entry["url"], user_id=uid_lookup)
                 return entry
         conn.close()
@@ -503,7 +512,7 @@ def get_recipe_token(token: str, user_id: int = 0, fallback_msg_text: str = "") 
 
     parsed_from_msg = _parse_recipe_from_message_text(fallback_msg_text)
     if parsed_from_msg:
-        entry = {"recipe": parsed_from_msg, "url": ""}
+        entry = {"recipe": parsed_from_msg, "url": "", "user_id": int(user_id or 0)}
         save_recipe_token(token, parsed_from_msg, source_url="", user_id=user_id)
         return entry
     return None
@@ -749,7 +758,7 @@ def set_user_lang(user_id: int, lang: str) -> str:
         VALUES (?, '', '', 'terracotta', 0, ?)
         ON CONFLICT(user_id) DO UPDATE SET lang=excluded.lang
         """,
-        (user_id, safe_lang)
+        (user_id, safe_lang),
     )
     conn.commit()
     conn.close()
@@ -765,7 +774,7 @@ def set_user_name(user_id: int, name: str):
         VALUES (?, ?, '')
         ON CONFLICT(user_id) DO UPDATE SET name=excluded.name
         """,
-        (user_id, name.strip())
+        (user_id, name.strip()),
     )
     conn.commit()
     conn.close()
@@ -780,7 +789,7 @@ def set_user_city(user_id: int, city: str):
         VALUES (?, '', ?)
         ON CONFLICT(user_id) DO UPDATE SET city=excluded.city
         """,
-        (user_id, city.strip())
+        (user_id, city.strip()),
     )
     conn.commit()
     conn.close()
@@ -796,7 +805,7 @@ def set_user_theme_prefs(user_id: int, theme: str, auto_season: bool):
         VALUES (?, '', '', ?, ?)
         ON CONFLICT(user_id) DO UPDATE SET theme=excluded.theme, auto_season=excluded.auto_season
         """,
-        (user_id, safe_theme, 1 if auto_season else 0)
+        (user_id, safe_theme, 1 if auto_season else 0),
     )
     conn.commit()
     conn.close()
@@ -849,7 +858,7 @@ def activate_user_premium(user_id: int, days: int = 30, charge_id: str = "", amo
             return False
         cursor.execute(
             "INSERT INTO payment_transactions (charge_id, user_id, amount, currency, created_at) VALUES (?, ?, ?, ?, ?)",
-            (charge_id, user_id, amount, currency, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            (charge_id, user_id, amount, currency, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
         )
 
     cursor.execute("SELECT expires_at FROM user_subscriptions WHERE user_id = ?", (user_id,))
@@ -873,7 +882,7 @@ def activate_user_premium(user_id: int, days: int = 30, charge_id: str = "", amo
         VALUES (?, ?, 1)
         ON CONFLICT(user_id) DO UPDATE SET expires_at=excluded.expires_at, is_active=1
         """,
-        (user_id, new_exp_str)
+        (user_id, new_exp_str),
     )
     conn.commit()
     conn.close()
@@ -947,7 +956,7 @@ def db_add_favorite(user_id: int, title: str, url: str = "", collection_id: int 
                 collection_id=CASE WHEN excluded.collection_id != 0 THEN excluded.collection_id ELSE favorites.collection_id END,
                 recipe_data=CASE WHEN excluded.recipe_data != '' THEN excluded.recipe_data ELSE favorites.recipe_data END
             """,
-            (user_id, title.strip(), url, collection_id, recipe_data)
+            (user_id, title.strip(), url, collection_id, recipe_data),
         )
         conn.commit()
         cursor.execute("SELECT rowid FROM favorites WHERE user_id = ? AND title = ?", (user_id, title.strip()))
@@ -966,7 +975,7 @@ def db_move_favorite(user_id: int, fav_id: int, target_collection_id: int) -> bo
     try:
         cursor.execute(
             "UPDATE favorites SET collection_id = ? WHERE user_id = ? AND rowid = ?",
-            (target_collection_id, user_id, fav_id)
+            (target_collection_id, user_id, fav_id),
         )
         conn.commit()
         moved = cursor.rowcount > 0
@@ -983,12 +992,12 @@ def db_get_favorites(user_id: int, collection_id: int = None):
     if collection_id is None:
         cursor.execute(
             "SELECT rowid, title, url, collection_id, recipe_data FROM favorites WHERE user_id = ? ORDER BY rowid DESC",
-            (user_id,)
+            (user_id,),
         )
     else:
         cursor.execute(
             "SELECT rowid, title, url, collection_id, recipe_data FROM favorites WHERE user_id = ? AND collection_id = ? ORDER BY rowid DESC",
-            (user_id, collection_id)
+            (user_id, collection_id),
         )
     rows = cursor.fetchall()
     conn.close()
@@ -1005,7 +1014,7 @@ def db_get_favorites(user_id: int, collection_id: int = None):
             "title": row[1],
             "url": row[2] or "",
             "collection_id": row[3] or 0,
-            "data": parsed_data
+            "data": parsed_data,
         })
     return res
 
@@ -1231,7 +1240,7 @@ async def fetch_link_context(url: str) -> dict:
                     og_title = re.search(r"""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""", raw, re.I)
                     og_desc = re.search(r"""<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']""", raw, re.I)
                     name_desc = re.search(r"""<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']""", raw, re.I)
-                    title_tag = re.search(r'<title[^>]*>([^<]+)</title>', raw, re.I)
+                    title_tag = re.search(r"<title[^>]*>([^<]+)</title>", raw, re.I)
 
                     if og_title and not meta["title"]:
                         meta["title"] = og_title.group(1).strip()
@@ -1371,7 +1380,7 @@ def parse_structured_recipe_json(raw_text: str, fallback_title: str) -> dict:
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start != -1 and end != -1 and end > start:
-            cleaned = cleaned[start:end + 1]
+            cleaned = cleaned[start : end + 1]
 
     try:
         data = json.loads(cleaned)
@@ -1615,1467 +1624,10 @@ async def adapt_recipe_for_airfryer(recipe: dict, airfryer_models: list[str], la
     return adapted
 
 
-WEBAPP_HTML = """<!DOCTYPE html>
-<html lang="uk">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ЇжLab App</title>
-  <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <style>
-    :root {
-      --bg: #f6efe6; --card: #fffaf4; --card-soft: #ede2d4;
-      --text: #2a211b; --muted: #6f6257; --accent: #b84a27; --accent-2: #4f6f3a;
-      --accent-text: #ffffff; --border: #e2d5c5;
-      --hero-grad: linear-gradient(135deg, rgba(184,74,39,0.14), rgba(79,111,58,0.10));
-    }
-    body[data-theme="terracotta"] {
-      --bg: #f6efe6; --card: #fffaf4; --card-soft: #ede2d4;
-      --text: #2a211b; --muted: #6f6257; --accent: #b84a27; --accent-2: #4f6f3a;
-      --accent-text: #ffffff; --border: #e2d5c5;
-      --hero-grad: linear-gradient(135deg, rgba(184,74,39,0.14), rgba(79,111,58,0.10));
-    }
-    body[data-theme="dark"] {
-      --bg: #141413; --card: #1f1e1c; --card-soft: #2b2926;
-      --text: #f3efe9; --muted: #a89f94; --accent: #d97736; --accent-2: #6b8e4e;
-      --accent-text: #ffffff; --border: #33302c;
-      --hero-grad: linear-gradient(135deg, rgba(217,119,54,0.18), rgba(107,142,78,0.12));
-    }
-    body[data-theme="spring"] {
-      --bg: #f8f2f4; --card: #ffffff; --card-soft: #f0e3e7;
-      --text: #2b1e23; --muted: #766169; --accent: #c95d7d; --accent-2: #5b8c5a;
-      --accent-text: #ffffff; --border: #e7d4da;
-      --hero-grad: linear-gradient(135deg, rgba(201,93,125,0.16), rgba(91,140,90,0.12));
-    }
-    body[data-theme="summer"] {
-      --bg: #f1f7f6; --card: #ffffff; --card-soft: #e1efec;
-      --text: #1b2c2b; --muted: #5b7270; --accent: #1d8a8a; --accent-2: #d9a420;
-      --accent-text: #ffffff; --border: #cde2df;
-      --hero-grad: linear-gradient(135deg, rgba(29,138,138,0.16), rgba(217,164,32,0.14));
-    }
-    body[data-theme="autumn"] {
-      --bg: #f7efe5; --card: #fffaf3; --card-soft: #eedec9;
-      --text: #2f2014; --muted: #7b6450; --accent: #c45d1e; --accent-2: #b88b1e;
-      --accent-text: #ffffff; --border: #e4cfb6;
-      --hero-grad: linear-gradient(135deg, rgba(196,93,30,0.17), rgba(184,139,30,0.13));
-    }
-    body[data-theme="halloween"] {
-      --bg: #181322; --card: #231c31; --card-soft: #312744;
-      --text: #f5effc; --muted: #a99bc2; --accent: #f26b1d; --accent-2: #7e3ff2;
-      --accent-text: #ffffff; --border: #3a2e52;
-      --hero-grad: linear-gradient(135deg, rgba(242,107,29,0.22), rgba(126,63,242,0.18));
-    }
-    body[data-theme="christmas"] {
-      --bg: #f6efe6; --card: #fffaf4; --card-soft: #ebe0d3;
-      --text: #241916; --muted: #6c5d56; --accent: #9e1b24; --accent-2: #1f5c3a;
-      --accent-text: #ffffff; --border: #e0d2c3;
-      --hero-grad: linear-gradient(135deg, rgba(158,27,36,0.16), rgba(31,92,58,0.14));
-    }
-    body[data-theme="winter"] {
-      --bg: #eff5f9; --card: #ffffff; --card-soft: #dfeaf2;
-      --text: #182633; --muted: #5a6f82; --accent: #2b7bb9; --accent-2: #6ea8d8;
-      --accent-text: #ffffff; --border: #cbe0ee;
-      --hero-grad: linear-gradient(135deg, rgba(43,123,185,0.16), rgba(110,168,216,0.14));
-    }
-
-    * { box-sizing: border-box; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      margin: 0; padding: 14px 16px 24px;
-      background: var(--bg); color: var(--text);
-      transition: background 0.25s ease, color 0.25s ease;
-      position: relative;
-      overflow-x: hidden;
-    }
-
-    .theme-decor-layer {
-      position: relative;
-      width: 100%;
-      height: 52px;
-      margin-bottom: 6px;
-      border-radius: 16px;
-      background: var(--hero-grad);
-      border: 1px solid var(--border);
-      overflow: hidden;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 0 12px;
-    }
-    .decor-caption {
-      font-size: 12px;
-      font-weight: 700;
-      color: var(--text);
-      opacity: 0.88;
-      z-index: 2;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .decor-svg-wrap {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      z-index: 2;
-    }
-    @keyframes gentleSwing {
-      0%, 100% { transform: rotate(-4deg); }
-      50% { transform: rotate(4deg); }
-    }
-    @keyframes gentleFloat {
-      0%, 100% { transform: translateY(0px); }
-      50% { transform: translateY(-3px); }
-    }
-    @keyframes twinkleGlow {
-      0%, 100% { opacity: 0.55; transform: scale(0.95); }
-      50% { opacity: 1; transform: scale(1.08); }
-    }
-    .anim-swing { transform-origin: top center; animation: gentleSwing 3.4s ease-in-out infinite; }
-    .anim-float { animation: gentleFloat 3.2s ease-in-out infinite; }
-    .anim-twinkle { animation: twinkleGlow 2.6s ease-in-out infinite; }
-
-    .topbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; gap: 8px; }
-    .topbar h1 { margin: 0; font-size: 22px; }
-    .topbar-actions { display: flex; align-items: center; gap: 6px; }
-    .icon-btn {
-      width: auto; margin: 0; padding: 7px 11px; border-radius: 999px;
-      background: var(--card); color: var(--text); border: 1px solid var(--border);
-      font-size: 12px; font-weight: 700; cursor: pointer;
-    }
-    .card {
-      background: var(--card); border: 1px solid var(--border);
-      border-radius: 16px; padding: 16px; margin-bottom: 14px;
-      position: relative;
-    }
-    .section-label {
-      font-size: 12px; font-weight: 700; letter-spacing: 0.05em;
-      color: var(--muted); text-transform: uppercase; margin: 12px 0 8px;
-    }
-    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; }
-    .prem { background: var(--accent); color: var(--accent-text); }
-    .free { background: var(--card-soft); color: var(--text); }
-    .muted { color: var(--muted); font-size: 13px; }
-    button.primary {
-      width: 100%; padding: 12px; border: none; border-radius: 12px;
-      font-size: 15px; font-weight: 600; cursor: pointer;
-      background: var(--accent); color: var(--accent-text); margin-top: 10px;
-    }
-    button.outline-btn {
-      width: 100%; padding: 11px; border-radius: 12px;
-      border: 1px solid var(--accent); background: transparent;
-      color: var(--accent); font-size: 14px; font-weight: 600; cursor: pointer; margin-top: 10px;
-    }
-    .tabs { display: flex; gap: 6px; margin-bottom: 14px; flex-wrap: wrap; }
-    .tab-btn {
-      flex: 1; min-width: 72px; padding: 9px 8px; border-radius: 12px; border: 1px solid var(--border);
-      background: var(--card); color: var(--text); font-weight: 600; font-size: 13px; cursor: pointer;
-    }
-    .tab-btn.active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
-    .hidden { display: none !important; }
-
-    .theme-list { display: flex; flex-direction: column; gap: 8px; }
-    .theme-item {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 12px; border-radius: 14px; background: var(--card);
-      border: 1px solid var(--border); cursor: pointer;
-    }
-    .theme-left { display: flex; align-items: center; gap: 12px; }
-    .swatch-box {
-      width: 40px; height: 40px; border-radius: 10px;
-      display: flex; align-items: center; justify-content: center; gap: 3px;
-      border: 1px solid rgba(0,0,0,0.08); font-size: 15px;
-    }
-    .theme-title { font-weight: 700; font-size: 15px; }
-    .theme-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
-    .radio {
-      width: 20px; height: 20px; border-radius: 50%;
-      border: 2px solid var(--muted); display: flex; align-items: center; justify-content: center;
-    }
-    .theme-item.selected .radio { border-color: var(--accent); }
-    .theme-item.selected .radio::after {
-      content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--accent);
-    }
-    .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-    input[type="checkbox"].toggle {
-      appearance: none; width: 44px; height: 26px; border-radius: 999px;
-      background: var(--card-soft); position: relative; cursor: pointer; flex-shrink: 0;
-      border: 1px solid var(--border);
-    }
-    input[type="checkbox"].toggle:checked { background: var(--accent-2); border-color: var(--accent-2); }
-    input[type="checkbox"].toggle::after {
-      content: ""; position: absolute; top: 2px; left: 2px; width: 20px; height: 20px;
-      border-radius: 50%; background: #fff; transition: transform 0.2s;
-    }
-    input[type="checkbox"].toggle:checked::after { transform: translateX(18px); }
-
-    .servings-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
-    .stepper {
-      display: inline-flex; align-items: center; gap: 12px;
-      background: var(--card-soft); padding: 6px 12px; border-radius: 999px;
-    }
-    .stepper button {
-      width: 28px; height: 28px; border-radius: 50%; border: none;
-      background: var(--card); color: var(--text); font-size: 18px; font-weight: 700;
-      cursor: pointer; display: flex; align-items: center; justify-content: center;
-    }
-    .ing-row {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 10px 0; border-bottom: 1px solid var(--border); font-size: 15px;
-    }
-    .ing-row:last-child { border-bottom: none; }
-    .ing-amount { font-weight: 700; color: var(--text); }
-    select.recipe-select, input.text-input {
-      width: 100%; padding: 10px 12px; border-radius: 12px;
-      border: 1px solid var(--border); background: var(--card-soft);
-      color: var(--text); font-size: 14px; margin-bottom: 10px;
-    }
-    .list-chip {
-      display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px;
-      border-radius: 999px; background: var(--card-soft); border: 1px solid var(--border);
-      font-size: 13px; margin: 4px 4px 0 0; cursor: pointer;
-    }
-    .list-chip.active {
-      background: var(--accent); color: var(--accent-text); border-color: var(--accent);
-    }
-    .prem-perks-box {
-      margin-top: 12px; padding: 12px; border-radius: 12px;
-      background: var(--card-soft); border: 1px solid var(--border);
-      font-size: 13px; line-height: 1.5;
-    }
-
-    .nutrition-header-btn {
-      width: 100%; background: transparent; border: none; padding: 6px 0;
-      color: var(--text); display: flex; align-items: center; justify-content: space-between;
-      cursor: pointer; text-align: left;
-    }
-    .nutrition-summary-top {
-      display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin: 4px 0 8px;
-    }
-    .kcal-big { font-size: 24px; font-weight: 800; }
-    .macro-bar {
-      display: flex; height: 6px; border-radius: 999px; overflow: hidden; gap: 2px; margin-bottom: 10px;
-      background: var(--card-soft);
-    }
-    .macro-bar-p { background: #2d8a68; }
-    .macro-bar-f { background: #d49b27; }
-    .macro-bar-c { background: var(--accent); }
-    .macro-legend {
-      display: flex; flex-wrap: wrap; gap: 12px; font-size: 13px; margin-bottom: 8px;
-    }
-    .nutrition-breakdown {
-      margin-top: 8px; border-top: 1px solid var(--border); padding-top: 8px;
-    }
-    .nutr-cols-head {
-      display: grid; grid-template-columns: 1.5fr 0.8fr 0.8fr;
-      font-size: 12px; color: var(--muted); padding: 4px 0 8px; border-bottom: 1px solid var(--border);
-    }
-    .nutr-cols-head span:not(:first-child) { text-align: right; }
-    .nutr-table-row {
-      display: grid; grid-template-columns: 1.5fr 0.8fr 0.8fr;
-      padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 14px; align-items: center;
-    }
-    .nutr-table-row:last-child { border-bottom: none; }
-    .nutr-table-row span:not(:first-child) { text-align: right; font-weight: 600; }
-    .nutr-sub-row {
-      color: var(--muted); font-size: 13px; padding: 6px 0 6px 12px;
-    }
-    .nutr-sub-row span:not(:first-child) { font-weight: 500; }
-  </style>
-</head>
-<body data-theme="terracotta">
-  <div id="themeDecorBanner" class="theme-decor-layer"></div>
-
-  <div class="topbar">
-    <h1>ЇжLab</h1>
-    <div class="topbar-actions">
-      <button id="langToggleBtn" class="icon-btn" onclick="toggleAppLanguage()">🌐 UA</button>
-      <button id="themeTopBtn" class="icon-btn" onclick="switchTab('themes')">🎨 Тема</button>
-    </div>
-  </div>
-
-  <div class="tabs">
-    <button id="tabBtnRecipes" class="tab-btn active" onclick="switchTab('recipes')">🍲 Рецепти</button>
-    <button id="tabBtnCollections" class="tab-btn" onclick="switchTab('collections')">📁 Колекції</button>
-    <button id="tabBtnAirfryers" class="tab-btn" onclick="switchTab('airfryers')">🍟 Аерогрилі</button>
-    <button id="tabBtnProfile" class="tab-btn" onclick="switchTab('profile')">👤 Акаунт</button>
-  </div>
-
-  <div id="viewRecipes">
-    <div class="card">
-      <div id="lblGenerate" class="section-label" style="margin-top:0;">Згенерувати рецепт за посиланням або пошуком</div>
-      <input id="recipeSearchInput" class="text-input" type="text" placeholder="Вставте посилання (Instagram/YouTube/сайт) або назву страви..." />
-      <button type="button" id="generateRecipeBtn" class="primary" style="margin-top:0;" onclick="generateRecipeInApp()">✨ Знайти / згенерувати рецепт</button>
-      <div id="recipeSearchStatus" class="muted" style="margin-top:8px;"></div>
-    </div>
-
-    <div class="card">
-      <div id="lblChooseRecipe" class="section-label" style="margin-top:0;">Оберіть рецепт</div>
-      <select id="recipeSelect" class="recipe-select" onchange="selectRecipe(this.value)"></select>
-
-      <div class="servings-bar">
-        <div>
-          <strong id="lblServingsTitle" style="font-size:17px;">Порції</strong>
-          <div class="muted" id="baseServingsHint">База: 2 порц.</div>
-        </div>
-        <div class="stepper">
-          <button type="button" onclick="changeServings(-1)">−</button>
-          <strong id="servingsCount" style="min-width:24px; text-align:center;">2</strong>
-          <button type="button" onclick="changeServings(1)">+</button>
-        </div>
-      </div>
-
-      <div class="section-label"><span id="lblIngredientsWord">Інгредієнти</span> (<span id="ingCount">0</span>)</div>
-      <div id="ingredientsList"></div>
-
-      <div id="chefTipBox" class="muted" style="margin-top:10px; padding:10px; border-radius:10px; background:var(--card-soft);"></div>
-
-      <div id="lblPrepSection" class="section-label">👨‍🍳 Приготування</div>
-      <div id="stepsList" style="font-size:14px; line-height:1.45;"></div>
-
-      <div class="switch-row" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
-        <div>
-          <strong id="lblAfToggleTitle" style="font-size:15px;">🍟 Адаптувати для аерогриля</strong>
-          <div id="airfryerAdaptStatus" class="muted">Перерахує кроки та температуру під ваш аерогриль</div>
-        </div>
-        <input type="checkbox" id="adaptAirfryerCheck" class="toggle" onchange="toggleAdaptAirfryer(this.checked)" />
-      </div>
-
-      <button id="btnAddShoppingList" type="button" class="outline-btn" onclick="sendShoppingListToBot()">🛒 Додати до списку покупок</button>
-    </div>
-
-    <div class="card">
-      <button type="button" class="nutrition-header-btn" onclick="toggleNutritionBreakdown()">
-        <strong id="lblNutritionTitle" style="font-size:17px;">Харчова цінність</strong>
-        <span id="nutritionChevron" style="font-size:16px; font-weight:700;">⌃</span>
-      </button>
-
-      <div class="nutrition-summary-top">
-        <div>
-          <span id="kcalServingBig" class="kcal-big">340</span>
-          <span id="lblKcalPerServing" class="muted">ккал на порцію</span>
-        </div>
-        <span id="gramsServingHint" class="muted">~260 г</span>
-      </div>
-
-      <div class="macro-bar">
-        <div id="barProtein" class="macro-bar-p" style="width:33%;"></div>
-        <div id="barFat" class="macro-bar-f" style="width:33%;"></div>
-        <div id="barCarbs" class="macro-bar-c" style="width:34%;"></div>
-      </div>
-
-      <div id="macroLegend" class="macro-legend"></div>
-
-      <div id="nutritionBreakdown" class="nutrition-breakdown">
-        <div class="nutr-cols-head">
-          <span id="lblColMetric">Показник</span>
-          <span id="lblCol100g">На 100 г</span>
-          <span id="lblColServing">Порція</span>
-        </div>
-        <div id="nutritionBreakdownRows"></div>
-      </div>
-    </div>
-  </div>
-
-  <div id="viewCollections" class="hidden">
-    <div class="card">
-      <h3 id="lblMyColsHeading" style="margin-top:0;">📁 Мої колекції</h3>
-      <div id="collectionsChips" style="margin-bottom:10px;">Завантаження...</div>
-      <div id="collectionRecipesBox" style="margin-bottom:12px;"></div>
-      <input id="newCollectionInput" class="text-input" type="text" placeholder="Назва нової колекції..." />
-      <button id="btnCreateCollection" class="primary" onclick="createCollection()">➕ Створити колекцію</button>
-      <div id="collectionStatus" class="muted" style="margin-top:8px;"></div>
-    </div>
-  </div>
-
-  <div id="viewAirfryers" class="hidden">
-    <div class="card">
-      <h3 id="lblMyAfHeading" style="margin-top:0;">🍟 Мої аерогрилі</h3>
-      <div id="airfryersChips" style="margin-bottom:10px;">Завантаження...</div>
-      <input id="newAirfryerInput" class="text-input" type="text" placeholder="Наприклад: Tefal Easy Fry Silence XXL EY8428E0" />
-      <button id="btnAddAirfryer" class="primary" onclick="addAirfryer()">➕ Додати аерогриль</button>
-      <div id="airfryerStatus" class="muted" style="margin-top:8px;"></div>
-    </div>
-  </div>
-
-  <div id="viewThemes" class="hidden">
-    <div id="lblThemesSection" class="section-label">Теми</div>
-    <div class="theme-list" id="themeList"></div>
-
-    <div class="card" style="margin-top:14px;">
-      <div class="switch-row">
-        <div>
-          <div id="lblAutoSeasonTitle" class="theme-title">Змінювати за сезоном</div>
-          <div id="lblAutoSeasonDesc" class="theme-desc">
-            Весна з березня до травня, Літо з червня до серпня, Осінь у вересні та листопаді,
-            Гелловін у жовтні, Різдво у грудні, Зима в січні та лютому.
-          </div>
-        </div>
-        <input type="checkbox" id="autoSeasonToggle" class="toggle" onchange="toggleAutoSeason(this.checked)" />
-      </div>
-    </div>
-  </div>
-
-  <div id="viewProfile" class="hidden">
-    <div class="card">
-      <h2 id="userTitle" style="margin-top:0;">Завантаження профілю...</h2>
-      <div id="userIdLine" class="muted"></div>
-      <p><span id="premBadge" class="badge free">Базовий тариф</span></p>
-      <div id="premExpiry" class="muted"></div>
-      <div id="statsInfo" style="margin-top:12px;"></div>
-      <div id="premPerksBox" class="prem-perks-box"></div>
-      <div class="switch-row" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
-        <div>
-          <strong id="lblProfileLangTitle" style="font-size:15px;">🌐 Мова додатку та бота</strong>
-          <div id="lblProfileLangDesc" class="muted">Синхронізується з ботом автоматично</div>
-        </div>
-        <button id="profileLangBtn" type="button" class="icon-btn" onclick="toggleAppLanguage()">🇺🇦 Українська</button>
-      </div>
-      <button id="btnRefreshProfile" class="primary" onclick="loadUserState()">🔄 Оновити дані акаунту</button>
-    </div>
-  </div>
-
-  <script>
-    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-    if (tg) {
-      tg.ready();
-      tg.expand();
-    }
-
-    const UI_STRINGS = {
-      uk: {
-        themeBtn: "🎨 Тема",
-        tabRecipes: "🍲 Рецепти",
-        tabCollections: "📁 Колекції",
-        tabAirfryers: "🍟 Аерогрилі",
-        tabProfile: "👤 Акаунт",
-        lblGenerate: "Згенерувати рецепт за посиланням або пошуком",
-        searchPlaceholder: "Вставте посилання (Instagram/YouTube/сайт) або назву страви...",
-        btnGenerate: "✨ Знайти / згенерувати рецепт",
-        enterQueryHint: "Введіть назву страви або вставте посилання.",
-        generatingStatus: "⏳ Шукаю та генерую рецепт...",
-        generatedOk: "✅ Рецепт готовий та збережений у колекцію!",
-        genFail: "Не вдалося згенерувати рецепт",
-        lblChooseRecipe: "Оберіть рецепт",
-        lblServings: "Порції",
-        baseServings: "База: {n} порц.",
-        lblIngredients: "Інгредієнти",
-        chefTipPrefix: "💡 Порада від шефа: ",
-        lblPrep: "👨‍🍳 Приготування",
-        defaultStep: "Підготуйте інгредієнти та приготуйте страву згідно з рецептом.",
-        lblAfToggle: "🍟 Адаптувати для аерогриля",
-        afDefaultStatus: "Перерахує кроки та температуру під ваш аерогриль",
-        afAdapting: "⏳ Адаптую рецепт для аерогриля...",
-        afAdaptedOk: "✅ Адаптовано для аерогриля!",
-        afAdaptErr: "Помилка адаптації",
-        btnShoppingList: "🛒 Додати до списку покупок",
-        lblNutrition: "Харчова цінність",
-        lblKcalServing: "ккал на порцію",
-        gramsHint: "~{g} г ({s} порц.)",
-        lblMetric: "Показник",
-        lbl100g: "На 100 г",
-        lblServing: "Порція",
-        macroP: "Білки",
-        macroF: "Жири",
-        macroC: "Вуглеводи",
-        rowEnergy: "Енергія",
-        rowFat: "Жири",
-        rowSatFat: "з них насичені",
-        rowCarbs: "Вуглеводи",
-        rowSugars: "з них цукри",
-        rowFiber: "Клітковина",
-        rowProtein: "Білки",
-        rowSodium: "Натрій",
-        unitKcal: "ккал",
-        unitG: "г",
-        unitMg: "мг",
-        lblMyCols: "📁 Мої колекції",
-        colPlaceholder: "Назва нової колекції...",
-        btnCreateCol: "➕ Створити колекцію",
-        colCreated: "✅ Колекцію створено",
-        generalChip: "⭐ Загальні",
-        colEmpty: "У цій колекції поки немає рецептів.",
-        inChatBtn: "💬 В чат",
-        lblMyAf: "🍟 Мої аерогрилі",
-        afPlaceholder: "Наприклад: Tefal Easy Fry Silence XXL EY8428E0",
-        btnAddAf: "➕ Додати аерогриль",
-        afAdded: "✅ Аерогриль додано",
-        afEmpty: "Аерогрилів поки немає.",
-        lblThemes: "Теми",
-        lblAutoSeason: "Змінювати за сезоном",
-        lblAutoSeasonDesc: "Весна з березня до травня, Літо з червня до серпня, Осінь у вересні та листопаді, Гелловін у жовтні, Різдво у грудні, Зима в січні та лютому.",
-        helloUser: "Привіт, {name}!",
-        userNum: "Користувач #{id}",
-        premBadge: "👑 Преміум Активно",
-        freeBadge: "Базовий тариф",
-        validUntil: "Діє до: {dt}",
-        weeklyUsed: "Використано рецептів цього тижня: {used}/10",
-        statsFmt: "Улюблених: {fav} | Колекцій: {col} | Аерогрилів: {af}",
-        premPerksHtml: "<b>💎 Преміум (150 ⭐️ / міс · 1299 ⭐️ / рік — вигідніше на 501 ⭐️):</b><br>• ♾️ Безлімітні рецепти<br>• 🛒 Списки покупок у Сільпо, VARUS та АТБ<br>• 🍟 Профілі аерогрилів та безлімітні колекції",
-        lblProfLang: "🌐 Мова додатку та бота",
-        lblProfLangDesc: "Синхронізується з ботом автоматично",
-        profLangBtn: "🇺🇦 Українська",
-        btnRefresh: "🔄 Оновити дані акаунту",
-        accessErr: "Помилка доступу",
-        openInsideTg: "Відкрийте додаток лише всередині Telegram.",
-        sampleTitle: "Голубці з м'ясом та рисом",
-        sampleIngs: [
-          { name: "Капуста білокачанна", amount: 600, unit: "г" },
-          { name: "Фарш свинячо-яловичий", amount: 300, unit: "г" },
-          { name: "Рис", amount: 100, unit: "г" },
-          { name: "Цибуля ріпчаста", amount: 100, unit: "г" },
-          { name: "Томатна паста", amount: 50, unit: "г" }
-        ]
-      },
-      en: {
-        themeBtn: "🎨 Theme",
-        tabRecipes: "🍲 Recipes",
-        tabCollections: "📁 Collections",
-        tabAirfryers: "🍟 Air Fryers",
-        tabProfile: "👤 Account",
-        lblGenerate: "Generate recipe from a link or search",
-        searchPlaceholder: "Paste a link (Instagram/YouTube/site) or dish name...",
-        btnGenerate: "✨ Find / generate recipe",
-        enterQueryHint: "Enter a dish name or paste a link.",
-        generatingStatus: "⏳ Finding and generating recipe...",
-        generatedOk: "✅ Recipe ready and saved to your collection!",
-        genFail: "Failed to generate recipe",
-        lblChooseRecipe: "Select recipe",
-        lblServings: "Servings",
-        baseServings: "Base: {n} serv.",
-        lblIngredients: "Ingredients",
-        chefTipPrefix: "💡 Chef's tip: ",
-        lblPrep: "👨‍🍳 Preparation",
-        defaultStep: "Prepare the ingredients and cook the dish according to the recipe.",
-        lblAfToggle: "🍟 Adapt for air fryer",
-        afDefaultStatus: "Recalculates steps and temperature for your air fryer",
-        afAdapting: "⏳ Adapting recipe for air fryer...",
-        afAdaptedOk: "✅ Adapted for air fryer!",
-        afAdaptErr: "Adaptation error",
-        btnShoppingList: "🛒 Add to shopping list",
-        lblNutrition: "Nutrition Facts",
-        lblKcalServing: "kcal per serving",
-        gramsHint: "~{g} g ({s} serv.)",
-        lblMetric: "Nutrient",
-        lbl100g: "Per 100 g",
-        lblServing: "Serving",
-        macroP: "Protein",
-        macroF: "Fat",
-        macroC: "Carbs",
-        rowEnergy: "Energy",
-        rowFat: "Fat",
-        rowSatFat: "of which saturates",
-        rowCarbs: "Carbohydrates",
-        rowSugars: "of which sugars",
-        rowFiber: "Fiber",
-        rowProtein: "Protein",
-        rowSodium: "Sodium",
-        unitKcal: "kcal",
-        unitG: "g",
-        unitMg: "mg",
-        lblMyCols: "📁 My Collections",
-        colPlaceholder: "New collection name...",
-        btnCreateCol: "➕ Create collection",
-        colCreated: "✅ Collection created",
-        generalChip: "⭐ General",
-        colEmpty: "No recipes in this collection yet.",
-        inChatBtn: "💬 To chat",
-        lblMyAf: "🍟 My Air Fryers",
-        afPlaceholder: "E.g.: Tefal Easy Fry Silence XXL EY8428E0",
-        btnAddAf: "➕ Add air fryer",
-        afAdded: "✅ Air fryer added",
-        afEmpty: "No air fryers added yet.",
-        lblThemes: "Themes",
-        lblAutoSeason: "Change by season",
-        lblAutoSeasonDesc: "Spring Mar–May, Summer Jun–Aug, Autumn Sep & Nov, Halloween in Oct, Christmas in Dec, Winter Jan–Feb.",
-        helloUser: "Hello, {name}!",
-        userNum: "User #{id}",
-        premBadge: "👑 Premium Active",
-        freeBadge: "Basic Plan",
-        validUntil: "Valid until: {dt}",
-        weeklyUsed: "Recipes used this week: {used}/10",
-        statsFmt: "Favorites: {fav} | Collections: {col} | Air Fryers: {af}",
-        premPerksHtml: "<b>💎 Premium (150 ⭐️ / mo · 1299 ⭐️ / yr — save 501 ⭐️):</b><br>• ♾️ Unlimited recipes<br>• 🛒 Shopping lists for Silpo, VARUS & ATB<br>• 🍟 Air fryer profiles & unlimited collections",
-        lblProfLang: "🌐 App & Bot Language",
-        lblProfLangDesc: "Syncs automatically with the bot",
-        profLangBtn: "🇬🇧 English",
-        btnRefresh: "🔄 Refresh account data",
-        accessErr: "Access Error",
-        openInsideTg: "Please open this app inside Telegram only.",
-        sampleTitle: "Stuffed Cabbage Rolls with Meat & Rice",
-        sampleIngs: [
-          { name: "White cabbage", amount: 600, unit: "g" },
-          { name: "Ground pork & beef", amount: 300, unit: "g" },
-          { name: "Rice", amount: 100, unit: "g" },
-          { name: "Yellow onion", amount: 100, unit: "g" },
-          { name: "Tomato paste", amount: 50, unit: "g" }
-        ]
-      }
-    };
-
-    const THEMES = [
-      {
-        id: "terracotta",
-        name: { uk: "Теракота", en: "Terracotta" },
-        desc: { uk: "Звичний кухонний вигляд із глиняним посудом", en: "Warm artisan kitchen palette with clay pots" },
-        badge: { uk: "Кухонна класика", en: "Kitchen Classic" },
-        icon: "🏺", box: "#f6efe6",
-        svg: `<svg width="96" height="44" viewBox="0 0 96 44" fill="none">
-          <path d="M16 26C16 20 22 17 28 17C34 17 40 20 40 26V31C40 34 36 36 28 36C20 36 16 34 16 31V26Z" fill="#B84A27"/>
-          <ellipse cx="28" cy="17" rx="12" ry="3.5" fill="#D46A46"/>
-          <path d="M24 12C24 9 26 8 26 6M31 12C31 9 33 8 33 6" stroke="#8C5A3C" stroke-width="1.8" stroke-linecap="round" class="anim-float"/>
-          <path d="M56 34C61 25 71 21 81 24C76 32 66 36 56 34Z" fill="#4F6F3A"/>
-          <path d="M68 29L82 17" stroke="#4F6F3A" stroke-width="2" stroke-linecap="round"/>
-        </svg>`
-      },
-      {
-        id: "dark",
-        name: { uk: "Темна", en: "Dark Night" },
-        desc: { uk: "Вечірня кухня з півмісяцем і зорями", en: "Cozy evening kitchen with crescent moon & stars" },
-        badge: { uk: "Вечірній режим", en: "Evening Mode" },
-        icon: "🌙", box: "#141413",
-        svg: `<svg width="96" height="44" viewBox="0 0 96 44" fill="none">
-          <path d="M30 10C23 11 18 17 19 24C20 31 26 36 33 35C28 33 25 28 25 22C25 16 27 12 30 10Z" fill="#F2B84B"/>
-          <circle cx="52" cy="14" r="2.2" fill="#FFD97D" class="anim-twinkle"/>
-          <circle cx="68" cy="24" r="2.8" fill="#D97736" class="anim-twinkle"/>
-          <circle cx="80" cy="12" r="1.8" fill="#FFF3C4" class="anim-twinkle"/>
-        </svg>`
-      },
-      {
-        id: "spring",
-        name: { uk: "Весна", en: "Spring Blossom" },
-        desc: { uk: "Гілочка квітучої сакури та перші листки", en: "Blooming cherry blossom branch & fresh sprouts" },
-        badge: { uk: "Весняний цвіт", en: "Spring Bloom" },
-        icon: "🌸", box: "#f8f2f4",
-        svg: `<svg width="106" height="44" viewBox="0 0 106 44" fill="none">
-          <path d="M6 12C32 14 58 22 94 16" stroke="#7A5248" stroke-width="2.4" stroke-linecap="round"/>
-          <path d="M44 17C50 24 58 28 68 29" stroke="#7A5248" stroke-width="1.8" stroke-linecap="round"/>
-          <g class="anim-float">
-            <circle cx="32" cy="14" r="6" fill="#F7A8BE"/>
-            <circle cx="32" cy="14" r="2.2" fill="#C95D7D"/>
-            <circle cx="68" cy="28" r="6.5" fill="#F497B6"/>
-            <circle cx="68" cy="28" r="2.3" fill="#B83B62"/>
-            <circle cx="84" cy="16" r="5" fill="#FAD0DC"/>
-          </g>
-          <path d="M50 15C53 10 59 10 61 14C57 16 53 16 50 15Z" fill="#5B8C5A"/>
-        </svg>`
-      },
-      {
-        id: "summer",
-        name: { uk: "Літо", en: "Summer Citrus" },
-        desc: { uk: "Сонячні промені та соковита скибка лимона", en: "Warm sunbeams & fresh juicy lemon slice" },
-        badge: { uk: "Сонячне літо", en: "Sunny Citrus" },
-        icon: "🍋", box: "#f1f7f6",
-        svg: `<svg width="104" height="44" viewBox="0 0 104 44" fill="none">
-          <circle cx="26" cy="22" r="9" fill="#F4B41A" class="anim-twinkle"/>
-          <path d="M26 7V10M26 34V37M11 22H14M38 22H41M16 12L18 14M34 30L36 32M36 12L34 14M18 30L16 32" stroke="#F4B41A" stroke-width="2" stroke-linecap="round"/>
-          <g class="anim-float">
-            <path d="M56 26C56 18 64 13 74 13C84 13 92 18 92 26H56Z" fill="#E8B923"/>
-            <path d="M60 25C60 20 66 16 74 16C82 16 88 20 88 25H60Z" fill="#FFF3B0"/>
-            <path d="M74 16V25M67 18L74 25M81 18L74 25" stroke="#E8B923" stroke-width="1.5"/>
-          </g>
-        </svg>`
-      },
-      {
-        id: "autumn",
-        name: { uk: "Осінь", en: "Golden Autumn" },
-        desc: { uk: "Золотий кленовий лист і пряний врожай", en: "Golden maple leaves & warm harvest vibes" },
-        badge: { uk: "Золота осінь", en: "Autumn Harvest" },
-        icon: "🍁", box: "#f7efe5",
-        svg: `<svg width="104" height="44" viewBox="0 0 104 44" fill="none">
-          <g class="anim-swing">
-            <path d="M30 8L34 16L42 15L37 22L41 29L32 27L30 35L28 27L19 29L23 22L18 15L26 16L30 8Z" fill="#C45D1E"/>
-            <path d="M30 27V38" stroke="#7A3E14" stroke-width="2" stroke-linecap="round"/>
-          </g>
-          <ellipse cx="70" cy="24" rx="10" ry="7" fill="#D98A2B" class="anim-float"/>
-          <path d="M66 17C66 14 70 12 73 13" stroke="#5B4628" stroke-width="2.2" stroke-linecap="round"/>
-        </svg>`
-      },
-      {
-        id: "halloween",
-        name: { uk: "Гелловін", en: "Halloween" },
-        desc: { uk: "Ліхтар-гарбуз і нічний кажан", en: "Glowing Jack-o'-lantern & midnight bat" },
-        badge: { uk: "Містична ніч", en: "Spooky Night" },
-        icon: "🎃", box: "#181322",
-        svg: `<svg width="108" height="44" viewBox="0 0 108 44" fill="none">
-          <g class="anim-float">
-            <ellipse cx="30" cy="24" rx="12" ry="9.5" fill="#F26B1D"/>
-            <path d="M30 14C30 11 32 9 34 9" stroke="#5E8C31" stroke-width="2.4" stroke-linecap="round"/>
-            <polygon points="25,21 27,18 29,21" fill="#FFE066"/>
-            <polygon points="31,21 33,18 35,21" fill="#FFE066"/>
-            <path d="M24 27Q30 31 36 27" stroke="#FFE066" stroke-width="1.8" stroke-linecap="round"/>
-          </g>
-          <path d="M62 20C66 15 71 16 74 20C77 16 82 15 86 20C82 21 79 23 74 25C69 23 66 21 62 20Z" fill="#9D6BFF" class="anim-swing"/>
-        </svg>`
-      },
-      {
-        id: "christmas",
-        name: { uk: "Різдво", en: "Christmas" },
-        desc: { uk: "Хвойна гілочка з висячою новорічною кулькою", en: "Pine branch with a hanging Christmas ornament" },
-        badge: { uk: "Святковий настрій", en: "Festive Spirit" },
-        icon: "🎄", box: "#f6efe6",
-        svg: `<svg width="116" height="46" viewBox="0 0 116 46" fill="none">
-          <path d="M6 10C34 12 68 11 108 7" stroke="#1F5C3A" stroke-width="3.2" stroke-linecap="round"/>
-          <path d="M20 11L14 18M28 11L24 19M38 11L34 19M50 11L46 19M64 10L60 18M78 10L74 18M92 9L88 17" stroke="#2B7A4B" stroke-width="2" stroke-linecap="round"/>
-          <g class="anim-swing" style="transform-origin: 56px 10px;">
-            <line x1="56" y1="10" x2="56" y2="18" stroke="#D4A237" stroke-width="1.6"/>
-            <rect x="53.5" y="17" width="5" height="3" rx="1" fill="#D4A237"/>
-            <circle cx="56" cy="29" r="9.5" fill="#B91C26"/>
-            <circle cx="53" cy="26" r="2.5" fill="#F28B92" opacity="0.75"/>
-          </g>
-          <circle cx="84" cy="14" r="2.6" fill="#D92B3A" class="anim-twinkle"/>
-          <circle cx="89" cy="13" r="2.6" fill="#F2B84B" class="anim-twinkle"/>
-        </svg>`
-      },
-      {
-        id: "winter",
-        name: { uk: "Зима", en: "Winter Frost" },
-        desc: { uk: "Крижані візерунки та мерехтливі сніжинки", en: "Frosty patterns & shimmering snowflakes" },
-        badge: { uk: "Зимова свіжість", en: "Winter Frost" },
-        icon: "❄️", box: "#eff5f9",
-        svg: `<svg width="106" height="44" viewBox="0 0 106 44" fill="none">
-          <g class="anim-float" stroke="#2B7BB9" stroke-width="2" stroke-linecap="round">
-            <path d="M28 10V34M16 22H40M20 14L36 30M36 14L20 30"/>
-          </g>
-          <g class="anim-twinkle" stroke="#5EA3D6" stroke-width="1.8" stroke-linecap="round">
-            <path d="M72 12V28M64 20H80M66 14L78 26M78 14L66 26"/>
-          </g>
-          <circle cx="52" cy="15" r="2" fill="#88C1EA"/>
-          <circle cx="92" cy="27" r="2.2" fill="#88C1EA"/>
-        </svg>`
-      }
-    ];
-
-    let currentLang = "uk";
-    let allRecipes = [];
-    let currentRecipe = null;
-    let currentServings = 2;
-    let selectedTheme = "terracotta";
-    let autoSeasonEnabled = false;
-    let userCollections = [];
-    let selectedCollectionId = 0;
-    let nutritionExpanded = true;
-    let lastProfilePayload = null;
-
-    function t(key, vars = {}) {
-      const dict = UI_STRINGS[currentLang] || UI_STRINGS.uk;
-      let str = dict[key] !== undefined ? dict[key] : (UI_STRINGS.uk[key] || key);
-      Object.keys(vars).forEach((k) => {
-        str = str.replaceAll(`{${k}}`, vars[k]);
-      });
-      return str;
-    }
-
-    function getSampleRecipes() {
-      return [
-        {
-          id: "golubtsi",
-          title: t("sampleTitle"),
-          collectionId: 0,
-          baseServings: 2,
-          kcalPerServing: 340,
-          proteinG: 21.0,
-          fatG: 14.5,
-          carbsG: 29.0,
-          gramsPerServing: 260,
-          kcalPer100g: 131,
-          proteinPer100g: 8.1,
-          fatPer100g: 5.6,
-          carbsPer100g: 11.2,
-          saturatedFatG: 3.8,
-          sugarsG: 4.2,
-          fiberG: 3.6,
-          sodiumMg: 480,
-          ingredients: t("sampleIngs"),
-          steps: []
-        }
-      ];
-    }
-
-    function applyLanguageToStaticUI() {
-      document.documentElement.lang = currentLang;
-      document.getElementById("langToggleBtn").textContent = currentLang === "en" ? "🌐 EN" : "🌐 UA";
-      document.getElementById("themeTopBtn").textContent = t("themeBtn");
-
-      document.getElementById("tabBtnRecipes").textContent = t("tabRecipes");
-      document.getElementById("tabBtnCollections").textContent = t("tabCollections");
-      document.getElementById("tabBtnAirfryers").textContent = t("tabAirfryers");
-      document.getElementById("tabBtnProfile").textContent = t("tabProfile");
-
-      document.getElementById("lblGenerate").textContent = t("lblGenerate");
-      document.getElementById("recipeSearchInput").placeholder = t("searchPlaceholder");
-      document.getElementById("generateRecipeBtn").textContent = t("btnGenerate");
-
-      document.getElementById("lblChooseRecipe").textContent = t("lblChooseRecipe");
-      document.getElementById("lblServingsTitle").textContent = t("lblServings");
-      document.getElementById("lblIngredientsWord").textContent = t("lblIngredients");
-      document.getElementById("lblPrepSection").textContent = t("lblPrep");
-      document.getElementById("lblAfToggleTitle").textContent = t("lblAfToggle");
-      document.getElementById("airfryerAdaptStatus").textContent = t("afDefaultStatus");
-      document.getElementById("btnAddShoppingList").textContent = t("btnShoppingList");
-
-      document.getElementById("lblNutritionTitle").textContent = t("lblNutrition");
-      document.getElementById("lblKcalPerServing").textContent = t("lblKcalServing");
-      document.getElementById("lblColMetric").textContent = t("lblMetric");
-      document.getElementById("lblCol100g").textContent = t("lbl100g");
-      document.getElementById("lblColServing").textContent = t("lblServing");
-
-      document.getElementById("lblMyColsHeading").textContent = t("lblMyCols");
-      document.getElementById("newCollectionInput").placeholder = t("colPlaceholder");
-      document.getElementById("btnCreateCollection").textContent = t("btnCreateCol");
-
-      document.getElementById("lblMyAfHeading").textContent = t("lblMyAf");
-      document.getElementById("newAirfryerInput").placeholder = t("afPlaceholder");
-      document.getElementById("btnAddAirfryer").textContent = t("btnAddAf");
-
-      document.getElementById("lblThemesSection").textContent = t("lblThemes");
-      document.getElementById("lblAutoSeasonTitle").textContent = t("lblAutoSeason");
-      document.getElementById("lblAutoSeasonDesc").textContent = t("lblAutoSeasonDesc");
-
-      document.getElementById("premPerksBox").innerHTML = t("premPerksHtml");
-      document.getElementById("lblProfileLangTitle").textContent = t("lblProfLang");
-      document.getElementById("lblProfileLangDesc").textContent = t("lblProfLangDesc");
-      document.getElementById("profileLangBtn").textContent = t("profLangBtn");
-      document.getElementById("btnRefreshProfile").textContent = t("btnRefresh");
-
-      if (allRecipes.length === 1 && allRecipes[0].id === "golubtsi") {
-        allRecipes = getSampleRecipes();
-        currentRecipe = allRecipes[0];
-        renderRecipeSelector();
-      }
-      renderThemeBanner();
-      renderThemeList();
-      renderRecipe();
-      renderCollectionsView();
-      if (lastProfilePayload) {
-        renderProfileData(lastProfilePayload);
-      }
-    }
-
-    async function toggleAppLanguage() {
-      currentLang = currentLang === "uk" ? "en" : "uk";
-      const uid = getActiveUserId();
-      if (uid) {
-        localStorage.setItem(`iizhlab_u_${uid}_lang`, currentLang);
-      }
-      applyLanguageToStaticUI();
-      try {
-        await apiRequest("/api/language", {
-          method: "POST",
-          body: JSON.stringify({ lang: currentLang })
-        });
-      } catch (_) {}
-    }
-
-    function toggleNutritionBreakdown() {
-      nutritionExpanded = !nutritionExpanded;
-      const box = document.getElementById("nutritionBreakdown");
-      const chev = document.getElementById("nutritionChevron");
-      if (box) box.classList.toggle("hidden", !nutritionExpanded);
-      if (chev) chev.textContent = nutritionExpanded ? "⌃" : "⌄";
-    }
-
-    function getSeasonalThemeId(date = new Date()) {
-      const m = date.getMonth() + 1;
-      if (m >= 3 && m <= 5) return "spring";
-      if (m >= 6 && m <= 8) return "summer";
-      if (m === 10) return "halloween";
-      if (m === 9 || m === 11) return "autumn";
-      if (m === 12) return "christmas";
-      return "winter";
-    }
-
-    function renderThemeBanner() {
-      const banner = document.getElementById("themeDecorBanner");
-      if (!banner) return;
-      const effectiveTheme = autoSeasonEnabled ? getSeasonalThemeId() : selectedTheme;
-      const themeObj = THEMES.find((x) => x.id === effectiveTheme) || THEMES[0];
-      const themeName = themeObj.name[currentLang] || themeObj.name.uk;
-      const badgeTxt = themeObj.badge[currentLang] || themeObj.badge.uk;
-      banner.innerHTML = `
-        <div class="decor-caption">
-          <span style="font-size:18px;">${themeObj.icon}</span>
-          <div>
-            <div>${themeName}</div>
-            <div style="font-size:11px; opacity:0.75; font-weight:500;">${badgeTxt}</div>
-          </div>
-        </div>
-        <div class="decor-svg-wrap">${themeObj.svg}</div>
-      `;
-    }
-
-    function applyThemeToDocument() {
-      const effectiveTheme = autoSeasonEnabled ? getSeasonalThemeId() : selectedTheme;
-      document.body.setAttribute("data-theme", effectiveTheme);
-      renderThemeBanner();
-      renderThemeList();
-      const toggle = document.getElementById("autoSeasonToggle");
-      if (toggle) toggle.checked = autoSeasonEnabled;
-    }
-
-    function renderThemeList() {
-      const container = document.getElementById("themeList");
-      if (!container) return;
-      const effectiveTheme = autoSeasonEnabled ? getSeasonalThemeId() : selectedTheme;
-      container.innerHTML = "";
-      THEMES.forEach((th) => {
-        const div = document.createElement("div");
-        div.className = "theme-item" + (effectiveTheme === th.id ? " selected" : "");
-        div.onclick = () => selectTheme(th.id);
-        const titleTxt = th.name[currentLang] || th.name.uk;
-        const descTxt = th.desc[currentLang] || th.desc.uk;
-        div.innerHTML = `
-          <div class="theme-left">
-            <div class="swatch-box" style="background:${th.box};">
-              <span>${th.icon}</span>
-            </div>
-            <div>
-              <div class="theme-title">${titleTxt}</div>
-              <div class="theme-desc">${descTxt}</div>
-            </div>
-          </div>
-          <div class="radio"></div>
-        `;
-        container.appendChild(div);
-      });
-    }
-
-    async function saveThemePrefs() {
-      const uid = getActiveUserId();
-      if (uid) {
-        localStorage.setItem(`iizhlab_u_${uid}_theme`, selectedTheme);
-        localStorage.setItem(`iizhlab_u_${uid}_auto_season`, autoSeasonEnabled ? "1" : "0");
-      }
-      try {
-        await apiRequest("/api/theme", {
-          method: "POST",
-          body: JSON.stringify({ theme: selectedTheme, auto_season: autoSeasonEnabled })
-        });
-      } catch (_) {}
-    }
-
-    function selectTheme(themeId) {
-      selectedTheme = themeId;
-      autoSeasonEnabled = false;
-      applyThemeToDocument();
-      saveThemePrefs();
-    }
-
-    function toggleAutoSeason(checked) {
-      autoSeasonEnabled = Boolean(checked);
-      applyThemeToDocument();
-      saveThemePrefs();
-    }
-
-    function formatScaledAmount(baseAmount, unit, ratio) {
-      if (baseAmount === null || baseAmount === undefined || baseAmount === "") return "";
-      const scaled = baseAmount * ratio;
-      let formatted;
-      if (unit === "г" || unit === "мл" || unit === "g" || unit === "ml") {
-        formatted = scaled >= 10 ? Math.round(scaled) : Math.round(scaled * 10) / 10;
-      } else {
-        formatted = Number.isInteger(scaled) ? scaled : Math.round(scaled * 10) / 10;
-      }
-      return unit ? `${formatted} ${unit}` : `${formatted}`;
-    }
-
-    function renderNutritionCard(recipe, servingsCount) {
-      const baseServings = recipe.baseServings || 2;
-      const mult = servingsCount / baseServings;
-      const gramsPerServing = recipe.gramsPerServing || 250;
-
-      const kcalServing = Math.round((recipe.kcalPerServing || 0) * mult);
-      const proteinServing = Math.round((recipe.proteinG || 0) * mult * 10) / 10;
-      const fatServing = Math.round((recipe.fatG || 0) * mult * 10) / 10;
-      const carbsServing = Math.round((recipe.carbsG || 0) * mult * 10) / 10;
-      const satFatServing = Math.round((recipe.saturatedFatG || 0) * mult * 10) / 10;
-      const sugarsServing = Math.round((recipe.sugarsG || 0) * mult * 10) / 10;
-      const fiberServing = Math.round((recipe.fiberG || 0) * mult * 10) / 10;
-      const sodiumServing = Math.round((recipe.sodiumMg || 0) * mult);
-
-      const kcal100 = recipe.kcalPer100g || Math.round((recipe.kcalPerServing || 0) * 100 / Math.max(gramsPerServing, 1));
-      const p100 = recipe.proteinPer100g || Math.round((recipe.proteinG || 0) * 100 / Math.max(gramsPerServing, 1) * 10) / 10;
-      const f100 = recipe.fatPer100g || Math.round((recipe.fatG || 0) * 100 / Math.max(gramsPerServing, 1) * 10) / 10;
-      const c100 = recipe.carbsPer100g || Math.round((recipe.carbsG || 0) * 100 / Math.max(gramsPerServing, 1) * 10) / 10;
-      const sat100 = Math.round((recipe.saturatedFatG || 0) * 100 / Math.max(gramsPerServing, 1) * 10) / 10;
-      const sug100 = Math.round((recipe.sugarsG || 0) * 100 / Math.max(gramsPerServing, 1) * 10) / 10;
-      const fib100 = Math.round((recipe.fiberG || 0) * 100 / Math.max(gramsPerServing, 1) * 10) / 10;
-      const sod100 = Math.round((recipe.sodiumMg || 0) * 100 / Math.max(gramsPerServing, 1));
-
-      document.getElementById("kcalServingBig").textContent = kcalServing;
-      document.getElementById("gramsServingHint").textContent = t("gramsHint", {
-        g: Math.round(gramsPerServing * mult),
-        s: servingsCount
-      });
-
-      const totalMacros = Math.max(proteinServing + fatServing + carbsServing, 1);
-      document.getElementById("barProtein").style.width = `${(proteinServing / totalMacros) * 100}%`;
-      document.getElementById("barFat").style.width = `${(fatServing / totalMacros) * 100}%`;
-      document.getElementById("barCarbs").style.width = `${(carbsServing / totalMacros) * 100}%`;
-
-      const uG = t("unitG");
-      const uK = t("unitKcal");
-      const uMg = t("unitMg");
-
-      document.getElementById("macroLegend").innerHTML = `
-        <span>🟢 ${t("macroP")} <b>${proteinServing} ${uG}</b></span>
-        <span>🟡 ${t("macroF")} <b>${fatServing} ${uG}</b></span>
-        <span>🟠 ${t("macroC")} <b>${carbsServing} ${uG}</b></span>
-      `;
-
-      const rowsEl = document.getElementById("nutritionBreakdownRows");
-      rowsEl.innerHTML = `
-        <div class="nutr-table-row"><span>${t("rowEnergy")}</span><span>${kcal100} ${uK}</span><span>${kcalServing} ${uK}</span></div>
-        <div class="nutr-table-row"><span>${t("rowFat")}</span><span>${f100} ${uG}</span><span>${fatServing} ${uG}</span></div>
-        <div class="nutr-table-row nutr-sub-row"><span>${t("rowSatFat")}</span><span>${sat100} ${uG}</span><span>${satFatServing} ${uG}</span></div>
-        <div class="nutr-table-row"><span>${t("rowCarbs")}</span><span>${c100} ${uG}</span><span>${carbsServing} ${uG}</span></div>
-        <div class="nutr-table-row nutr-sub-row"><span>${t("rowSugars")}</span><span>${sug100} ${uG}</span><span>${sugarsServing} ${uG}</span></div>
-        <div class="nutr-table-row"><span>${t("rowFiber")}</span><span>${fib100} ${uG}</span><span>${fiberServing} ${uG}</span></div>
-        <div class="nutr-table-row"><span>${t("rowProtein")}</span><span>${p100} ${uG}</span><span>${proteinServing} ${uG}</span></div>
-        <div class="nutr-table-row"><span>${t("rowSodium")}</span><span>${sod100} ${uMg}</span><span>${sodiumServing} ${uMg}</span></div>
-      `;
-    }
-
-    function renderRecipe() {
-      if (!currentRecipe) return;
-      document.getElementById("servingsCount").textContent = currentServings;
-      document.getElementById("baseServingsHint").textContent = t("baseServings", { n: currentRecipe.baseServings });
-      const ratio = currentServings / (currentRecipe.baseServings || 1);
-
-      const list = document.getElementById("ingredientsList");
-      list.innerHTML = "";
-      const items = currentRecipe.ingredients || [];
-      document.getElementById("ingCount").textContent = items.length;
-
-      items.forEach((ing) => {
-        const row = document.createElement("div");
-        row.className = "ing-row";
-        const amountText = formatScaledAmount(ing.amount, ing.unit || "", ratio);
-        row.innerHTML = `
-          <span>${ing.name}</span>
-          <span class="ing-amount">${amountText}</span>
-        `;
-        list.appendChild(row);
-      });
-
-      const tipEl = document.getElementById("chefTipBox");
-      if (tipEl) {
-        tipEl.textContent = currentRecipe.chefTip ? `${t("chefTipPrefix")}${currentRecipe.chefTip}` : "";
-        tipEl.classList.toggle("hidden", !currentRecipe.chefTip);
-      }
-
-      const stepsEl = document.getElementById("stepsList");
-      if (stepsEl) {
-        const steps = Array.isArray(currentRecipe.steps) && currentRecipe.steps.length
-          ? currentRecipe.steps
-          : [t("defaultStep")];
-        stepsEl.innerHTML = steps.map((s, idx) => `<div style="padding:6px 0; border-bottom:1px solid var(--border);"><b>${idx + 1}.</b> ${s}</div>`).join("");
-      }
-
-      const chk = document.getElementById("adaptAirfryerCheck");
-      const isAf = Boolean(currentRecipe.isAirfryer || /аерогриль|мультипіч|air fryer/i.test(currentRecipe.title || ""));
-      if (chk) chk.checked = isAf;
-
-      renderNutritionCard(currentRecipe, currentServings);
-    }
-
-    async function generateRecipeInApp() {
-      const inp = document.getElementById("recipeSearchInput");
-      const statusEl = document.getElementById("recipeSearchStatus");
-      const btn = document.getElementById("generateRecipeBtn");
-      const query = (inp ? inp.value : "").trim();
-      if (!query) {
-        if (statusEl) statusEl.textContent = t("enterQueryHint");
-        return;
-      }
-      if (btn) btn.disabled = true;
-      if (statusEl) statusEl.textContent = t("generatingStatus");
-      try {
-        const res = await apiRequest("/api/generate-recipe", {
-          method: "POST",
-          body: JSON.stringify({ query })
-        });
-        if (res && res.recipe) {
-          allRecipes = [res.recipe, ...allRecipes.filter((r) => String(r.id) !== String(res.recipe.id))];
-          renderRecipeSelector();
-          const sel = document.getElementById("recipeSelect");
-          if (sel) sel.value = res.recipe.id;
-          selectRecipe(res.recipe.id);
-          if (inp) inp.value = "";
-          if (statusEl) statusEl.textContent = t("generatedOk");
-        }
-      } catch (e) {
-        if (statusEl) statusEl.textContent = "❌ " + (e.message || t("genFail"));
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    }
-
-    async function toggleAdaptAirfryer(checked) {
-      const statusEl = document.getElementById("airfryerAdaptStatus");
-      if (!checked || !currentRecipe) {
-        if (statusEl) statusEl.textContent = t("afDefaultStatus");
-        return;
-      }
-      if (statusEl) statusEl.textContent = t("afAdapting");
-      try {
-        const res = await apiRequest("/api/adapt-airfryer", {
-          method: "POST",
-          body: JSON.stringify({ recipe: currentRecipe })
-        });
-        if (res && res.recipe) {
-          currentRecipe = res.recipe;
-          allRecipes = [res.recipe, ...allRecipes.filter((r) => String(r.id) !== String(res.recipe.id))];
-          renderRecipeSelector();
-          const sel = document.getElementById("recipeSelect");
-          if (sel) sel.value = res.recipe.id;
-          renderRecipe();
-          if (statusEl) statusEl.textContent = t("afAdaptedOk");
-        }
-      } catch (e) {
-        if (statusEl) statusEl.textContent = "❌ " + (e.message || t("afAdaptErr"));
-        const chk = document.getElementById("adaptAirfryerCheck");
-        if (chk) chk.checked = false;
-      }
-    }
-
-    function changeServings(delta) {
-      const next = Math.max(1, Math.min(100, currentServings + delta));
-      if (next === currentServings) return;
-      currentServings = next;
-      renderRecipe();
-    }
-
-    function renderRecipeSelector() {
-      const sel = document.getElementById("recipeSelect");
-      if (!sel) return;
-      sel.innerHTML = "";
-      allRecipes.forEach((r) => {
-        const opt = document.createElement("option");
-        opt.value = r.id;
-        opt.textContent = r.title;
-        sel.appendChild(opt);
-      });
-    }
-
-    function selectRecipe(recipeId) {
-      const found = allRecipes.find((r) => String(r.id) === String(recipeId));
-      if (!found) return;
-      currentRecipe = found;
-      currentServings = found.baseServings || 2;
-      renderRecipe();
-    }
-
-    async function sendShoppingListToBot() {
-      if (!currentRecipe) return;
-      const ratio = currentServings / (currentRecipe.baseServings || 1);
-      const lines = (currentRecipe.ingredients || []).map((ing) => {
-        const amt = formatScaledAmount(ing.amount, ing.unit || "", ratio);
-        return `• ${ing.name}${amt ? ` — ${amt}` : ""}`;
-      });
-      try {
-        await apiRequest("/api/shopping-list", {
-          method: "POST",
-          body: JSON.stringify({
-            title: currentRecipe.title,
-            servings: currentServings,
-            items: lines
-          })
-        });
-        if (tg && tg.close) {
-          tg.close();
-        }
-      } catch (e) {
-        if (tg && tg.showAlert) {
-          tg.showAlert(e.message || "Error");
-        }
-      }
-    }
-
-    function renderCollectionsView() {
-      const colsEl = document.getElementById("collectionsChips");
-      const boxEl = document.getElementById("collectionRecipesBox");
-      if (!colsEl || !boxEl) return;
-
-      const chips = [
-        `<span class="list-chip ${selectedCollectionId === 0 ? 'active' : ''}" onclick="openCollectionInApp(0)">${t("generalChip")}</span>`
-      ];
-      userCollections.forEach((c) => {
-        chips.push(
-          `<span class="list-chip ${selectedCollectionId === c.id ? 'active' : ''}" onclick="openCollectionInApp(${c.id})">📁 ${c.name}</span>`
-        );
-      });
-      colsEl.innerHTML = chips.join("");
-
-      const filtered = allRecipes.filter((r) => r.id !== "golubtsi" && Number(r.collectionId || 0) === Number(selectedCollectionId));
-      if (filtered.length === 0) {
-        boxEl.innerHTML = `<div class="muted" style="padding:8px 0;">${t("colEmpty")}</div>`;
-      } else {
-        boxEl.innerHTML = filtered.map((r) => `
-          <div class="ing-row" style="gap:8px;">
-            <span style="cursor:pointer; flex:1;" onclick="openRecipeFromCollection('${r.id}')">🍽️ ${r.title}</span>
-            <button type="button" class="icon-btn" onclick="openRecipeInBotChat('${r.id}')">${t("inChatBtn")}</button>
-          </div>
-        `).join("");
-      }
-    }
-
-    async function openRecipeInBotChat(recipeId) {
-      const found = allRecipes.find((r) => String(r.id) === String(recipeId)) || currentRecipe;
-      if (!found) return;
-      try {
-        await apiRequest("/api/open-in-chat", {
-          method: "POST",
-          body: JSON.stringify({
-            recipe: {
-              title: found.title,
-              servings: found.baseServings || 2,
-              chef_tip: found.chefTip || "",
-              kcal_per_serving: found.kcalPerServing || 0,
-              protein_g: found.proteinG || 0,
-              fat_g: found.fatG || 0,
-              carbs_g: found.carbsG || 0,
-              grams_per_serving: found.gramsPerServing || 250,
-              kcal_per_100g: found.kcalPer100g || 0,
-              protein_per_100g: found.proteinPer100g || 0,
-              fat_per_100g: found.fatPer100g || 0,
-              carbs_per_100g: found.carbsPer100g || 0,
-              ingredients: found.ingredients || [],
-              steps: found.steps || []
-            }
-          })
-        });
-        if (tg && tg.close) {
-          tg.close();
-        }
-      } catch (e) {
-        if (tg && tg.showAlert) {
-          tg.showAlert(e.message || "Error");
-        }
-      }
-    }
-
-    function openCollectionInApp(colId) {
-      selectedCollectionId = Number(colId);
-      renderCollectionsView();
-    }
-
-    function openRecipeFromCollection(recipeId) {
-      selectRecipe(recipeId);
-      const sel = document.getElementById("recipeSelect");
-      if (sel) sel.value = recipeId;
-      switchTab("recipes");
-    }
-
-    function switchTab(tab) {
-      document.getElementById("viewRecipes").classList.toggle("hidden", tab !== "recipes");
-      document.getElementById("viewCollections").classList.toggle("hidden", tab !== "collections");
-      document.getElementById("viewAirfryers").classList.toggle("hidden", tab !== "airfryers");
-      document.getElementById("viewThemes").classList.toggle("hidden", tab !== "themes");
-      document.getElementById("viewProfile").classList.toggle("hidden", tab !== "profile");
-
-      document.getElementById("tabBtnRecipes").classList.toggle("active", tab === "recipes");
-      document.getElementById("tabBtnCollections").classList.toggle("active", tab === "collections");
-      document.getElementById("tabBtnAirfryers").classList.toggle("active", tab === "airfryers");
-      document.getElementById("tabBtnProfile").classList.toggle("active", tab === "profile");
-    }
-
-    function getActiveUserId() {
-      return tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? String(tg.initDataUnsafe.user.id) : "";
-    }
-
-    function enforceAccountIsolation() {
-      const currentId = getActiveUserId();
-      const prevId = sessionStorage.getItem("iizhlab_active_uid");
-      if (prevId && currentId && prevId !== currentId) {
-        localStorage.clear();
-        sessionStorage.clear();
-      }
-      if (currentId) {
-        sessionStorage.setItem("iizhlab_active_uid", currentId);
-      }
-    }
-
-    async function apiRequest(url, options = {}) {
-      enforceAccountIsolation();
-      const initData = tg ? (tg.initData || "") : "";
-      if (!initData) {
-        throw new Error(t("openInsideTg"));
-      }
-      const controller = new AbortController();
-      const timerId = setTimeout(() => controller.abort(), 6000);
-      try {
-        const headers = Object.assign({}, options.headers || {}, {
-          "Content-Type": "application/json",
-          "X-Telegram-Init-Data": initData
-        });
-        const response = await fetch(url, Object.assign({}, options, {
-          headers,
-          cache: "no-store",
-          signal: controller.signal
-        }));
-        const rawText = await response.text();
-        let data = {};
-        try {
-          data = rawText ? JSON.parse(rawText) : {};
-        } catch (_) {
-          if (!response.ok) {
-            throw new Error(`Server error (${response.status})`);
-          }
-          throw new Error("Invalid server response");
-        }
-        if (!response.ok) {
-          throw new Error(data.error || `Request error (${response.status})`);
-        }
-        return data;
-      } catch (e) {
-        if (e && e.name === "AbortError") {
-          throw new Error("Timeout");
-        }
-        throw e;
-      } finally {
-        clearTimeout(timerId);
-      }
-    }
-
-    async function createCollection() {
-      const inp = document.getElementById("newCollectionInput");
-      const statusEl = document.getElementById("collectionStatus");
-      const name = (inp.value || "").trim();
-      if (!name) return;
-      try {
-        await apiRequest("/api/collections", { method: "POST", body: JSON.stringify({ name }) });
-        inp.value = "";
-        statusEl.textContent = t("colCreated");
-        await loadUserState();
-      } catch (e) {
-        statusEl.textContent = e.message;
-      }
-    }
-
-    async function addAirfryer() {
-      const inp = document.getElementById("newAirfryerInput");
-      const statusEl = document.getElementById("airfryerStatus");
-      const model = (inp.value || "").trim();
-      if (!model) return;
-      try {
-        await apiRequest("/api/airfryers", { method: "POST", body: JSON.stringify({ model }) });
-        inp.value = "";
-        statusEl.textContent = t("afAdded");
-        await loadUserState();
-      } catch (e) {
-        statusEl.textContent = e.message;
-      }
-    }
-
-    function renderProfileData(data) {
-      document.getElementById("userTitle").textContent = data.name
-        ? t("helloUser", { name: data.name })
-        : t("userNum", { id: data.user_id });
-      document.getElementById("userIdLine").textContent = `Telegram ID: ${data.user_id}`;
-      const badge = document.getElementById("premBadge");
-      if (data.is_premium) {
-        badge.textContent = t("premBadge");
-        badge.className = "badge prem";
-        document.getElementById("premExpiry").textContent = data.expires_at
-          ? t("validUntil", { dt: data.expires_at })
-          : "";
-      } else {
-        badge.textContent = t("freeBadge");
-        badge.className = "badge free";
-        document.getElementById("premExpiry").textContent = t("weeklyUsed", { used: data.weekly_used });
-      }
-      document.getElementById("statsInfo").textContent = t("statsFmt", {
-        fav: data.favorites_count,
-        col: data.collections_count,
-        af: data.airfryers_count
-      });
-    }
-
-    let isLoadingUserState = false;
-    async function loadUserState() {
-      if (isLoadingUserState) return;
-      isLoadingUserState = true;
-      try {
-        const data = await apiRequest("/api/me");
-        lastProfilePayload = data;
-        if (data.lang === "uk" || data.lang === "en") {
-          currentLang = data.lang;
-        }
-        selectedTheme = data.theme || "terracotta";
-        autoSeasonEnabled = Boolean(data.auto_season);
-        applyLanguageToStaticUI();
-        applyThemeToDocument();
-
-        const params = new URLSearchParams(window.location.search);
-        const targetToken = params.get("recipe") || "";
-        let activeRecipeObj = null;
-
-        if (targetToken) {
-          try {
-            const recResp = await apiRequest(`/api/recipe-token/${encodeURIComponent(targetToken)}`);
-            if (recResp && recResp.recipe) {
-              activeRecipeObj = recResp.recipe;
-            }
-          } catch (_) {}
-        }
-
-        const saved = Array.isArray(data.saved_recipes) ? data.saved_recipes : [];
-        const samples = getSampleRecipes();
-        allRecipes = activeRecipeObj ? [activeRecipeObj, ...saved, ...samples] : [...saved, ...samples];
-        renderRecipeSelector();
-        selectRecipe(allRecipes[0].id);
-
-        userCollections = Array.isArray(data.collections) ? data.collections : [];
-        renderCollectionsView();
-
-        const afEl = document.getElementById("airfryersChips");
-        if (Array.isArray(data.airfryers) && data.airfryers.length > 0) {
-          afEl.innerHTML = data.airfryers.map((a) => `<span class="list-chip">🍟 ${a.model}</span>`).join("");
-        } else {
-          afEl.innerHTML = `<span class="muted">${t("afEmpty")}</span>`;
-        }
-
-        renderProfileData(data);
-      } catch (err) {
-        const uid = getActiveUserId();
-        document.getElementById("userTitle").textContent = uid ? t("userNum", { id: uid }) : t("accessErr");
-        document.getElementById("premBadge").textContent = t("freeBadge");
-        document.getElementById("premBadge").className = "badge free";
-        document.getElementById("statsInfo").textContent = err.message || "";
-      } finally {
-        isLoadingUserState = false;
-      }
-    }
-
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") {
-        loadUserState();
-      }
-    });
-    window.addEventListener("pageshow", () => {
-      loadUserState();
-    });
-    window.addEventListener("focus", () => {
-      loadUserState();
-    });
-
-    allRecipes = getSampleRecipes();
-    currentRecipe = allRecipes[0];
-    applyLanguageToStaticUI();
-    applyThemeToDocument();
-    renderRecipeSelector();
-    renderRecipe();
-    (async () => {
-      for (let i = 0; i < 4; i++) {
-        if (tg && tg.initData) break;
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      await loadUserState();
-    })();
-  </script>
-</body>
-</html>
-"""
+def _load_webapp_html() -> str:
+    if WEBAPP_HTML_FILE.exists():
+        return WEBAPP_HTML_FILE.read_text(encoding="utf-8")
+    raise RuntimeError(f"webapp_index.html not found at {WEBAPP_HTML_FILE}")
 
 
 def get_verified_user_from_request(request: web.Request) -> dict | None:
@@ -3084,8 +1636,9 @@ def get_verified_user_from_request(request: web.Request) -> dict | None:
 
 
 async def webapp_index(request: web.Request) -> web.Response:
+    html = _load_webapp_html()
     return web.Response(
-        text=WEBAPP_HTML,
+        text=html,
         content_type="text/html",
         headers={
             "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
@@ -3449,8 +2002,6 @@ async def api_add_airfryer(request: web.Request) -> web.Response:
     af_id = db_add_airfryer(user_id, model)
     return web.json_response({"id": af_id, "model": model})
 
-
-# ===================== TELEGRAM BOT HANDLERS =====================
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):

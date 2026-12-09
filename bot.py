@@ -646,6 +646,26 @@ def activate_premium(telegram_id: int, days: int, stars_amount: int, charge_id: 
         conn.commit()
     return update_user_fields(telegram_id, premium_until=new_until)
 
+def user_has_premium(user: Dict[str, Any]) -> bool:
+    if not user:
+        return False
+    if user.get("is_admin") or user.get("is_premium"):
+        return True
+    now = int(time.time())
+    return int(user.get("premium_until") or 0) > now
+
+
+def format_premium_required_msg(lang: str, feature_name: str = "") -> str:
+    feat_uk = f" («{html_lib.escape(feature_name)}»)" if feature_name else ""
+    feat_ru = f" («{html_lib.escape(feature_name)}»)" if feature_name else ""
+    feat_en = f" (“{html_lib.escape(feature_name)}”)" if feature_name else ""
+    return {
+        "en": f"🔒 Feature{feat_en} is available only on <b>ЇжLab Premium</b>. Open <b>💎 ЇжLab Premium</b> to upgrade via Telegram Stars.",
+        "ru": f"🔒 Функция{feat_ru} доступна только на тарифе <b>ЇжLab Премиум</b>. Откройте <b>💎 ЇжLab Премиум</b> для оплаты через Telegram Stars.",
+        "uk": f"🔒 Функція{feat_uk} доступна лише на тарифі <b>ЇжLab Преміум</b>. Відкрийте <b>💎 ЇжLab Преміум</b> для оплати через Telegram Stars.",
+    }.get(lang, "uk")
+
+
 
 # ==============================================================================
 # Витяг контенту з посилань + Генерація реальних рецептів через Gemini API
@@ -1299,46 +1319,61 @@ def format_generation_error(err: Exception, lang: str) -> str:
     }[lang]
 
 
+def _normalize_source_url(raw_url: Optional[str]) -> str:
+    u = (raw_url or "").strip()
+    if not u:
+        return ""
+    if not u.startswith(("http://", "https://")):
+        u = "https://" + u
+    parsed = urlparse(u)
+    if parsed.scheme in ("http", "https") and "." in (parsed.netloc or ""):
+        return u
+    return ""
+
+
 def recipe_actions_keyboard(
     recipe_uid: str,
     source_url: str,
     lang: str,
     in_collection: bool = False,
+    is_premium: bool = False,
 ) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
+    clean_url = _normalize_source_url(source_url)
+    prem_lock = "" if is_premium else " 🔒"
     if lang == "en":
         kb.row(
             types.InlineKeyboardButton("⭐ Favorite", callback_data=f"fav_{recipe_uid}"),
-            types.InlineKeyboardButton("📁 Move / Collection", callback_data=f"colpick_{recipe_uid}"),
+            types.InlineKeyboardButton(f"📁 Collection{prem_lock}", callback_data=f"colpick_{recipe_uid}"),
         )
-        if in_collection:
+        if in_collection and is_premium:
             kb.row(types.InlineKeyboardButton("❌ Remove from collection", callback_data=f"colrm_{recipe_uid}"))
-        kb.row(types.InlineKeyboardButton("🛍 Shopping list (stores)", callback_data=f"shop_{recipe_uid}"))
-        kb.row(types.InlineKeyboardButton("🍟 Adapt for my air fryer", callback_data=f"air_{recipe_uid}"))
-        if source_url:
-            kb.row(types.InlineKeyboardButton("🔗 Open source", url=source_url))
+        kb.row(types.InlineKeyboardButton(f"🛍 Shopping list{prem_lock}", callback_data=f"shop_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton(f"🍟 Adapt for air fryer{prem_lock}", callback_data=f"air_{recipe_uid}"))
+        if clean_url:
+            kb.row(types.InlineKeyboardButton("🔗 Open source", url=clean_url))
     elif lang == "ru":
         kb.row(
             types.InlineKeyboardButton("⭐ В избранное", callback_data=f"fav_{recipe_uid}"),
-            types.InlineKeyboardButton("📁 В коллекцию", callback_data=f"colpick_{recipe_uid}"),
+            types.InlineKeyboardButton(f"📁 В коллекцию{prem_lock}", callback_data=f"colpick_{recipe_uid}"),
         )
-        if in_collection:
+        if in_collection and is_premium:
             kb.row(types.InlineKeyboardButton("❌ Убрать из коллекции", callback_data=f"colrm_{recipe_uid}"))
-        kb.row(types.InlineKeyboardButton("🛍 Список покупок (магазины)", callback_data=f"shop_{recipe_uid}"))
-        kb.row(types.InlineKeyboardButton("🍟 Адаптировать под мой аэрогриль", callback_data=f"air_{recipe_uid}"))
-        if source_url:
-            kb.row(types.InlineKeyboardButton("🔗 Перейти на источник", url=source_url))
+        kb.row(types.InlineKeyboardButton(f"🛍 Список покупок{prem_lock}", callback_data=f"shop_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton(f"🍟 Под мой аэрогриль{prem_lock}", callback_data=f"air_{recipe_uid}"))
+        if clean_url:
+            kb.row(types.InlineKeyboardButton("🔗 Перейти на источник", url=clean_url))
     else:
         kb.row(
             types.InlineKeyboardButton("⭐ В улюблене", callback_data=f"fav_{recipe_uid}"),
-            types.InlineKeyboardButton("📁 У колекцію", callback_data=f"colpick_{recipe_uid}"),
+            types.InlineKeyboardButton(f"📁 У колекцію{prem_lock}", callback_data=f"colpick_{recipe_uid}"),
         )
-        if in_collection:
+        if in_collection and is_premium:
             kb.row(types.InlineKeyboardButton("❌ Прибрати з колекції", callback_data=f"colrm_{recipe_uid}"))
-        kb.row(types.InlineKeyboardButton("🛍 Список покупок (магазини)", callback_data=f"shop_{recipe_uid}"))
-        kb.row(types.InlineKeyboardButton("🍟 Адаптувати під мій аерогриль", callback_data=f"air_{recipe_uid}"))
-        if source_url:
-            kb.row(types.InlineKeyboardButton("🔗 Перейти на джерело", url=source_url))
+        kb.row(types.InlineKeyboardButton(f"🛍 Список покупок{prem_lock}", callback_data=f"shop_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton(f"🍟 Під мій аерогриль{prem_lock}", callback_data=f"air_{recipe_uid}"))
+        if clean_url:
+            kb.row(types.InlineKeyboardButton("🔗 Перейти на джерело", url=clean_url))
     return kb
 
 
@@ -1694,7 +1729,7 @@ def handle_favorites_menu(message: types.Message) -> None:
             bot.send_message(
                 message.chat.id,
                 format_recipe_message_html(rec, lang),
-                reply_markup=recipe_actions_keyboard(rec["recipe_uid"], rec.get("source_url", ""), lang),
+                reply_markup=recipe_actions_keyboard(rec["recipe_uid"], rec.get("source_url", ""), lang, is_premium=user_has_premium(user)),
                 disable_web_page_preview=True,
             )
 
@@ -1725,6 +1760,9 @@ def build_collections_keyboard(telegram_id: int, lang: str) -> types.InlineKeybo
 def handle_collections_menu(message: types.Message) -> None:
     user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     lang = user["lang"]
+    if not user_has_premium(user):
+        bot.send_message(message.chat.id, format_premium_required_msg(lang, "Колекції"), reply_markup=premium_keyboard(lang))
+        return
     cols = get_user_collections(user["telegram_id"], lang=lang)
     unit_lbl = {"en": "rec.", "ru": "рец.", "uk": "рец."}[lang]
     header_lbl = {
@@ -1785,6 +1823,9 @@ def build_airfryers_view(telegram_id: int, lang: str) -> Tuple[str, types.Inline
 ))
 def handle_airfryers_menu(message: types.Message) -> None:
     user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    if not user_has_premium(user):
+        bot.send_message(message.chat.id, format_premium_required_msg(user["lang"], "Аерогрилі"), reply_markup=premium_keyboard(user["lang"]))
+        return
     txt, kb = build_airfryers_view(user["telegram_id"], user["lang"])
     bot.send_message(message.chat.id, txt, reply_markup=kb)
 
@@ -1897,6 +1938,10 @@ def handle_airfryer_callbacks(call: types.CallbackQuery) -> None:
     user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
     lang = user["lang"]
     uid = user["telegram_id"]
+    if not user_has_premium(user):
+        bot.answer_callback_query(call.id, "Premium", show_alert=False)
+        bot.send_message(call.message.chat.id, format_premium_required_msg(lang, "Аерогрилі"), reply_markup=premium_keyboard(lang))
+        return
 
     if call.data == "af_add":
         update_user_fields(uid, pending_action="awaiting_airfryer_add")
@@ -1949,6 +1994,10 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
     user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
     lang = user["lang"]
     uid = user["telegram_id"]
+    if not user_has_premium(user):
+        bot.answer_callback_query(call.id, "Premium", show_alert=False)
+        bot.send_message(call.message.chat.id, format_premium_required_msg(lang, "Колекції"), reply_markup=premium_keyboard(lang))
+        return
 
     if call.data == "col_create":
         update_user_fields(uid, pending_action="awaiting_collection_name")
@@ -2062,6 +2111,7 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
                         rec.get("source_url", ""),
                         lang,
                         in_collection=True,
+                        is_premium=user_has_premium(user),
                     ),
                     disable_web_page_preview=True,
                 )
@@ -2151,6 +2201,10 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
         return
 
     if action == "air":
+        if not user_has_premium(user):
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, format_premium_required_msg(lang, "Аерогриль"), reply_markup=premium_keyboard(lang))
+            return
         active_af = get_active_airfryer(uid)
         bot.answer_callback_query(
             call.id,
@@ -2186,6 +2240,10 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
         return
 
     if action == "shop":
+        if not user_has_premium(user):
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, format_premium_required_msg(lang, "Список покупок"), reply_markup=premium_keyboard(lang))
+            return
         city = user["city"]
         ings = recipe.get("ingredients", [])
         item_blocks = []
@@ -2366,6 +2424,10 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         return
 
     if pending == "awaiting_collection_name":
+        if not user_has_premium(user):
+            update_user_fields(user["telegram_id"], pending_action=None)
+            bot.send_message(message.chat.id, format_premium_required_msg(lang, "Колекції"), reply_markup=premium_keyboard(lang))
+            return
         created_col = create_user_collection(user["telegram_id"], text_val)
         if not created_col:
             err = {
@@ -2412,6 +2474,10 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         return
 
     if pending == "awaiting_airfryer_add" or (pending and pending.startswith("awaiting_airfryer_edit:")):
+        if not user_has_premium(user):
+            update_user_fields(user["telegram_id"], pending_action=None)
+            bot.send_message(message.chat.id, format_premium_required_msg(lang, "Аерогрилі"), reply_markup=premium_keyboard(lang))
+            return
         parsed_af = parse_airfryer_input(text_val)
         if not parsed_af:
             err = {
@@ -2446,7 +2512,7 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
     bot.send_message(
         message.chat.id,
         format_recipe_message_html(recipe, lang),
-        reply_markup=recipe_actions_keyboard(recipe_uid, recipe.get("source_url", ""), lang),
+        reply_markup=recipe_actions_keyboard(recipe_uid, recipe.get("source_url", ""), lang, is_premium=user_has_premium(user)),
         disable_web_page_preview=True,
     )
 
@@ -3229,6 +3295,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (nameInp) nameInp.value = user.custom_name || user.name || "";
       if (cityInp) cityInp.value = user.city || "";
 
+      const isPrem = Boolean(user.is_premium);
+      const colTab = document.getElementById("tab-btn-collections");
+      const afTab = document.getElementById("tab-btn-airfryers");
+      if (colTab) colTab.textContent = (lang === "en" ? "📁 Collections" : (lang === "ru" ? "📁 Коллекции" : "📁 Колекції")) + (isPrem ? "" : " 🔒");
+      if (afTab) afTab.textContent = (lang === "en" ? "🍟 Air Fryers" : (lang === "ru" ? "🍟 Аэрогрили" : "🍟 Аерогрилі")) + (isPrem ? "" : " 🔒");
       if (collections) renderCollectionsChips(collections);
       if (storesPayload) renderStores(storesPayload);
       if (recipes) renderRecipesList(recipes);
@@ -3520,6 +3591,8 @@ def api_stores():
     user, err = extract_authed_user()
     if err:
         return err
+    if not user_has_premium(user):
+        return jsonify({"ok": False, "error": re.sub(r"<[^>]+>", "", format_premium_required_msg(user["lang"], "Список покупок")), "premium_required": True}), 403
     product_q = request.args.get("q", "").strip()
     return jsonify({
         "ok": True,
@@ -3576,6 +3649,8 @@ def api_collections():
     user, err = extract_authed_user()
     if err:
         return err
+    if not user_has_premium(user):
+        return jsonify({"ok": False, "error": re.sub(r"<[^>]+>", "", format_premium_required_msg(user["lang"], "Колекції")), "premium_required": True}), 403
     if request.method == "POST":
         body = request.get_json(silent=True) or {}
         name = str(body.get("name") or "").strip()
@@ -3593,6 +3668,8 @@ def api_rename_collection():
     user, err = extract_authed_user()
     if err:
         return err
+    if not user_has_premium(user):
+        return jsonify({"ok": False, "error": re.sub(r"<[^>]+>", "", format_premium_required_msg(user["lang"], "Колекції")), "premium_required": True}), 403
     body = request.get_json(silent=True) or {}
     col_id = int(body.get("id") or 0)
     name = str(body.get("name") or "").strip()
@@ -3607,6 +3684,8 @@ def api_delete_collection():
     user, err = extract_authed_user()
     if err:
         return err
+    if not user_has_premium(user):
+        return jsonify({"ok": False, "error": re.sub(r"<[^>]+>", "", format_premium_required_msg(user["lang"], "Колекції")), "premium_required": True}), 403
     body = request.get_json(silent=True) or {}
     col_id = int(body.get("id") or 0)
     if not col_id:
@@ -3620,6 +3699,8 @@ def api_set_recipe_collection():
     user, err = extract_authed_user()
     if err:
         return err
+    if not user_has_premium(user):
+        return jsonify({"ok": False, "error": re.sub(r"<[^>]+>", "", format_premium_required_msg(user["lang"], "Колекції")), "premium_required": True}), 403
     body = request.get_json(silent=True) or {}
     recipe_uid = str(body.get("recipe_uid") or "").strip()
     collection_name = str(body.get("collection_name") or "").strip()
@@ -3637,6 +3718,8 @@ def api_adapt_recipe_airfryer():
     user, err = extract_authed_user()
     if err:
         return err
+    if not user_has_premium(user):
+        return jsonify({"ok": False, "error": re.sub(r"<[^>]+>", "", format_premium_required_msg(user["lang"], "Аерогриль")), "premium_required": True}), 403
     body = request.get_json(silent=True) or {}
     recipe_uid = str(body.get("recipe_uid") or "").strip()
     recipe = get_recipe_by_uid(recipe_uid)
@@ -3652,6 +3735,8 @@ def api_airfryers():
     user, err = extract_authed_user()
     if err:
         return err
+    if not user_has_premium(user):
+        return jsonify({"ok": False, "error": re.sub(r"<[^>]+>", "", format_premium_required_msg(user["lang"], "Аерогрилі")), "premium_required": True}), 403
     uid = user["telegram_id"]
     if request.method == "POST":
         body = request.get_json(silent=True) or {}

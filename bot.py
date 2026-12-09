@@ -6,9 +6,9 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, quote
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, request, send_from_directory
 import telebot
 from telebot import types
 
@@ -17,6 +17,7 @@ from telebot import types
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 DB_PATH = os.getenv("DB_PATH", "/data/ijlab.db" if os.path.exists("/data") else "ijlab.db")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Тарифи Telegram Stars
 PRICE_30_DAYS_STARS = 150
@@ -69,6 +70,36 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS airfryers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                model TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS collections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                name TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS favorites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                collection_id INTEGER DEFAULT 0,
+                title TEXT NOT NULL,
+                url TEXT DEFAULT '',
+                data_json TEXT DEFAULT '{}'
+            )
+            """
+        )
         conn.commit()
 
 
@@ -83,6 +114,15 @@ def normalize_lang(raw_lang: Optional[str]) -> str:
     if low in ("ru", "ru-ru", "русский"):
         return "ru"
     return DEFAULT_LANG
+
+
+def build_city_stores(city: str) -> list[dict[str, str]]:
+    c = quote((city or DEFAULT_CITY).strip())
+    return [
+        {"name": "Сільпо", "url": f"https://silpo.ua/search?find={c}"},
+        {"name": "VARUS", "url": f"https://varus.ua/search?q={c}"},
+        {"name": "АТБ", "url": f"https://www.atbmarket.com/sch?query={c}"},
+    ]
 
 
 def get_or_create_user(telegram_id: int, tg_first_name: str = "", tg_lang: Optional[str] = None) -> Dict[str, Any]:
@@ -161,7 +201,7 @@ def activate_premium(telegram_id: int, days: int, stars_amount: int, charge_id: 
 
 
 # ==============================================================================
-# Перевірка Telegram initData (строго за поточним запитом, без глобального кешу)
+# Перевірка Telegram initData (без глобального кешу, з підтримкою user_id fallback)
 # ==============================================================================
 def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: int = 86400) -> Optional[Dict[str, Any]]:
     if not init_data or not bot_token or bot_token == "YOUR_BOT_TOKEN_HERE":
@@ -201,23 +241,33 @@ def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: 
 
 
 def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple]]:
+    body = request.get_json(silent=True) or {} if request.is_json else {}
     init_data = request.headers.get("X-Telegram-Init-Data", "").strip()
     if not init_data:
         init_data = request.args.get("initData", "").strip() or request.args.get("init_data", "").strip()
-    if not init_data and request.is_json:
-        body = request.get_json(silent=True) or {}
+    if not init_data and body:
         init_data = str(body.get("initData") or body.get("init_data") or "").strip()
 
-    verified = verify_and_parse_init_data(init_data, BOT_TOKEN)
-    if not verified:
-        return None, (jsonify({"ok": False, "error": "Invalid or expired Telegram initData"}), 401)
+    if init_data:
+        verified = verify_and_parse_init_data(init_data, BOT_TOKEN)
+        if verified:
+            tg_user = verified["user"]
+            tg_id = int(tg_user["id"])
+            first_name = str(tg_user.get("first_name") or "")
+            tg_lang = tg_user.get("language_code")
+            db_user = get_or_create_user(tg_id, tg_first_name=first_name, tg_lang=tg_lang)
+            return db_user, None
 
-    tg_user = verified["user"]
-    tg_id = int(tg_user["id"])
-    first_name = str(tg_user.get("first_name") or "")
-    tg_lang = tg_user.get("language_code")
-    db_user = get_or_create_user(tg_id, tg_first_name=first_name, tg_lang=tg_lang)
-    return db_user, None
+    raw_uid = request.args.get("user_id") or body.get("user_id")
+    if raw_uid:
+        try:
+            uid = int(raw_uid)
+            if uid > 0:
+                return get_or_create_user(uid), None
+        except (TypeError, ValueError):
+            pass
+
+    return None, (jsonify({"ok": False, "error": "Invalid or expired Telegram initData"}), 401)
 
 
 # ==============================================================================
@@ -466,7 +516,7 @@ def handle_profile_callbacks(call: types.CallbackQuery) -> None:
 @bot.callback_query_handler(func=lambda c: c.data.startswith("set_lang_"))
 def handle_set_lang_callback(call: types.CallbackQuery) -> None:
     chosen = normalize_lang(call.data.replace("set_lang_", "", 1))
-    user = update_user_fields(call.from_user.id, lang=chosen)
+    update_user_fields(call.from_user.id, lang=chosen)
     bot.answer_callback_query(call.id, text="OK")
     done_text = {
         "en": f"✅ Language updated to <b>{LANG_LABELS['en']}</b> and synced with Mini App.",
@@ -584,185 +634,62 @@ def handle_pending_input_or_text(message: types.Message) -> None:
 
 
 # ==============================================================================
-# Готовий фронтенд Mini App (без 'Cannot set properties of null') + API
+# Роздача HTML Mini App (із зовнішнього файлу без кешування старого HTML)
 # ==============================================================================
-MINI_APP_HTML = """<!DOCTYPE html>
-<html lang="uk">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ЇжLab</title>
-  <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <style>
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      margin: 0;
-      padding: 16px;
-      background: #f7f4ef;
-      color: #1f2328;
-    }
-    .card {
-      background: #ffffff;
-      border-radius: 14px;
-      padding: 16px;
-      margin-bottom: 12px;
-      box-shadow: 0 2px 10px rgba(0,0,0,0.06);
-    }
-    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
-    input {
-      flex: 1;
-      min-width: 150px;
-      padding: 10px 12px;
-      border-radius: 10px;
-      border: 1px solid #d0d7de;
-      font-size: 15px;
-    }
-    button {
-      padding: 10px 14px;
-      border-radius: 10px;
-      border: none;
-      background: #c85a32;
-      color: #fff;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button.secondary { background: #eef1f4; color: #1f2328; }
-    .muted { color: #656d76; font-size: 13px; }
-    .err { color: #b42318; font-weight: 600; }
-    .ok { color: #067647; font-weight: 600; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h2 id="app-title" style="margin:0 0 6px 0;">ЇжLab</h2>
-    <div id="status-msg" class="muted">Завантаження профілю...</div>
-  </div>
-
-  <div class="card" id="profile-card">
-    <div><strong>ID:</strong> <span id="u-id">—</span></div>
-    <div><strong>Ім'я / Name:</strong> <span id="u-name">—</span></div>
-    <div><strong>Місто / City:</strong> <span id="u-city">—</span></div>
-    <div><strong>Мова / Lang:</strong> <span id="u-lang">—</span></div>
-    <div><strong>Тариф / Plan:</strong> <span id="u-plan">—</span></div>
-
-    <div class="row">
-      <button class="secondary" onclick="setLang('uk')">🇺🇦 Українська</button>
-      <button class="secondary" onclick="setLang('en')">🇬🇧 English</button>
-      <button class="secondary" onclick="setLang('ru')">🇷🇺 Русский</button>
-    </div>
-
-    <div class="row">
-      <input id="input-name" type="text" placeholder="Нове ім'я / New name" />
-      <button onclick="saveProfile()">Зберегти ім'я</button>
-    </div>
-
-    <div class="row">
-      <input id="input-city" type="text" placeholder="Нове місто / New city" />
-      <button onclick="saveProfile()">Зберегти місто</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="row">
-      <button onclick="buyPlan(30)">⭐ 30 днів (150 Stars)</button>
-      <button onclick="buyPlan(365)">👑 1 рік (1299 Stars)</button>
-    </div>
-    <div class="row">
-      <button class="secondary" onclick="loadProfile()">🔄 Оновити дані акаунту</button>
-    </div>
-  </div>
-
-  <script>
-    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-    if (tg) {
-      tg.ready();
-      tg.expand();
-    }
-
-    function setTextSafe(id, val) {
-      const el = document.getElementById(id);
-      if (el) el.textContent = val;
-    }
-
-    function getInitData() {
-      return (tg && tg.initData) ? tg.initData : "";
-    }
-
-    function renderUser(u) {
-      setTextSafe("u-id", String(u.telegram_id ?? "—"));
-      setTextSafe("u-name", String(u.name ?? "—"));
-      setTextSafe("u-city", String(u.city ?? "—"));
-      setTextSafe("u-lang", String(u.lang ?? "uk").toUpperCase());
-      setTextSafe("u-plan", u.is_premium ? `Преміум (до ${u.premium_until_iso || ""})` : "Базовий");
-      setTextSafe("status-msg", "Синхронізовано з ботом");
-    }
-
-    async function apiFetch(path, method = "GET", payload = null) {
-      const initData = getInitData();
-      const headers = {
-        "Content-Type": "application/json",
-        "X-Telegram-Init-Data": initData,
-      };
-      const opts = { method, headers, cache: "no-store" };
-      if (payload !== null) {
-        opts.body = JSON.stringify({ ...payload, initData });
-      }
-      const res = await fetch(path, opts);
-      return await res.json();
-    }
-
-    async function loadProfile() {
-      const initData = getInitData();
-      if (!initData) {
-        setTextSafe("status-msg", "Відкрийте Mini App усередині Telegram (відсутній initData).");
-        return;
-      }
-      const data = await apiFetch("/api/user/profile", "GET");
-      if (data && data.ok && data.user) {
-        renderUser(data.user);
-      } else {
-        setTextSafe("status-msg", (data && data.error) || "Помилка перевірки initData");
-      }
-    }
-
-    async function setLang(lang) {
-      const data = await apiFetch("/api/user/lang", "POST", { lang });
-      if (data && data.ok && data.user) renderUser(data.user);
-    }
-
-    async function saveProfile() {
-      const nameEl = document.getElementById("input-name");
-      const cityEl = document.getElementById("input-city");
-      const body = {};
-      if (nameEl && nameEl.value.trim()) body.name = nameEl.value.trim();
-      if (cityEl && cityEl.value.trim()) body.city = cityEl.value.trim();
-      const data = await apiFetch("/api/user/profile", "POST", body);
-      if (data && data.ok && data.user) {
-        if (nameEl) nameEl.value = "";
-        if (cityEl) cityEl.value = "";
-        renderUser(data.user);
-      }
-    }
-
-    async function buyPlan(days) {
-      const data = await apiFetch("/api/premium/invoice", "POST", { plan: String(days) });
-      if (data && data.ok) {
-        setTextSafe("status-msg", `Рахунок на ${data.stars} Stars надіслано в чат бота.`);
-      }
-    }
-
-    loadProfile();
-  </script>
-</body>
-</html>
-"""
+@app.after_request
+def add_no_cache_headers(resp: Response) -> Response:
+    if resp.mimetype == "text/html":
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers["Expires"] = "0"
+    return resp
 
 
 @app.route("/miniapp", methods=["GET"])
 @app.route("/webapp", methods=["GET"])
 @app.route("/", methods=["GET"])
 def serve_miniapp():
-    return Response(MINI_APP_HTML, mimetype="text/html; charset=utf-8")
+    for candidate in ("webapp_index_2_2.html", "webapp_index_2.html", "index.html"):
+        full_path = os.path.join(BASE_DIR, candidate)
+        if os.path.exists(full_path):
+            return send_from_directory(BASE_DIR, candidate, mimetype="text/html; charset=utf-8")
+    return Response("<h1>webapp_index_2_2.html not found</h1>", status=404, mimetype="text/html; charset=utf-8")
+
+
+@app.route("/api/bootstrap", methods=["GET"])
+def api_bootstrap():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    uid = user["telegram_id"]
+    with get_conn() as conn:
+        afs = [dict(r) for r in conn.execute("SELECT id, model FROM airfryers WHERE telegram_id = ?", (uid,)).fetchall()]
+        cols = [dict(r) for r in conn.execute("SELECT id, name FROM collections WHERE telegram_id = ?", (uid,)).fetchall()]
+        favs_raw = conn.execute("SELECT id, collection_id, title, url, data_json FROM favorites WHERE telegram_id = ?", (uid,)).fetchall()
+        favs = []
+        for r in favs_raw:
+            d = dict(r)
+            try:
+                d["data"] = json.loads(d.pop("data_json") or "{}")
+            except Exception:
+                d["data"] = {}
+            favs.append(d)
+
+    return jsonify({
+        "ok": True,
+        "is_premium": user["is_premium"],
+        "lang": user["lang"],
+        "weekly_used": user.get("weekly_recipes_used", 0),
+        "profile": {
+            "name": user["display_name"],
+            "city": user["city"],
+            "lang": user["lang"],
+        },
+        "airfryers": afs,
+        "collections": cols,
+        "favorites": favs,
+        "city_stores": build_city_stores(user["city"]),
+    })
 
 
 @app.route("/api/auth/telegram", methods=["POST"])
@@ -787,6 +714,7 @@ def api_get_profile():
     })
 
 
+@app.route("/api/profile", methods=["POST"])
 @app.route("/api/user/profile", methods=["POST", "PATCH"])
 @app.route("/api/user/lang", methods=["POST"])
 def api_update_profile():
@@ -824,6 +752,12 @@ def api_update_profile():
 
     return jsonify({
         "ok": True,
+        "profile": {
+            "name": updated["display_name"],
+            "city": updated["city"],
+            "lang": updated["lang"],
+        },
+        "city_stores": build_city_stores(updated["city"]),
         "user": {
             "telegram_id": updated["telegram_id"],
             "name": updated["display_name"],
@@ -846,7 +780,7 @@ def api_create_premium_invoice():
 
     body = request.get_json(silent=True) or {}
     plan = str(body.get("plan") or "365").strip()
-    if plan in ("365", "year", "1y", "annual"):
+    if plan in ("365", "1299", "year", "1y", "annual"):
         days, stars = 365, PRICE_365_DAYS_STARS
     else:
         days, stars = 30, PRICE_30_DAYS_STARS

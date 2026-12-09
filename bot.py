@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import html as html_lib
 import json
 import os
 import re
@@ -8,7 +9,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qsl, quote, unquote
+from urllib.parse import parse_qsl, quote, unquote, urlparse
 
 from flask import Flask, Response, jsonify, request
 import requests
@@ -22,10 +23,14 @@ BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("TOKEN") or "YOUR_BOT_TOKEN_HER
 WEBAPP_BASE_URL = (os.getenv("WEBAPP_URL") or "https://lab-production-6e012614.up.railway.app").rstrip("/")
 WEBAPP_FULL_URL = WEBAPP_BASE_URL if WEBAPP_BASE_URL.endswith("/webapp") else f"{WEBAPP_BASE_URL}/webapp"
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_API_KEY = (
+    os.getenv("GEMINI_API_KEY")
+    or os.getenv("GOOGLE_API_KEY")
+    or os.getenv("API_KEY")
+    or ""
+).strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_PATH = os.getenv("DB_PATH", "/data/ijlab.db" if os.path.exists("/data") else "ijlab.db")
-
 ADMIN_IDS = set()
 for raw_id in (os.getenv("ADMIN_ID", "") + "," + os.getenv("PREMIUM_RESTORE_IDS", "")).split(","):
     clean_id = raw_id.strip()
@@ -621,112 +626,172 @@ def activate_premium(telegram_id: int, days: int, stars_amount: int, charge_id: 
 
 
 # ==============================================================================
-# Генерація рецептів (Gemini API + розумний парсер посилань і запитів)
+# Витяг контенту з посилань + Генерація реальних рецептів через Gemini API
 # ==============================================================================
 def extract_first_url(text: str) -> str:
     match = re.search(r"https?://[^\s]+", text or "")
     return match.group(0).strip() if match else ""
 
 
-def generate_recipe_structured(prompt_text: str, lang: str = "uk") -> Dict[str, Any]:
-    source_url = extract_first_url(prompt_text)
-    lang_name = {"uk": "Ukrainian", "ru": "Russian", "en": "English"}.get(lang, "Ukrainian")
+def fetch_url_recipe_context(url: str) -> str:
+    if not url:
+        return ""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+        ),
+        "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
+    }
+    collected: List[str] = []
 
-    if GEMINI_API_KEY:
+    parsed_u = urlparse(url)
+    host = (parsed_u.netloc or "").lower()
+    if "youtube.com" in host or "youtu.be" in host:
         try:
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-            sys_prompt = (
-                f"You are a culinary AI assistant for ЇжLab. Respond strictly in {lang_name}. "
-                f"Return ONLY valid JSON with keys: "
-                f'"title" (string), "servings" (int), '
-                f'"ingredients" (list of {{"name": string, "amount": string}}), '
-                f'"steps" (list of strings), '
-                f'"nutrition_per_serving" ({{"kcal": float, "weight_g": int, "p": float, "f": float, "c": float}}), '
-                f'"nutrition_per_100g" ({{"kcal": float, "p": float, "f": float, "c": float}}), '
-                f'"airfryer_tip" (string with temp in C and minutes).'
+            oe = requests.get(
+                f"https://www.youtube.com/oembed?url={quote(url, safe='')}&format=json",
+                timeout=8,
             )
-            payload = {
-                "contents": [
-                    {"parts": [{"text": f"{sys_prompt}\n\nUser request or link: {prompt_text}"}]}
-                ],
-                "generationConfig": {"responseMimeType": "application/json"},
-            }
-            resp = requests.post(endpoint, json=payload, timeout=25)
-            if resp.ok:
-                raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = json.loads(raw_text)
-                parsed["source_url"] = source_url
-                return parsed
+            if oe.ok:
+                j = oe.json()
+                if j.get("title"):
+                    collected.append(f"Video title: {j['title']}")
+                if j.get("author_name"):
+                    collected.append(f"Channel: {j['author_name']}")
+        except Exception:
+            pass
+    elif "tiktok.com" in host:
+        try:
+            oe = requests.get(
+                f"https://www.tiktok.com/oembed?url={quote(url, safe='')}",
+                timeout=8,
+            )
+            if oe.ok:
+                j = oe.json()
+                if j.get("title"):
+                    collected.append(f"TikTok description: {j['title']}")
         except Exception:
             pass
 
-    clean_title = prompt_text.replace(source_url, "").strip() or (
-        "Страва за посиланням" if lang == "uk" else ("Блюдо по ссылке" if lang == "ru" else "Recipe from link")
+    try:
+        resp = requests.get(url, headers=headers, timeout=12, allow_redirects=True)
+        if resp.ok and resp.text:
+            page_html = resp.text[:250000]
+
+            title_m = re.search(r"<title[^>]*>(.*?)</title>", page_html, flags=re.I | re.S)
+            if title_m:
+                t_clean = html_lib.unescape(re.sub(r"<[^>]+>", " ", title_m.group(1))).strip()
+                if t_clean:
+                    collected.append(f"Page title: {t_clean}")
+
+            for meta_pat in (
+                r'<meta[^>]+(?:name|property)=["\'](?:description|og:title|og:description|twitter:description)["\'][^>]+content=["\'](.*?)["\']',
+                r'<meta[^>]+content=["\'](.*?)["\'][^>]+(?:name|property)=["\'](?:description|og:title|og:description|twitter:description)["\']',
+            ):
+                for m in re.findall(meta_pat, page_html, flags=re.I | re.S):
+                    m_clean = html_lib.unescape(m).strip()
+                    if m_clean and m_clean not in collected:
+                        collected.append(f"Meta: {m_clean}")
+
+            for ld_raw in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', page_html, flags=re.I | re.S):
+                if "Recipe" in ld_raw or "recipeIngredient" in ld_raw:
+                    collected.append(f"Structured Recipe JSON-LD: {ld_raw.strip()[:4500]}")
+                    break
+
+            body_txt = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", page_html, flags=re.I | re.S)
+            body_txt = html_lib.unescape(re.sub(r"<[^>]+>", " ", body_txt))
+            body_txt = re.sub(r"\s+", " ", body_txt).strip()
+            if body_txt:
+                collected.append(f"Page text excerpt: {body_txt[:4000]}")
+    except Exception:
+        pass
+
+    return "\n".join(collected)[:8000]
+
+
+def _clean_json_text(raw: str) -> str:
+    txt = (raw or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.I)
+        txt = re.sub(r"\s*```$", "", txt)
+    start = txt.find("{")
+    end = txt.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        txt = txt[start:end + 1]
+    return txt.strip()
+
+
+def generate_recipe_structured(prompt_text: str, lang: str = "uk") -> Dict[str, Any]:
+    if not GEMINI_API_KEY:
+        raise RuntimeError("MISSING_GEMINI_API_KEY")
+
+    source_url = extract_first_url(prompt_text)
+    url_context = fetch_url_recipe_context(source_url) if source_url else ""
+    lang_name = {"uk": "Ukrainian", "ru": "Russian", "en": "English"}.get(lang, "Ukrainian")
+
+    sys_prompt = (
+        f"You are an expert chef and nutritionist for the ЇжLab culinary app. "
+        f"Respond strictly in {lang_name}. "
+        f"Generate an authentic, accurate, detailed recipe strictly for the exact dish or recipe link requested by the user "
+        f"(never substitute with an unrelated dish!). "
+        f"Calculate realistic calories (kcal) and macros (protein p, fat f, carbs c) per 100g and per serving based on the actual ingredients. "
+        f"Provide practical temperature (°C) and time (minutes) instructions for cooking this exact dish in an air fryer. "
+        f"Return ONLY valid JSON with these exact keys:\n"
+        f'{{\n'
+        f'  "title": "Exact dish name in {lang_name}",\n'
+        f'  "servings": 2,\n'
+        f'  "ingredients": [{{"name": "Ingredient name", "amount": "weight or volume"}}],\n'
+        f'  "steps": ["Detailed step 1", "Detailed step 2"],\n'
+        f'  "nutrition_per_serving": {{"kcal": 350, "weight_g": 280, "p": 28.0, "f": 14.0, "c": 22.0}},\n'
+        f'  "nutrition_per_100g": {{"kcal": 125, "p": 10.0, "f": 5.0, "c": 7.8}},\n'
+        f'  "airfryer_tip": "Exact air fryer temperature in °C, cooking time in minutes, and flipping/shaking tip in {lang_name}"\n'
+        f'}}'
     )
-    if lang == "en":
-        return {
-            "title": clean_title[:70],
-            "servings": 2,
-            "source_url": source_url,
-            "ingredients": [
-                {"name": "Chicken breast, sliced", "amount": "300 g"},
-                {"name": "Olive oil", "amount": "15 ml"},
-                {"name": "Garlic, minced", "amount": "10 g"},
-                {"name": "Sweet bell pepper", "amount": "150 g"},
-                {"name": "Soy sauce", "amount": "20 ml"},
-            ],
-            "steps": [
-                "Slice the chicken breast and bell pepper into even strips.",
-                "Marinate with soy sauce, minced garlic, and olive oil for 10 minutes.",
-                "Cook in a pan over high heat for 7–9 minutes until golden brown, or air-fry at 190°C for 12 minutes.",
-            ],
-            "nutrition_per_serving": {"kcal": 310, "weight_g": 240, "p": 34.0, "f": 11.5, "c": 9.0},
-            "nutrition_per_100g": {"kcal": 129, "p": 14.2, "f": 4.8, "c": 3.8},
-            "airfryer_tip": "190°C for 12 minutes, shake the basket halfway through.",
-        }
-    if lang == "ru":
-        return {
-            "title": clean_title[:70],
-            "servings": 2,
-            "source_url": source_url,
-            "ingredients": [
-                {"name": "Куриное филе", "amount": "300 г"},
-                {"name": "Оливковое масло", "amount": "15 мл"},
-                {"name": "Чеснок", "amount": "10 г"},
-                {"name": "Сладкий перец", "amount": "150 г"},
-                {"name": "Соевый соус", "amount": "20 мл"},
-            ],
-            "steps": [
-                "Нарежьте куриное филе и сладкий перец ровными полосками.",
-                "Замаринуйте в соевом соусе, измельчённом чесноке и оливковом масле на 10 минут.",
-                "Обжарьте на сковороде 7–9 минут до румяной корочки или запеките в аэрогриле при 190°C 12 минут.",
-            ],
-            "nutrition_per_serving": {"kcal": 310, "weight_g": 240, "p": 34.0, "f": 11.5, "c": 9.0},
-            "nutrition_per_100g": {"kcal": 129, "p": 14.2, "f": 4.8, "c": 3.8},
-            "airfryer_tip": "190°C на 12 минут, встряхните корзину на 6-й минуте.",
-        }
-    return {
-        "title": clean_title[:70],
-        "servings": 2,
-        "source_url": source_url,
-        "ingredients": [
-            {"name": "Куряче філе", "amount": "300 г"},
-            {"name": "Оливкова олія", "amount": "15 мл"},
-            {"name": "Часник", "amount": "10 г"},
-            {"name": "Солодкий перець", "amount": "150 г"},
-            {"name": "Соєвий соус", "amount": "20 мл"},
-        ],
-        "steps": [
-            "Наріжте куряче філе та солодкий перець рівними смужками.",
-            "Замаринуйте у соєвому соусі, подрібненому часнику та оливковій олії на 10 хвилин.",
-            "Обсмажте на пательні 7–9 хвилин до золотистої скоринки або запечіть в аерогрилі при 190°C 12 хвилин.",
-        ],
-        "nutrition_per_serving": {"kcal": 310, "weight_g": 240, "p": 34.0, "f": 11.5, "c": 9.0},
-        "nutrition_per_100g": {"kcal": 129, "p": 14.2, "f": 4.8, "c": 3.8},
-        "airfryer_tip": "190°C на 12 хвилин, струсіть кошик на 6-й хвилині.",
-    }
 
+    user_content = f"User request: {prompt_text}"
+    if url_context:
+        user_content += f"\n\nExtracted page/video context:\n{url_context}"
 
+    models_to_try = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+    last_error = "Gemini API request failed"
+
+    for model_name in models_to_try:
+        try:
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            payload = {
+                "contents": [
+                    {"parts": [{"text": f"{sys_prompt}\n\n{user_content}"}]}
+                ],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "temperature": 0.4,
+                },
+            }
+            resp = requests.post(endpoint, json=payload, timeout=30)
+            if not resp.ok:
+                last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
+                continue
+
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                last_error = "Empty candidates from Gemini"
+                continue
+
+            raw_text = candidates[0]["content"]["parts"][0]["text"]
+            parsed = json.loads(_clean_json_text(raw_text))
+            if not parsed.get("title") or not parsed.get("ingredients"):
+                last_error = "Incomplete recipe JSON"
+                continue
+
+            parsed["source_url"] = source_url
+            parsed["servings"] = int(parsed.get("servings") or 2)
+            return parsed
+        except Exception as exc:
+            last_error = str(exc)
+
+    raise RuntimeError(f"GEMINI_ERROR: {last_error}")
 def save_recipe_for_user(telegram_id: int, recipe: Dict[str, Any], is_favorite: int = 0) -> str:
     recipe_uid = f"r_{telegram_id}_{int(time.time() * 1000)}"
     RECIPE_CACHE[recipe_uid] = recipe
@@ -828,6 +893,21 @@ def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
         f"⚖️ <b>КБЖВ на 100 г:</b> {n100.get('kcal', 120)} ккал "
         f"(🥩 Б: {n100.get('p', 8)} г, 🧈 Ж: {n100.get('f', 4)} г, 🌾 В: {n100.get('c', 10)} г)"
     )
+
+
+def format_generation_error(err: Exception, lang: str) -> str:
+    msg = str(err)
+    if "MISSING_GEMINI_API_KEY" in msg:
+        return {
+            "en": "⚠️ <b>GEMINI_API_KEY</b> is not set in Railway Variables. Add your Gemini API key in Railway → Variables and redeploy.",
+            "ru": "⚠️ Не задан ключ <b>GEMINI_API_KEY</b> в переменных Railway. Добавьте GEMINI_API_KEY в Railway → Variables, чтобы бот генерировал настоящие рецепты.",
+            "uk": "⚠️ Не задано ключ <b>GEMINI_API_KEY</b> у змінних Railway. Додайте GEMINI_API_KEY у Railway → Variables, щоб бот генерував справжні рецепти.",
+        }[lang]
+    return {
+        "en": f"⚠️ Could not generate the recipe right now ({msg[:140]}). Please try again.",
+        "ru": f"⚠️ Не удалось сгенерировать рецепт ({msg[:140]}). Попробуйте ещё раз.",
+        "uk": f"⚠️ Не вдалося згенерувати рецепт ({msg[:140]}). Спробуйте ще раз.",
+    }[lang]
 
 
 def recipe_actions_keyboard(recipe_uid: str, source_url: str, lang: str) -> types.InlineKeyboardMarkup:
@@ -1525,7 +1605,12 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
     }[lang]
     bot.send_message(message.chat.id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
 
-    recipe = generate_recipe_structured(text_val, lang=lang)
+    try:
+        recipe = generate_recipe_structured(text_val, lang=lang)
+    except Exception as exc:
+        bot.send_message(message.chat.id, format_generation_error(exc, lang))
+        return
+
     recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
     bot.send_message(
         message.chat.id,
@@ -1621,12 +1706,25 @@ MINI_APP_HTML = """<!DOCTYPE html>
     button.active-lang { background: #1c2026; color: #fff; }
     .info-line { margin: 5px 0; font-size: 14px; }
     .status-box { font-size: 13px; color: #2e7d32; font-weight: 600; margin-bottom: 6px; }
-    .muted { font-size: 13px; color: #5b6370; line-height: 1.4; }
+    .muted { font-size: 13px; color: #5b6370; line-height: 1.45; }
     .recipe-item {
       border-top: 1px solid #eee6da;
-      padding: 10px 0;
+      padding: 12px 0;
     }
     .recipe-item:first-child { border-top: none; padding-top: 0; }
+    .recipe-block { margin-top: 6px; font-size: 13px; line-height: 1.45; }
+    .recipe-pill {
+      display: inline-block;
+      background: #f6efe6;
+      color: #6c381f;
+      padding: 4px 8px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      margin-top: 6px;
+      margin-right: 6px;
+    }
+    .err-text { color: #c62828; font-weight: 600; }
   </style>
 </head>
 <body>
@@ -1786,10 +1884,22 @@ MINI_APP_HTML = """<!DOCTYPE html>
         prem365Btn: "👑 1 рік (365 днів) — 1299 Stars",
         syncedStatus: "✅ Синхронізовано з ботом",
         savedStatus: "✅ Ім'я та місто збережено",
-        generatingStatus: "⏳ Генеруємо рецепт...",
+        generatingStatus: "⏳ Генеруємо рецепт та розраховуємо КБЖВ...",
         generatedStatus: "✅ Рецепт готовий!",
         servingsUnit: "порц.",
         openSource: "🔗 Перейти на джерело",
+        ingTitle: "Інгредієнти:",
+        stepsTitle: "Приготування:",
+        kbzhuServ: "На порцію",
+        kbzhu100: "На 100 г",
+        kcalUnit: "ккал",
+        protUnit: "Б",
+        fatUnit: "Ж",
+        carbUnit: "В",
+        gramUnit: "г",
+        airTipLabel: "🍟 Аерогриль:",
+        favBtn: "⭐ В улюблене",
+        favSavedBtn: "⭐ В улюбленому",
         invoiceSent: "💳 Рахунок на {stars} Stars надіслано у чат із ботом"
       },
       en: {
@@ -1828,10 +1938,22 @@ MINI_APP_HTML = """<!DOCTYPE html>
         prem365Btn: "👑 1 year (365 days) — 1299 Stars",
         syncedStatus: "✅ Synced with bot",
         savedStatus: "✅ Name and city saved",
-        generatingStatus: "⏳ Generating recipe...",
+        generatingStatus: "⏳ Generating recipe & macros...",
         generatedStatus: "✅ Recipe ready!",
         servingsUnit: "serv.",
         openSource: "🔗 Open source",
+        ingTitle: "Ingredients:",
+        stepsTitle: "Instructions:",
+        kbzhuServ: "Per serving",
+        kbzhu100: "Per 100 g",
+        kcalUnit: "kcal",
+        protUnit: "P",
+        fatUnit: "F",
+        carbUnit: "C",
+        gramUnit: "g",
+        airTipLabel: "🍟 Air Fryer:",
+        favBtn: "⭐ Save to favorites",
+        favSavedBtn: "⭐ Favorited",
         invoiceSent: "💳 Invoice for {stars} Stars sent to your bot chat"
       },
       ru: {
@@ -1870,10 +1992,22 @@ MINI_APP_HTML = """<!DOCTYPE html>
         prem365Btn: "👑 1 год (365 дней) — 1299 Stars",
         syncedStatus: "✅ Синхронизировано с ботом",
         savedStatus: "✅ Имя и город сохранены",
-        generatingStatus: "⏳ Генерируем рецепт...",
+        generatingStatus: "⏳ Генерируем рецепт и рассчитываем КБЖУ...",
         generatedStatus: "✅ Рецепт готов!",
         servingsUnit: "порц.",
         openSource: "🔗 Перейти на источник",
+        ingTitle: "Ингредиенты:",
+        stepsTitle: "Приготовление:",
+        kbzhuServ: "На порцию",
+        kbzhu100: "На 100 г",
+        kcalUnit: "ккал",
+        protUnit: "Б",
+        fatUnit: "Ж",
+        carbUnit: "У",
+        gramUnit: "г",
+        airTipLabel: "🍟 Аэрогриль:",
+        favBtn: "⭐ В избранное",
+        favSavedBtn: "⭐ В избранном",
         invoiceSent: "💳 Счёт на {stars} Stars отправлен в чат с ботом"
       }
     };
@@ -1881,6 +2015,14 @@ MINI_APP_HTML = """<!DOCTYPE html>
     function t(key) {
       const dict = I18N[currentLang] || I18N.uk;
       return dict[key] || I18N.uk[key] || key;
+    }
+
+    function esc(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
     }
 
     function setTxt(id, txt) {
@@ -2032,6 +2174,52 @@ MINI_APP_HTML = """<!DOCTYPE html>
       });
     }
 
+    function buildRecipeCardElement(r) {
+      const div = document.createElement("div");
+      div.className = "recipe-item";
+
+      const srcHtml = r.source_url
+        ? ` · <a href="${esc(r.source_url)}" target="_blank" rel="noopener noreferrer">${esc(t("openSource"))}</a>`
+        : "";
+
+      const ingItems = (r.ingredients || [])
+        .map(i => `• ${esc(i.name)}${i.amount ? " — " + esc(i.amount) : ""}`)
+        .join("<br/>");
+
+      const stepItems = (r.steps || [])
+        .map((st, idx) => `${idx + 1}. ${esc(st)}`)
+        .join("<br/>");
+
+      const nps = r.nutrition_per_serving || {};
+      const n100 = r.nutrition_per_100g || {};
+
+      const nutServHtml = nps.kcal
+        ? `<span class="recipe-pill">🔥 ${esc(t("kbzhuServ"))}: ${esc(nps.kcal)} ${esc(t("kcalUnit"))} (${esc(t("protUnit"))}: ${esc(nps.p || 0)}${esc(t("gramUnit"))}, ${esc(t("fatUnit"))}: ${esc(nps.f || 0)}${esc(t("gramUnit"))}, ${esc(t("carbUnit"))}: ${esc(nps.c || 0)}${esc(t("gramUnit"))})</span>`
+        : "";
+
+      const nut100Html = n100.kcal
+        ? `<span class="recipe-pill">⚖️ ${esc(t("kbzhu100"))}: ${esc(n100.kcal)} ${esc(t("kcalUnit"))} (${esc(t("protUnit"))}: ${esc(n100.p || 0)}${esc(t("gramUnit"))}, ${esc(t("fatUnit"))}: ${esc(n100.f || 0)}${esc(t("gramUnit"))}, ${esc(t("carbUnit"))}: ${esc(n100.c || 0)}${esc(t("gramUnit"))})</span>`
+        : "";
+
+      const airHtml = r.airfryer_tip
+        ? `<div class="recipe-block"><strong>${esc(t("airTipLabel"))}</strong> ${esc(r.airfryer_tip)}</div>`
+        : "";
+
+      const favLabel = r.is_favorite ? t("favSavedBtn") : t("favBtn");
+
+      div.innerHTML = `
+        <div style="font-size:15px;"><strong>🍳 ${esc(r.title)}</strong> (${esc(r.servings || 2)} ${esc(t("servingsUnit"))})${srcHtml}</div>
+        ${ingItems ? `<div class="recipe-block"><strong>${esc(t("ingTitle"))}</strong><br/>${ingItems}</div>` : ""}
+        ${stepItems ? `<div class="recipe-block"><strong>${esc(t("stepsTitle"))}</strong><br/>${stepItems}</div>` : ""}
+        <div>${nutServHtml}${nut100Html}</div>
+        ${airHtml}
+        <div class="row">
+          <button class="action sec" onclick="toggleFavoriteInApp('${esc(r.recipe_uid)}')">${esc(favLabel)}</button>
+        </div>
+      `;
+      return div;
+    }
+
     function renderRecipesList(recipes) {
       const feed = document.getElementById("recipes-feed");
       const colFeed = document.getElementById("collections-feed");
@@ -2045,14 +2233,9 @@ MINI_APP_HTML = """<!DOCTYPE html>
       feed.innerHTML = "";
       if (colFeed) colFeed.innerHTML = "";
       recipes.forEach(r => {
-        const div = document.createElement("div");
-        div.className = "recipe-item";
-        const srcHtml = r.source_url ? ` · <a href="${r.source_url}" target="_blank" rel="noopener noreferrer">${t("openSource")}</a>` : "";
-        const ingText = (r.ingredients || []).map(i => i.amount ? `${i.name} (${i.amount})` : i.name).join(", ");
-        div.innerHTML = `<strong>${r.title}</strong> (${r.servings || 2} ${t("servingsUnit")})${srcHtml}<div class="muted">${ingText}</div>`;
-        feed.appendChild(div);
-        if (colFeed && (r.is_favorite || r.collection_name)) {
-          colFeed.appendChild(div.cloneNode(true));
+        feed.appendChild(buildRecipeCardElement(r));
+        if (colFeed && r.is_favorite) {
+          colFeed.appendChild(buildRecipeCardElement(r));
         }
       });
       if (colFeed && !colFeed.children.length) {
@@ -2147,14 +2330,30 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
     async function createRecipeInApp() {
       const inp = document.getElementById("inp-recipe-prompt");
+      const statusEl = document.getElementById("recipe-gen-status");
       const q = inp ? inp.value.trim() : "";
       if (!q) return;
-      setTxt("recipe-gen-status", t("generatingStatus"));
+      if (statusEl) {
+        statusEl.classList.remove("err-text");
+        statusEl.textContent = t("generatingStatus");
+      }
       try {
         const data = await callApi("/api/recipes/generate", "POST", { prompt: q });
         if (data && data.ok) {
           if (inp) inp.value = "";
-          setTxt("recipe-gen-status", t("generatedStatus"));
+          if (statusEl) statusEl.textContent = t("generatedStatus");
+          refreshAccount();
+        } else if (statusEl) {
+          statusEl.classList.add("err-text");
+          statusEl.textContent = (data && data.error) || "Error";
+        }
+      } catch (e) {}
+    }
+
+    async function toggleFavoriteInApp(recipeUid) {
+      try {
+        const data = await callApi("/api/recipes/favorite", "POST", { recipe_uid: recipeUid });
+        if (data && data.ok) {
           refreshAccount();
         }
       } catch (e) {}
@@ -2228,12 +2427,17 @@ def get_user_recipes_list(telegram_id: int) -> List[Dict[str, Any]]:
         ).fetchall()
     result = []
     for r in rows:
+        nut = json.loads(r["nutrition_json"] or "{}")
         result.append({
             "recipe_uid": r["recipe_uid"],
             "title": r["title"],
             "servings": r["servings"],
             "source_url": r["source_url"],
             "ingredients": json.loads(r["ingredients_json"] or "[]"),
+            "steps": json.loads(r["steps_json"] or "[]"),
+            "nutrition_per_serving": nut.get("per_serving", {}),
+            "nutrition_per_100g": nut.get("per_100g", {}),
+            "airfryer_tip": nut.get("airfryer_tip", ""),
             "is_favorite": bool(r["is_favorite"]),
             "collection_name": r["collection_name"] or "Улюблені",
         })
@@ -2261,9 +2465,39 @@ def api_generate_recipe():
     prompt = str(body.get("prompt") or "").strip()
     if not prompt:
         return jsonify({"ok": False, "error": "Enter a dish or URL"}), 400
-    rec = generate_recipe_structured(prompt, lang=user["lang"])
+    try:
+        rec = generate_recipe_structured(prompt, lang=user["lang"])
+    except Exception as exc:
+        clean_err = re.sub(r"<[^>]+>", "", format_generation_error(exc, user["lang"]))
+        return jsonify({"ok": False, "error": clean_err}), 502
+
     uid = save_recipe_for_user(user["telegram_id"], rec, is_favorite=0)
     return jsonify({"ok": True, "recipe_uid": uid, "recipe": rec})
+
+
+@app.route("/api/recipes/favorite", methods=["POST"])
+def api_toggle_favorite():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    recipe_uid = str(body.get("recipe_uid") or "").strip()
+    if not recipe_uid:
+        return jsonify({"ok": False, "error": "Missing recipe_uid"}), 400
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT is_favorite FROM recipes WHERE recipe_uid = ? AND telegram_id = ?",
+            (recipe_uid, user["telegram_id"]),
+        ).fetchone()
+        if not row:
+            return jsonify({"ok": False, "error": "Recipe not found"}), 404
+        new_val = 0 if int(row["is_favorite"] or 0) == 1 else 1
+        conn.execute(
+            "UPDATE recipes SET is_favorite = ? WHERE recipe_uid = ? AND telegram_id = ?",
+            (new_val, recipe_uid, user["telegram_id"]),
+        )
+        conn.commit()
+    return jsonify({"ok": True, "is_favorite": bool(new_val)})
 
 
 @app.route("/api/bootstrap", methods=["GET"])

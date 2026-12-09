@@ -4,26 +4,24 @@ import json
 import os
 import sqlite3
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qsl
 
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, request
 import telebot
 from telebot import types
 
 # ==============================================================================
-# Конфігурація ЇжLab (Bot + Mini App API)
+# Конфігурація ЇжLab (Bot + Mini App + API)
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 DB_PATH = os.getenv("DB_PATH", "/data/ijlab.db" if os.path.exists("/data") else "ijlab.db")
-MINI_APP_URL = os.getenv("MINI_APP_URL", "https://example.com/miniapp")
 
 # Тарифи Telegram Stars
 PRICE_30_DAYS_STARS = 150
 PRICE_365_DAYS_STARS = 1299
 
-SUPPORTED_LANGS = {"uk", "en", "ru"}
 DEFAULT_LANG = "uk"
 DEFAULT_CITY = "Запоріжжя"
 
@@ -114,7 +112,11 @@ def get_or_create_user(telegram_id: int, tg_first_name: str = "", tg_lang: Optio
                 row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
 
         data = dict(row)
-        display_name = (data.get("custom_name") or "").strip() or (data.get("tg_first_name") or "").strip() or f"User {telegram_id}"
+        display_name = (
+            (data.get("custom_name") or "").strip()
+            or (data.get("tg_first_name") or "").strip()
+            or f"User {telegram_id}"
+        )
         is_premium = int(data.get("premium_until") or 0) > now
         data["display_name"] = display_name
         data["is_premium"] = is_premium
@@ -159,7 +161,7 @@ def activate_premium(telegram_id: int, days: int, stars_amount: int, charge_id: 
 
 
 # ==============================================================================
-# Безпечна перевірка Telegram initData (без кешування між акаунтами)
+# Перевірка Telegram initData (строго за поточним запитом, без глобального кешу)
 # ==============================================================================
 def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: int = 86400) -> Optional[Dict[str, Any]]:
     if not init_data or not bot_token or bot_token == "YOUR_BOT_TOKEN_HERE":
@@ -195,19 +197,13 @@ def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: 
     if not isinstance(user_obj, dict) or "id" not in user_obj:
         return None
 
-    return {
-        "user": user_obj,
-        "auth_date": auth_date,
-        "query_id": parsed.get("query_id"),
-    }
+    return {"user": user_obj, "auth_date": auth_date}
 
 
 def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple]]:
-    """
-    Витягує користувача виключно з поточного запиту (X-Telegram-Init-Data або JSON initData).
-    Не використовує глобальний кеш сесії між запитами.
-    """
     init_data = request.headers.get("X-Telegram-Init-Data", "").strip()
+    if not init_data:
+        init_data = request.args.get("initData", "").strip() or request.args.get("init_data", "").strip()
     if not init_data and request.is_json:
         body = request.get_json(silent=True) or {}
         init_data = str(body.get("initData") or body.get("init_data") or "").strip()
@@ -225,7 +221,7 @@ def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple]]:
 
 
 # ==============================================================================
-# Локалізація та клавіатури бота
+# Клавіатури та тексти бота
 # ==============================================================================
 LANG_LABELS = {
     "uk": "Українська 🇺🇦",
@@ -303,40 +299,36 @@ def language_keyboard() -> types.InlineKeyboardMarkup:
 
 def format_profile_text(user: Dict[str, Any]) -> str:
     lang = user.get("lang", DEFAULT_LANG)
-    prem_text = (
-        f"Преміум (до {user['premium_until_iso']})"
-        if user.get("is_premium")
-        else "Базовий"
-    )
     if lang == "en":
-        prem_text = f"Premium (until {user['premium_until_iso']})" if user.get("is_premium") else "Basic"
+        prem = f"Premium (until {user['premium_until_iso']})" if user.get("is_premium") else "Basic"
         return (
             f"👤 <b>Profile</b>\n"
             f"ID: <code>{user['telegram_id']}</code>\n"
             f"Name: <b>{user['display_name']}</b>\n"
             f"City: <b>{user['city']}</b>\n"
             f"Language: <b>{LANG_LABELS.get(lang, 'English 🇬🇧')}</b>\n"
-            f"Plan: <b>{prem_text}</b>\n\n"
+            f"Plan: <b>{prem}</b>\n\n"
             f"Choose what you want to update:"
         )
     if lang == "ru":
-        prem_text = f"Премиум (до {user['premium_until_iso']})" if user.get("is_premium") else "Базовый"
+        prem = f"Премиум (до {user['premium_until_iso']})" if user.get("is_premium") else "Базовый"
         return (
             f"👤 <b>Профиль</b>\n"
             f"ID: <code>{user['telegram_id']}</code>\n"
             f"Имя: <b>{user['display_name']}</b>\n"
             f"Город: <b>{user['city']}</b>\n"
             f"Язык: <b>{LANG_LABELS.get(lang, 'Русский 🇷🇺')}</b>\n"
-            f"Тариф: <b>{prem_text}</b>\n\n"
+            f"Тариф: <b>{prem}</b>\n\n"
             f"Выберите, что хотите изменить:"
         )
+    prem = f"Преміум (до {user['premium_until_iso']})" if user.get("is_premium") else "Базовий"
     return (
         f"👤 <b>Профіль</b>\n"
         f"ID: <code>{user['telegram_id']}</code>\n"
         f"Ім'я: <b>{user['display_name']}</b>\n"
         f"Місто: <b>{user['city']}</b>\n"
         f"Мова: <b>{LANG_LABELS.get(lang, 'Українська 🇺🇦')}</b>\n"
-        f"Тариф: <b>{prem_text}</b>\n\n"
+        f"Тариф: <b>{prem}</b>\n\n"
         f"Оберіть, що саме бажаєте змінити:"
     )
 
@@ -418,7 +410,7 @@ def handle_profile_menu(message: types.Message) -> None:
 
 
 @bot.message_handler(func=lambda m: m.text in (
-    "💎 ЇжLab Преміум", "💎 ЇжLab Premium", "💎 ЇжLab Премиум"
+    "💎 ЇжLab Преміум", "💎 ЇжLab Premium"
 ))
 def handle_premium_menu(message: types.Message) -> None:
     user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
@@ -504,7 +496,7 @@ def send_stars_invoice(chat_id: int, telegram_id: int, days: int, stars_price: i
         title=title,
         description=desc,
         invoice_payload=payload,
-        provider_token="",  # Обов'язково порожній рядок для Telegram Stars
+        provider_token="",
         currency="XTR",
         prices=[types.LabeledPrice(label=label, amount=stars_price)],
     )
@@ -584,7 +576,6 @@ def handle_pending_input_or_text(message: types.Message) -> None:
         bot.send_message(message.chat.id, reply, reply_markup=main_menu_keyboard(lang))
         return
 
-    # Звичайний текст / посилання рецепта (демо-відповідь)
     bot.send_message(
         message.chat.id,
         f"🍳 Запит отримано ({user['display_name']}, {user['city']}).",
@@ -593,8 +584,187 @@ def handle_pending_input_or_text(message: types.Message) -> None:
 
 
 # ==============================================================================
-# REST API для Telegram Mini App (синхронізація мови, профілю та преміум)
+# Готовий фронтенд Mini App (без 'Cannot set properties of null') + API
 # ==============================================================================
+MINI_APP_HTML = """<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ЇжLab</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 0;
+      padding: 16px;
+      background: #f7f4ef;
+      color: #1f2328;
+    }
+    .card {
+      background: #ffffff;
+      border-radius: 14px;
+      padding: 16px;
+      margin-bottom: 12px;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.06);
+    }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+    input {
+      flex: 1;
+      min-width: 150px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid #d0d7de;
+      font-size: 15px;
+    }
+    button {
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: none;
+      background: #c85a32;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary { background: #eef1f4; color: #1f2328; }
+    .muted { color: #656d76; font-size: 13px; }
+    .err { color: #b42318; font-weight: 600; }
+    .ok { color: #067647; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2 id="app-title" style="margin:0 0 6px 0;">ЇжLab</h2>
+    <div id="status-msg" class="muted">Завантаження профілю...</div>
+  </div>
+
+  <div class="card" id="profile-card">
+    <div><strong>ID:</strong> <span id="u-id">—</span></div>
+    <div><strong>Ім'я / Name:</strong> <span id="u-name">—</span></div>
+    <div><strong>Місто / City:</strong> <span id="u-city">—</span></div>
+    <div><strong>Мова / Lang:</strong> <span id="u-lang">—</span></div>
+    <div><strong>Тариф / Plan:</strong> <span id="u-plan">—</span></div>
+
+    <div class="row">
+      <button class="secondary" onclick="setLang('uk')">🇺🇦 Українська</button>
+      <button class="secondary" onclick="setLang('en')">🇬🇧 English</button>
+      <button class="secondary" onclick="setLang('ru')">🇷🇺 Русский</button>
+    </div>
+
+    <div class="row">
+      <input id="input-name" type="text" placeholder="Нове ім'я / New name" />
+      <button onclick="saveProfile()">Зберегти ім'я</button>
+    </div>
+
+    <div class="row">
+      <input id="input-city" type="text" placeholder="Нове місто / New city" />
+      <button onclick="saveProfile()">Зберегти місто</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <button onclick="buyPlan(30)">⭐ 30 днів (150 Stars)</button>
+      <button onclick="buyPlan(365)">👑 1 рік (1299 Stars)</button>
+    </div>
+    <div class="row">
+      <button class="secondary" onclick="loadProfile()">🔄 Оновити дані акаунту</button>
+    </div>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    function setTextSafe(id, val) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = val;
+    }
+
+    function getInitData() {
+      return (tg && tg.initData) ? tg.initData : "";
+    }
+
+    function renderUser(u) {
+      setTextSafe("u-id", String(u.telegram_id ?? "—"));
+      setTextSafe("u-name", String(u.name ?? "—"));
+      setTextSafe("u-city", String(u.city ?? "—"));
+      setTextSafe("u-lang", String(u.lang ?? "uk").toUpperCase());
+      setTextSafe("u-plan", u.is_premium ? `Преміум (до ${u.premium_until_iso || ""})` : "Базовий");
+      setTextSafe("status-msg", "Синхронізовано з ботом");
+    }
+
+    async function apiFetch(path, method = "GET", payload = null) {
+      const initData = getInitData();
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Telegram-Init-Data": initData,
+      };
+      const opts = { method, headers, cache: "no-store" };
+      if (payload !== null) {
+        opts.body = JSON.stringify({ ...payload, initData });
+      }
+      const res = await fetch(path, opts);
+      return await res.json();
+    }
+
+    async function loadProfile() {
+      const initData = getInitData();
+      if (!initData) {
+        setTextSafe("status-msg", "Відкрийте Mini App усередині Telegram (відсутній initData).");
+        return;
+      }
+      const data = await apiFetch("/api/user/profile", "GET");
+      if (data && data.ok && data.user) {
+        renderUser(data.user);
+      } else {
+        setTextSafe("status-msg", (data && data.error) || "Помилка перевірки initData");
+      }
+    }
+
+    async function setLang(lang) {
+      const data = await apiFetch("/api/user/lang", "POST", { lang });
+      if (data && data.ok && data.user) renderUser(data.user);
+    }
+
+    async function saveProfile() {
+      const nameEl = document.getElementById("input-name");
+      const cityEl = document.getElementById("input-city");
+      const body = {};
+      if (nameEl && nameEl.value.trim()) body.name = nameEl.value.trim();
+      if (cityEl && cityEl.value.trim()) body.city = cityEl.value.trim();
+      const data = await apiFetch("/api/user/profile", "POST", body);
+      if (data && data.ok && data.user) {
+        if (nameEl) nameEl.value = "";
+        if (cityEl) cityEl.value = "";
+        renderUser(data.user);
+      }
+    }
+
+    async function buyPlan(days) {
+      const data = await apiFetch("/api/premium/invoice", "POST", { plan: String(days) });
+      if (data && data.ok) {
+        setTextSafe("status-msg", `Рахунок на ${data.stars} Stars надіслано в чат бота.`);
+      }
+    }
+
+    loadProfile();
+  </script>
+</body>
+</html>
+"""
+
+
+@app.route("/miniapp", methods=["GET"])
+@app.route("/webapp", methods=["GET"])
+@app.route("/", methods=["GET"])
+def serve_miniapp():
+    return Response(MINI_APP_HTML, mimetype="text/html; charset=utf-8")
+
+
 @app.route("/api/auth/telegram", methods=["POST"])
 @app.route("/api/user/profile", methods=["GET"])
 def api_get_profile():
@@ -642,7 +812,6 @@ def api_update_profile():
 
     updated = update_user_fields(user["telegram_id"], **updates)
 
-    # Оновлюємо клавіатуру бота при зміні мови
     if "lang" in updates:
         try:
             bot.send_message(
@@ -688,7 +857,4 @@ def api_create_premium_invoice():
 
 if __name__ == "__main__":
     init_db()
-    # Для продакшену (Railway) запускайте Flask через gunicorn / uvicorn
-    # та webhook або polling для бота:
-    # bot.infinity_polling(skip_pending=True)
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", "8080")), debug=False)

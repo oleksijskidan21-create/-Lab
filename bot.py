@@ -778,7 +778,30 @@ def generate_recipe_structured(prompt_text: str, lang: str = "uk") -> Dict[str, 
     if url_context:
         user_content += f"\n\nExtracted page/video context:\n{url_context}"
 
-    models_to_try = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+    models_to_try = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    try:
+        list_resp = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
+            timeout=10,
+        )
+        if list_resp.ok:
+            for item in list_resp.json().get("models", []):
+                methods = item.get("supportedGenerationMethods") or []
+                raw_name = (item.get("name") or "").replace("models/", "")
+                if (
+                    "generateContent" in methods
+                    and "flash" in raw_name
+                    and "2.0" not in raw_name
+                    and "1.5" not in raw_name
+                    and "image" not in raw_name
+                    and "audio" not in raw_name
+                    and "tts" not in raw_name
+                    and raw_name not in models_to_try
+                ):
+                    models_to_try.append(raw_name)
+    except Exception:
+        pass
+
     last_error = "Gemini API request failed"
 
     for model_name in models_to_try:

@@ -3,12 +3,13 @@ import hmac
 import json
 import os
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qsl, quote
 
-from flask import Flask, Response, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request
 import telebot
 from telebot import types
 
@@ -17,9 +18,7 @@ from telebot import types
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 DB_PATH = os.getenv("DB_PATH", "/data/ijlab.db" if os.path.exists("/data") else "ijlab.db")
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Тарифи Telegram Stars
 PRICE_30_DAYS_STARS = 150
 PRICE_365_DAYS_STARS = 1299
 
@@ -106,7 +105,7 @@ def init_db() -> None:
 def normalize_lang(raw_lang: Optional[str]) -> str:
     if not raw_lang:
         return DEFAULT_LANG
-    low = raw_lang.strip().lower()
+    low = str(raw_lang).strip().lower()
     if low in ("ua", "uk", "uk-ua", "українська"):
         return "uk"
     if low in ("en", "en-us", "en-gb", "english"):
@@ -201,7 +200,7 @@ def activate_premium(telegram_id: int, days: int, stars_amount: int, charge_id: 
 
 
 # ==============================================================================
-# Перевірка Telegram initData (без глобального кешу, з підтримкою user_id fallback)
+# Перевірка Telegram initData (без глобального кешу між профілями)
 # ==============================================================================
 def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: int = 86400) -> Optional[Dict[str, Any]]:
     if not init_data or not bot_token or bot_token == "YOUR_BOT_TOKEN_HERE":
@@ -267,7 +266,7 @@ def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple]]:
         except (TypeError, ValueError):
             pass
 
-    return None, (jsonify({"ok": False, "error": "Invalid or expired Telegram initData"}), 401)
+    return None, (jsonify({"ok": False, "error": "Відкрийте Mini App через Telegram"}), 401)
 
 
 # ==============================================================================
@@ -290,7 +289,7 @@ def main_menu_keyboard(lang: str) -> types.ReplyKeyboardMarkup:
     elif lang == "ru":
         kb.row("⭐ Избранные рецепты", "📁 Коллекции")
         kb.row("🍟 Мои аэрогрили", "👤 Профиль / Имя / Город")
-        kb.row("💎 ЇжLab Premium", "🌐 Язык / Language")
+        kb.row("💎 ЇжLab Премиум", "🌐 Язык / Language")
         kb.row("ℹ️ Помощь")
     else:
         kb.row("⭐ Улюблені рецепти", "📁 Колекції")
@@ -332,8 +331,8 @@ def premium_keyboard(lang: str) -> types.InlineKeyboardMarkup:
         kb.row(types.InlineKeyboardButton(f"⭐ 30 дней ({PRICE_30_DAYS_STARS} Stars)", callback_data="buy_prem_30"))
         kb.row(types.InlineKeyboardButton(f"👑 1 год / 365 дней ({PRICE_365_DAYS_STARS} Stars)", callback_data="buy_prem_365"))
     else:
-        kb.row(types.InlineKeyboardButton(f"⭐ Оформити на 30 днів ({PRICE_30_DAYS_STARS} Stars)", callback_data="buy_prem_30"))
-        kb.row(types.InlineKeyboardButton(f"👑 Оформити на 1 рік / 365 днів ({PRICE_365_DAYS_STARS} Stars)", callback_data="buy_prem_365"))
+        kb.row(types.InlineKeyboardButton(f"⭐ 30 днів ({PRICE_30_DAYS_STARS} Stars)", callback_data="buy_prem_30"))
+        kb.row(types.InlineKeyboardButton(f"👑 1 рік / 365 днів ({PRICE_365_DAYS_STARS} Stars)", callback_data="buy_prem_365"))
     return kb
 
 
@@ -358,7 +357,7 @@ def format_profile_text(user: Dict[str, Any]) -> str:
             f"City: <b>{user['city']}</b>\n"
             f"Language: <b>{LANG_LABELS.get(lang, 'English 🇬🇧')}</b>\n"
             f"Plan: <b>{prem}</b>\n\n"
-            f"Choose what you want to update:"
+            f"Choose what you want to change:"
         )
     if lang == "ru":
         prem = f"Премиум (до {user['premium_until_iso']})" if user.get("is_premium") else "Базовый"
@@ -379,7 +378,7 @@ def format_profile_text(user: Dict[str, Any]) -> str:
         f"Місто: <b>{user['city']}</b>\n"
         f"Мова: <b>{LANG_LABELS.get(lang, 'Українська 🇺🇦')}</b>\n"
         f"Тариф: <b>{prem}</b>\n\n"
-        f"Оберіть, що саме бажаєте змінити:"
+        f"Оберіть, що хочете змінити:"
     )
 
 
@@ -387,39 +386,30 @@ def format_premium_text(user: Dict[str, Any]) -> str:
     lang = user.get("lang", DEFAULT_LANG)
     if lang == "en":
         return (
-            f"💎 <b>ЇжLab Premium — maximum for your kitchen!</b> 🚀\n\n"
-            f"✨ <b>Benefits:</b>\n"
-            f"• ♾️ Unlimited recipes without the 10/week limit.\n"
-            f"• 🍟 Air fryer profiles (Tefal, Philips, Cosori) & 1-click adaptation.\n"
-            f"• 📁 Unlimited collections & smart grocery lists for your city.\n"
-            f"• 🔄 Instant sync between bot and Mini App.\n"
-            f"• 🔒 Bound to your Telegram ID <code>{user['telegram_id']}</code>.\n\n"
-            f"💳 <b>Plans in Telegram Stars:</b>\n"
+            f"💎 <b>ЇжLab Premium</b> 🚀\n\n"
+            f"• ♾️ Unlimited recipes\n"
+            f"• 🍟 Air fryer profiles & adaptation\n"
+            f"• 🛒 Smart grocery lists for your city\n"
+            f"• 🔄 Sync between bot & Mini App\n\n"
             f"• 30 days — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
             f"• 1 year (365 days) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
         )
     if lang == "ru":
         return (
-            f"💎 <b>ЇжLab Премиум — максимум возможностей для вашей кухни!</b> 🚀\n\n"
-            f"✨ <b>Преимущества:</b>\n"
-            f"• ♾️ Безлимитные рецепты без лимита 10 в неделю.\n"
-            f"• 🍟 Профили аэрогрилей (Tefal, Philips, Cosori) и адаптация в 1 клик.\n"
-            f"• 📁 Неограниченные коллекции и списки покупок под ваш город.\n"
-            f"• 🔄 Мгновенная синхронизация между ботом и Mini App.\n"
-            f"• 🔒 Привязка к вашему Telegram ID <code>{user['telegram_id']}</code>.\n\n"
-            f"💳 <b>Тарифы в Telegram Stars:</b>\n"
+            f"💎 <b>ЇжLab Премиум</b> 🚀\n\n"
+            f"• ♾️ Безлимитные рецепты\n"
+            f"• 🍟 Профили аэрогрилей и адаптация\n"
+            f"• 🛒 Списки покупок под ваш город\n"
+            f"• 🔄 Синхронизация бота и Mini App\n\n"
             f"• 30 дней — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
             f"• 1 год (365 дней) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
         )
     return (
-        f"💎 <b>ЇжLab Преміум — максимум можливостей для вашої кухні!</b> 🚀\n\n"
-        f"✨ <b>Усі переваги Преміум-підписки:</b>\n"
-        f"• ♾️ Безлімітні рецепти: жодних обмежень у 10 рецептів на тиждень.\n"
-        f"• 🍟 Профілі аерогрилів (Tefal, Philips, Cosori) та адаптація в один клік.\n"
-        f"• 📁 Необмежені колекції та списки покупок під ваше місто.\n"
-        f"• 🔄 Миттєва синхронізація між ботом і Mini App.\n"
-        f"• 🔒 Персональна прив'язка до вашого Telegram ID <code>{user['telegram_id']}</code>.\n\n"
-        f"💳 <b>Вартість у Telegram Stars:</b>\n"
+        f"💎 <b>ЇжLab Преміум</b> 🚀\n\n"
+        f"• ♾️ Безлімітні рецепти\n"
+        f"• 🍟 Профілі аерогрилів та адаптація\n"
+        f"• 🛒 Списки покупок під ваше місто\n"
+        f"• 🔄 Синхронізація бота та Mini App\n\n"
         f"• 30 днів — <b>{PRICE_30_DAYS_STARS} Stars</b>\n"
         f"• 1 рік (365 днів) — <b>{PRICE_365_DAYS_STARS} Stars</b>"
     )
@@ -438,9 +428,9 @@ def handle_start(message: types.Message) -> None:
     update_user_fields(user["telegram_id"], pending_action=None)
     lang = user["lang"]
     text = {
-        "en": f"Welcome back to <b>ЇжLab</b>, {user['display_name']}! 🍳",
-        "ru": f"С возвращением в <b>ЇжLab</b>, {user['display_name']}! 🍳",
-        "uk": f"З поверненням до <b>ЇжLab</b>, {user['display_name']}! 🍳",
+        "en": f"Welcome to <b>ЇжLab</b>, {user['display_name']}! 🍳",
+        "ru": f"Добро пожаловать в <b>ЇжLab</b>, {user['display_name']}! 🍳",
+        "uk": f"Вітаємо у <b>ЇжLab</b>, {user['display_name']}! 🍳",
     }[lang]
     bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang))
 
@@ -497,9 +487,9 @@ def handle_profile_callbacks(call: types.CallbackQuery) -> None:
     if call.data == "edit_name":
         update_user_fields(user["telegram_id"], pending_action="awaiting_name")
         msg = {
-            "en": "✍️ Send your new <b>Name</b> (up to 60 characters):",
-            "ru": "✍️ Отправьте новое <b>Имя</b> (до 60 символов):",
-            "uk": "✍️ Надішліть нове <b>Ім'я</b> (до 60 символів):",
+            "en": "✍️ Send your new <b>Name</b>:",
+            "ru": "✍️ Отправьте новое <b>Имя</b>:",
+            "uk": "✍️ Надішліть нове <b>Ім'я</b>:",
         }[lang]
     else:
         update_user_fields(user["telegram_id"], pending_action="awaiting_city")
@@ -634,8 +624,254 @@ def handle_pending_input_or_text(message: types.Message) -> None:
 
 
 # ==============================================================================
-# Роздача HTML Mini App (із зовнішнього файлу без кешування старого HTML)
+# Вбудований стабільний Mini App HTML + API (без 'Cannot set properties of null')
 # ==============================================================================
+MINI_APP_HTML = """<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>ЇжLab</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f6f2ec;
+      color: #1c2026;
+    }
+    .top-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { font-size: 20px; font-weight: 800; }
+    .lang-group { display: flex; gap: 6px; }
+    .card {
+      background: #ffffff;
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 12px;
+      border: 1px solid #e6e0d6;
+    }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+    .col { flex: 1; min-width: 140px; }
+    label { display: block; font-size: 12px; color: #5b6370; margin-bottom: 4px; font-weight: 600; }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid #cfd6df;
+      font-size: 14px;
+      background: #fff;
+      color: #1c2026;
+    }
+    button {
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: none;
+      background: #c85a32;
+      color: #fff;
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button.sec { background: #eceff3; color: #1c2026; }
+    button.active-lang { background: #1c2026; color: #fff; }
+    .info-line { margin: 5px 0; font-size: 14px; }
+    .status-box { font-size: 13px; color: #4b5563; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <div class="top-bar">
+    <div class="brand">🥙 ЇжLab</div>
+    <div class="lang-group">
+      <button id="btn-lang-uk" class="sec" onclick="changeLang('uk')">🇺🇦 UA</button>
+      <button id="btn-lang-en" class="sec" onclick="changeLang('en')">🇬🇧 EN</button>
+      <button id="btn-lang-ru" class="sec" onclick="changeLang('ru')">🇷🇺 RU</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div id="status-text" class="status-box">Завантаження даних акаунту...</div>
+    <div class="info-line"><strong>ID:</strong> <span id="val-id">—</span></div>
+    <div class="info-line"><strong>Ім'я / Name:</strong> <span id="val-name">—</span></div>
+    <div class="info-line"><strong>Місто / City:</strong> <span id="val-city">—</span></div>
+    <div class="info-line"><strong>Мова / Lang:</strong> <span id="val-lang">—</span></div>
+    <div class="info-line"><strong>Тариф / Plan:</strong> <span id="val-plan">—</span></div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div class="col">
+        <label for="inp-name">Змінити ім'я / Change Name</label>
+        <input id="inp-name" type="text" placeholder="Нове ім'я" />
+      </div>
+      <div class="col">
+        <label for="inp-city">Змінити місто / Change City</label>
+        <input id="inp-city" type="text" placeholder="Нове місто" />
+      </div>
+    </div>
+    <div class="row">
+      <button onclick="saveProfile()">💾 Зберегти ім'я та місто</button>
+      <button class="sec" onclick="refreshAccount()">🔄 Оновити дані акаунту</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:700; margin-bottom:6px;">💎 ЇжLab Преміум (Telegram Stars)</div>
+    <div class="row">
+      <button class="sec" onclick="requestInvoice('30')">⭐ 30 днів — 150 Stars</button>
+      <button onclick="requestInvoice('365')">👑 1 рік (365 днів) — 1299 Stars</button>
+    </div>
+  </div>
+
+  <script>
+    const tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    function setTxt(id, txt) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = String(txt ?? "");
+    }
+
+    function getInitData() {
+      return (tg && tg.initData) ? String(tg.initData) : "";
+    }
+
+    function getUnsafeUserId() {
+      if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
+        return Number(tg.initDataUnsafe.user.id);
+      }
+      return 0;
+    }
+
+    function markActiveLang(lang) {
+      const code = (lang || "uk").toLowerCase();
+      ["uk", "en", "ru"].forEach(l => {
+        const b = document.getElementById("btn-lang-" + l);
+        if (b) {
+          b.classList.toggle("active-lang", l === code);
+          b.classList.toggle("sec", l !== code);
+        }
+      });
+    }
+
+    function renderProfile(user) {
+      if (!user) return;
+      setTxt("val-id", user.telegram_id ?? "—");
+      setTxt("val-name", user.name ?? "—");
+      setTxt("val-city", user.city ?? "—");
+      setTxt("val-lang", (user.lang || "uk").toUpperCase());
+      setTxt("val-plan", user.is_premium ? `Преміум (до ${user.premium_until_iso || ""})` : "Базовий");
+      markActiveLang(user.lang || "uk");
+
+      const nameInp = document.getElementById("inp-name");
+      const cityInp = document.getElementById("inp-city");
+      if (nameInp && !nameInp.value) nameInp.value = user.custom_name || user.name || "";
+      if (cityInp && !cityInp.value) cityInp.value = user.city || "";
+      setTxt("status-text", "✅ Синхронізовано з ботом");
+    }
+
+    async function callApi(url, method, payload) {
+      const initData = getInitData();
+      const uid = getUnsafeUserId();
+      const headers = { "Content-Type": "application/json" };
+      if (initData) headers["X-Telegram-Init-Data"] = initData;
+
+      let fullUrl = url;
+      if (method === "GET") {
+        const q = [];
+        if (initData) q.push("initData=" + encodeURIComponent(initData));
+        if (uid) q.push("user_id=" + encodeURIComponent(String(uid)));
+        if (q.length) fullUrl += (url.includes("?") ? "&" : "?") + q.join("&");
+      }
+
+      const opts = { method, headers, cache: "no-store" };
+      if (method !== "GET") {
+        opts.body = JSON.stringify({
+          ...(payload || {}),
+          initData,
+          user_id: uid || undefined
+        });
+      }
+
+      const resp = await fetch(fullUrl, opts);
+      return await resp.json();
+    }
+
+    async function refreshAccount() {
+      setTxt("status-text", "Оновлення даних...");
+      try {
+        const data = await callApi("/api/user/profile", "GET", null);
+        if (data && data.ok && data.user) {
+          renderProfile(data.user);
+        } else {
+          setTxt("status-text", (data && data.error) || "Не вдалося завантажити профіль");
+        }
+      } catch (e) {
+        setTxt("status-text", "Помилка мережі при завантаженні профілю");
+      }
+    }
+
+    async function saveProfile() {
+      const nameEl = document.getElementById("inp-name");
+      const cityEl = document.getElementById("inp-city");
+      const payload = {};
+      if (nameEl && nameEl.value.trim()) payload.name = nameEl.value.trim();
+      if (cityEl && cityEl.value.trim()) payload.city = cityEl.value.trim();
+      try {
+        const data = await callApi("/api/user/profile", "POST", payload);
+        if (data && data.ok && data.user) {
+          renderProfile(data.user);
+          setTxt("status-text", "✅ Профіль збережено");
+        } else {
+          setTxt("status-text", (data && data.error) || "Помилка збереження");
+        }
+      } catch (e) {
+        setTxt("status-text", "Помилка мережі при збереженні");
+      }
+    }
+
+    async function changeLang(lang) {
+      markActiveLang(lang);
+      try {
+        const data = await callApi("/api/user/lang", "POST", { lang });
+        if (data && data.ok && data.user) {
+          renderProfile(data.user);
+          setTxt("status-text", `✅ Мову змінено на ${lang.toUpperCase()} та синхронізовано`);
+        }
+      } catch (e) {
+        setTxt("status-text", "Помилка зміни мови");
+      }
+    }
+
+    async function requestInvoice(planDays) {
+      try {
+        const data = await callApi("/api/premium/invoice", "POST", { plan: planDays });
+        if (data && data.ok) {
+          setTxt("status-text", `💳 Рахунок на ${data.stars} Stars надіслано у чат із ботом`);
+        }
+      } catch (e) {
+        setTxt("status-text", "Помилка створення рахунку");
+      }
+    }
+
+    refreshAccount();
+  </script>
+</body>
+</html>
+"""
+
+
 @app.after_request
 def add_no_cache_headers(resp: Response) -> Response:
     if resp.mimetype == "text/html":
@@ -649,11 +885,7 @@ def add_no_cache_headers(resp: Response) -> Response:
 @app.route("/webapp", methods=["GET"])
 @app.route("/", methods=["GET"])
 def serve_miniapp():
-    for candidate in ("webapp_index_2_2.html", "webapp_index_2.html", "index.html"):
-        full_path = os.path.join(BASE_DIR, candidate)
-        if os.path.exists(full_path):
-            return send_from_directory(BASE_DIR, candidate, mimetype="text/html; charset=utf-8")
-    return Response("<h1>webapp_index_2_2.html not found</h1>", status=404, mimetype="text/html; charset=utf-8")
+    return Response(MINI_APP_HTML, mimetype="text/html; charset=utf-8")
 
 
 @app.route("/api/bootstrap", methods=["GET"])
@@ -661,33 +893,15 @@ def api_bootstrap():
     user, err = extract_authed_user()
     if err:
         return err
-    uid = user["telegram_id"]
-    with get_conn() as conn:
-        afs = [dict(r) for r in conn.execute("SELECT id, model FROM airfryers WHERE telegram_id = ?", (uid,)).fetchall()]
-        cols = [dict(r) for r in conn.execute("SELECT id, name FROM collections WHERE telegram_id = ?", (uid,)).fetchall()]
-        favs_raw = conn.execute("SELECT id, collection_id, title, url, data_json FROM favorites WHERE telegram_id = ?", (uid,)).fetchall()
-        favs = []
-        for r in favs_raw:
-            d = dict(r)
-            try:
-                d["data"] = json.loads(d.pop("data_json") or "{}")
-            except Exception:
-                d["data"] = {}
-            favs.append(d)
-
     return jsonify({
         "ok": True,
         "is_premium": user["is_premium"],
         "lang": user["lang"],
-        "weekly_used": user.get("weekly_recipes_used", 0),
         "profile": {
             "name": user["display_name"],
             "city": user["city"],
             "lang": user["lang"],
         },
-        "airfryers": afs,
-        "collections": cols,
-        "favorites": favs,
         "city_stores": build_city_stores(user["city"]),
     })
 
@@ -789,6 +1003,19 @@ def api_create_premium_invoice():
     return jsonify({"ok": True, "days": days, "stars": stars, "sent_to_chat": True})
 
 
+def start_bot_polling() -> None:
+    if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+        return
+    try:
+        bot.remove_webhook()
+    except Exception:
+        pass
+    bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
+
+
+init_db()
+threading.Thread(target=start_bot_polling, daemon=True).start()
+
+
 if __name__ == "__main__":
-    init_db()
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", "8080")), debug=False)

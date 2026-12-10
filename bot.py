@@ -1182,7 +1182,7 @@ def adapt_recipe_for_airfryer(recipe: Dict[str, Any], af: Optional[Dict[str, Any
     )
     env_model = (os.getenv("GEMINI_MODEL") or "").strip()
     models_to_try = [env_model] if env_model else []
-    for fallback_m in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
+    for fallback_m in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"):
         if fallback_m not in models_to_try:
             models_to_try.append(fallback_m)
     last_err = "Airfryer adaptation failed"
@@ -1195,7 +1195,7 @@ def adapt_recipe_for_airfryer(recipe: Dict[str, Any], af: Optional[Dict[str, Any
                     "contents": [{"parts": [{"text": sys_prompt}]}],
                     "generationConfig": {
                         "temperature": 0.3,
-                        "thinkingConfig": {"thinkingBudget": 0},
+                        **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
                     },
                 },
                 timeout=20,
@@ -1271,7 +1271,7 @@ def generate_recipe_structured(
 
     env_model = (os.getenv("GEMINI_MODEL") or "").strip()
     models_to_try = [env_model] if env_model else []
-    for fallback_m in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
+    for fallback_m in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"):
         if fallback_m not in models_to_try:
             models_to_try.append(fallback_m)
 
@@ -1287,7 +1287,7 @@ def generate_recipe_structured(
                 "generationConfig": {
                     "responseMimeType": "application/json",
                     "temperature": 0.4,
-                    "thinkingConfig": {"thinkingBudget": 0},
+                    **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
                 },
             }
             resp = requests.post(endpoint, json=payload, timeout=30)
@@ -1332,6 +1332,70 @@ def generate_recipe_structured(
             return parsed
         except Exception as exc:
             last_error = str(exc)
+
+    if "404" in last_error:
+        try:
+            list_resp = requests.get(
+                f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
+                timeout=8,
+            )
+            if list_resp.ok:
+                dyn_models = []
+                for item in list_resp.json().get("models", []):
+                    methods = item.get("supportedGenerationMethods") or []
+                    raw_name = (item.get("name") or "").replace("models/", "")
+                    if (
+                        "generateContent" in methods
+                        and "flash" in raw_name
+                        and "image" not in raw_name
+                        and "audio" not in raw_name
+                        and "tts" not in raw_name
+                        and raw_name not in models_to_try
+                    ):
+                        dyn_models.append(raw_name)
+                dyn_models.sort(reverse=True)
+                for model_name in dyn_models[:4]:
+                    try:
+                        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+                        payload = {
+                            "contents": [{"parts": [{"text": f"{sys_prompt}\n\n{user_content}"}]}],
+                            "generationConfig": {
+                                "responseMimeType": "application/json",
+                                "temperature": 0.4,
+                            },
+                        }
+                        resp = requests.post(endpoint, json=payload, timeout=30)
+                        if not resp.ok:
+                            last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
+                            continue
+                        candidates = resp.json().get("candidates") or []
+                        if not candidates:
+                            continue
+                        raw_text = candidates[0]["content"]["parts"][0]["text"]
+                        parsed = json.loads(_clean_json_text(raw_text))
+                        if parsed.get("title") and parsed.get("ingredients"):
+                            parsed["source_url"] = source_url
+                            try:
+                                parsed["servings"] = max(1, int(float(parsed.get("servings") or 2)))
+                            except (TypeError, ValueError):
+                                parsed["servings"] = 2
+                            if not isinstance(parsed.get("steps"), list):
+                                parsed["steps"] = [str(parsed.get("steps"))] if parsed.get("steps") else []
+                            if not isinstance(parsed.get("airfryer_steps"), list):
+                                parsed["airfryer_steps"] = []
+                            norm_ings = []
+                            for item in parsed.get("ingredients", []):
+                                if isinstance(item, dict) and item.get("name"):
+                                    norm_ings.append({"name": str(item.get("name", "")).strip(), "amount": str(item.get("amount", "")).strip()})
+                                elif isinstance(item, str) and item.strip():
+                                    norm_ings.append({"name": item.strip(), "amount": ""})
+                            if norm_ings:
+                                parsed["ingredients"] = norm_ings
+                                return parsed
+                    except Exception as exc2:
+                        last_error = str(exc2)
+        except Exception:
+            pass
 
     raise RuntimeError(f"GEMINI_ERROR: {last_error}")
 

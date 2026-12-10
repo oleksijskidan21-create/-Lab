@@ -32,11 +32,24 @@ GEMINI_API_KEY = (
 ).strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_PATH = os.getenv("DB_PATH", "/data/ijlab.db" if os.path.exists("/data") else "ijlab.db")
+
+
+def _extract_id_from_token(raw_item: str) -> Optional[int]:
+    part = (raw_item or "").strip()
+    if not part:
+        return None
+    if ":" in part:
+        part = part.split(":", 1)[0].strip()
+    if part.isdigit():
+        return int(part)
+    return None
+
+
 ADMIN_IDS = set()
 for raw_id in (os.getenv("ADMIN_ID", "") + "," + os.getenv("PREMIUM_RESTORE_IDS", "")).split(","):
-    clean_id = raw_id.strip()
-    if clean_id.isdigit():
-        ADMIN_IDS.add(int(clean_id))
+    parsed_uid = _extract_id_from_token(raw_id)
+    if parsed_uid is not None:
+        ADMIN_IDS.add(parsed_uid)
 
 PRICE_30_DAYS_STARS = 150
 PRICE_365_DAYS_STARS = 1299
@@ -111,6 +124,34 @@ def is_ukraine_city(city: str) -> bool:
         if len(marker) >= 4 and marker in clean:
             return True
     return False
+
+
+def parse_premium_duration_seconds(spec: str) -> Optional[int]:
+    """
+    Розбирає тривалість підписки у форматах:
+    - 1d, 7d, 30d, 365d (дні)
+    - 1h, 24h (години)
+    - 1w (тижні), 1m (місяці по 30 днів), 1y (роки по 365 днів)
+    - або просто число (трактується як дні)
+    """
+    clean = (spec or "").strip().lower()
+    if not clean:
+        return None
+    if clean.isdigit():
+        return int(clean) * 86400
+    m = re.fullmatch(r"(\d+)\s*([hdwmy])", clean)
+    if not m:
+        return None
+    val = int(m.group(1))
+    unit = m.group(2)
+    multipliers = {
+        "h": 3600,
+        "d": 86400,
+        "w": 7 * 86400,
+        "m": 30 * 86400,
+        "y": 365 * 86400,
+    }
+    return val * multipliers[unit]
 
 
 # ==============================================================================
@@ -273,6 +314,95 @@ def _migrate_legacy_airfryers_from_table(conn: sqlite3.Connection, legacy_table:
             )
 
 
+def _apply_premium_restore_ids_in_conn(conn: sqlite3.Connection, now: int) -> None:
+    """
+    Читає PREMIUM_RESTORE_IDS у форматі 'id:1d,id:7d,id:30d,id:365d'.
+    Прив'язує підписку виключно до вказаного telegram_id у БД (/data) та зберігає
+    факт видачі в premium_restore_grants, щоб при звичайному рестарті контейнера
+    термін не зсувався зайвий раз, але якщо база втрачена або для цього ID немає
+    активної підписки — відновлювався автоматично.
+    """
+    raw = (os.getenv("PREMIUM_RESTORE_IDS") or "").strip()
+    if not raw:
+        return
+
+    for chunk in raw.split(","):
+        item = chunk.strip()
+        if not item or ":" not in item:
+            continue
+        uid_part, dur_part = item.split(":", 1)
+        uid_str = uid_part.strip()
+        dur_clean = dur_part.strip().lower()
+        if not uid_str.isdigit():
+            continue
+        uid = int(uid_str)
+        duration_sec = parse_premium_duration_seconds(dur_clean)
+        if not duration_sec or duration_sec <= 0:
+            continue
+
+        grant_key = f"{uid}:{dur_clean}"
+        grant_row = conn.execute(
+            "SELECT granted_until FROM premium_restore_grants WHERE grant_key = ?",
+            (grant_key,),
+        ).fetchone()
+
+        user_row = conn.execute(
+            "SELECT premium_until FROM users WHERE telegram_id = ?",
+            (uid,),
+        ).fetchone()
+        current_until = int(user_row["premium_until"] or 0) if user_row else 0
+
+        if grant_row and int(grant_row["granted_until"] or 0) > now:
+            target_until = int(grant_row["granted_until"])
+            if current_until < target_until:
+                if user_row:
+                    conn.execute(
+                        "UPDATE users SET premium_until = ?, updated_at = ? WHERE telegram_id = ?",
+                        (target_until, now, uid),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO users (
+                            telegram_id, tg_first_name, custom_name, city, lang,
+                            premium_until, weekly_recipes_used, week_start, updated_at
+                        ) VALUES (?, '', '', ?, ?, ?, 0, ?, ?)
+                        """,
+                        (uid, DEFAULT_CITY, DEFAULT_LANG, target_until, now, now),
+                    )
+            continue
+
+        base_ts = max(now, current_until)
+        new_until = base_ts + duration_sec
+        if user_row:
+            conn.execute(
+                "UPDATE users SET premium_until = ?, updated_at = ? WHERE telegram_id = ?",
+                (new_until, now, uid),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO users (
+                    telegram_id, tg_first_name, custom_name, city, lang,
+                    premium_until, weekly_recipes_used, week_start, updated_at
+                ) VALUES (?, '', '', ?, ?, ?, 0, ?, ?)
+                """,
+                (uid, DEFAULT_CITY, DEFAULT_LANG, new_until, now, now),
+            )
+
+        conn.execute(
+            """
+            INSERT INTO premium_restore_grants (grant_key, telegram_id, duration_spec, granted_until, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(grant_key) DO UPDATE SET
+                granted_until = excluded.granted_until,
+                updated_at = excluded.updated_at
+            """,
+            (grant_key, uid, dur_clean, new_until, now),
+        )
+        print(f"[PREMIUM_RESTORE] user_id={uid} spec={dur_clean} until={new_until}")
+
+
 def init_db() -> None:
     with get_conn() as conn:
         user_cols = _get_table_columns(conn, "users")
@@ -354,6 +484,18 @@ def init_db() -> None:
             for col_name, col_def in needed_u.items():
                 if col_name not in existing_u:
                     conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS premium_restore_grants (
+                grant_key TEXT PRIMARY KEY,
+                telegram_id INTEGER NOT NULL,
+                duration_spec TEXT NOT NULL,
+                granted_until INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
 
         now = int(time.time())
         nine_years_ahead = now + 9 * 365 * 86400
@@ -450,6 +592,8 @@ def init_db() -> None:
             )
             """
         )
+
+        _apply_premium_restore_ids_in_conn(conn, now)
         conn.commit()
 
 
@@ -494,10 +638,6 @@ def _format_reset_countdown(seconds_left: int, lang: str) -> str:
 
 
 def get_user_weekly_quota(user: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Повертає актуальний стан тижневого лічильника генерацій (7 днів).
-    Якщо 7 днів від week_start вже минули — автоматично обнуляє лічильник.
-    """
     now = int(time.time())
     tg_id = int(user["telegram_id"])
     lang = normalize_lang(user.get("lang"))
@@ -550,10 +690,6 @@ def get_user_weekly_quota(user: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def consume_weekly_generation(user: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
-    """
-    Перевіряє доступність генерації та списує 1 одиницю (для Базового тарифу).
-    Повертає (allowed, quota_dict).
-    """
     quota = get_user_weekly_quota(user)
     if quota["is_premium"]:
         return True, quota
@@ -743,21 +879,17 @@ def get_or_create_user(telegram_id: int, tg_first_name: str = "", tg_lang: Optio
             or (data.get("tg_first_name") or "").strip()
             or f"User {telegram_id}"
         )
-        is_admin = telegram_id in ADMIN_IDS
         prem_until = int(data.get("premium_until") or 0)
-        is_premium = is_admin or (prem_until > now)
+        is_premium = prem_until > now
 
-        forever_label = {"en": "Forever", "ru": "Навсегда", "uk": "Назавжди"}[lang]
         plan_prem_label = {"en": "Premium", "ru": "Премиум", "uk": "Преміум"}[lang]
         plan_basic_label = {"en": "Basic", "ru": "Базовый", "uk": "Базовий"}[lang]
 
         data["display_name"] = display_name
-        data["is_admin"] = is_admin
+        data["is_admin"] = telegram_id in ADMIN_IDS
         data["is_premium"] = is_premium
         data["plan_label"] = plan_prem_label if is_premium else plan_basic_label
-        if is_admin:
-            data["premium_until_iso"] = forever_label
-        elif prem_until > now:
+        if prem_until > now:
             data["premium_until_iso"] = datetime.fromtimestamp(prem_until, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         else:
             data["premium_until_iso"] = None
@@ -798,10 +930,10 @@ def activate_premium(telegram_id: int, days: int, stars_amount: int, charge_id: 
 def user_has_premium(user: Dict[str, Any]) -> bool:
     if not user:
         return False
-    if user.get("is_admin") or user.get("is_premium"):
-        return True
     now = int(time.time())
-    return int(user.get("premium_until") or 0) > now
+    if int(user.get("premium_until") or 0) > now:
+        return True
+    return bool(user.get("is_premium"))
 
 
 def format_premium_required_msg(lang: str, feature_name: str = "") -> str:
@@ -1207,7 +1339,7 @@ CULINARY_FACTS = {
         "Тверді трави (розмарин, чебрець) додають на початку готування, а ніжні (базилік, кінзу, петрушку, кріп) — перед подачею.",
     ],
     "ru": [
-        "Соль в воде для пасты повышает температуру кипіння лишь на доли градуса — её добавляют в первую очередь ради вкуса самой пасты и соуса.",
+        "Соль в воде для пасты повышает температуру кипения лишь на доли градуса — её добавляют в первую очередь ради вкуса самой пасты и соуса.",
         "Крахмал из воды, в которой варились макароны, работает как природный эмульгатор и помогает соусу равномерно обволакивать блюдо.",
         "Перед обжаркой мясо или рыбу лучше обсушить бумажным полотенцем: влага охлаждает поверхность и мешает образованию румяной корочки (реакции Майяра).",
         "В аэрогриле горячий воздух циркулирует намного интенсивнее, чем в духовке, поэтому температуру обычно снижают на 10–15 °C.",
@@ -1988,6 +2120,19 @@ def handle_grant_prem(message: types.Message) -> None:
     bot.send_message(
         message.chat.id,
         f"✅ Преміум на {days} дн. активовано для <code>{target_id}</code> ({updated['premium_until_iso']}).",
+    )
+
+
+@bot.message_handler(commands=["prem_status"])
+def handle_prem_status(message: types.Message) -> None:
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = (message.text or "").split()
+    target_id = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else message.from_user.id
+    target_user = get_or_create_user(target_id)
+    bot.send_message(
+        message.chat.id,
+        f"🔎 ID <code>{target_id}</code>: тариф <b>{target_user['plan_label']}</b>, активно: <b>{target_user['is_premium']}</b>, до: <b>{target_user['premium_until_iso'] or '—'}</b>",
     )
 
 
@@ -2850,7 +2995,6 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         bot.send_message(message.chat.id, txt, reply_markup=kb)
         return
 
-    # Перевірка тижневого ліміту генерацій перед запуском Gemini
     allowed, quota_info = consume_weekly_generation(user)
     if not allowed:
         bot.send_message(
@@ -2871,7 +3015,6 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
     try:
         recipe = generate_recipe_structured(text_val, lang=lang, active_af=get_active_airfryer(user["telegram_id"]))
     except Exception as exc:
-        # Повертаємо 1 генерацію у лічильник, якщо API впав
         if not quota_info.get("is_premium"):
             update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
         bot.send_message(message.chat.id, format_generation_error(exc, lang))
@@ -3381,7 +3524,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
     let lastAirfryers = [];
     let activeRecipe = null;
     let displayServings = 2;
-    let cookingMode = "standard"; // "standard" | "airfryer"
+    let cookingMode = "standard";
     let editingAirfryerId = null;
     let selectedCollectionFilter = "ALL";
 
@@ -4683,24 +4826,27 @@ def api_set_recipe_collection():
         assign_recipe_to_collection(user["telegram_id"], recipe_uid, collection_name)
     else:
         remove_recipe_from_collection(user["telegram_id"], recipe_uid)
-    return jsonify({"ok": True})
+    return jsonify({
+        "ok": True,
+        "collections": get_user_collections(user["telegram_id"], lang=user["lang"]),
+        "recipes": get_user_recipes_list(user["telegram_id"]),
+    })
 
 
-@app.route("/api/recipes/adapt_airfryer", methods=["POST"])
-def api_adapt_recipe_airfryer():
+@app.route("/api/recipes/select_active", methods=["POST"])
+def api_select_active_recipe():
     user, err = extract_authed_user()
     if err:
         return err
-    if not user_has_premium(user):
-        return jsonify({"ok": False, "error": re.sub(r"<[^>]+>", "", format_premium_required_msg(user["lang"], "Аерогриль")), "premium_required": True}), 403
     body = request.get_json(silent=True) or {}
     recipe_uid = str(body.get("recipe_uid") or "").strip()
-    recipe = get_recipe_by_uid(recipe_uid)
-    if not recipe:
-        return jsonify({"ok": False, "error": "Recipe not found"}), 404
-    tip = adapt_recipe_for_airfryer(recipe, get_active_airfryer(user["telegram_id"]), lang=user["lang"])
-    update_recipe_airfryer_tip(recipe_uid, tip)
-    return jsonify({"ok": True, "airfryer_tip": tip})
+    if not recipe_uid:
+        return jsonify({"ok": False, "error": "Missing recipe_uid"}), 400
+    set_active_recipe_for_user(user["telegram_id"], recipe_uid)
+    return jsonify({
+        "ok": True,
+        "active_recipe": get_active_recipe_for_user(user["telegram_id"]),
+    })
 
 
 @app.route("/api/airfryers", methods=["GET", "POST"])
@@ -4713,159 +4859,148 @@ def api_airfryers():
     uid = user["telegram_id"]
     if request.method == "POST":
         body = request.get_json(silent=True) or {}
-        action = str(body.get("action") or "add").strip()
-        if action == "activate":
-            set_active_airfryer(uid, int(body.get("id") or 0))
-        elif action == "delete":
-            delete_user_airfryer(uid, int(body.get("id") or 0))
-        elif action in ("add", "update"):
-            af_id = int(body.get("id") or 0) if action == "update" else None
-            add_or_update_airfryer(
-                uid,
-                str(body.get("model_name") or "Air Fryer"),
-                float(body.get("volume_l") or 5.0),
-                int(body.get("power_w") or 1700),
-                af_id=af_id,
-            )
+        action = str(body.get("action") or "add").strip().lower()
+        af_id = int(body.get("id") or 0) or None
+        if action == "activate" and af_id:
+            set_active_airfryer(uid, af_id)
+        elif action == "delete" and af_id:
+            delete_user_airfryer(uid, af_id)
+        elif action == "update" and af_id:
+            model_name = str(body.get("model_name") or "").strip()
+            vol = float(body.get("volume_l") or 5.0)
+            pwr = int(body.get("power_w") or 1700)
+            add_or_update_airfryer(uid, model_name, vol, pwr, af_id=af_id)
+        else:
+            model_name = str(body.get("model_name") or "").strip()
+            vol = float(body.get("volume_l") or 5.0)
+            pwr = int(body.get("power_w") or 1700)
+            if model_name:
+                add_or_update_airfryer(uid, model_name, vol, pwr, af_id=None)
     return jsonify({"ok": True, "airfryers": get_user_airfryers(uid)})
 
 
-@app.route("/api/recipes/select_active", methods=["POST"])
-def api_select_active_recipe():
+def _user_payload(user: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "telegram_id": user["telegram_id"],
+        "name": user["display_name"],
+        "custom_name": user.get("custom_name") or "",
+        "tg_first_name": user.get("tg_first_name") or "",
+        "city": user["city"],
+        "lang": user["lang"],
+        "is_premium": user["is_premium"],
+        "is_admin": user["is_admin"],
+        "plan_label": user["plan_label"],
+        "premium_until_iso": user["premium_until_iso"],
+    }
+
+
+@app.route("/api/user/profile", methods=["GET", "POST"])
+def api_user_profile():
     user, err = extract_authed_user()
     if err:
         return err
-    body = request.get_json(silent=True) or {}
-    recipe_uid = str(body.get("recipe_uid") or "").strip()
-    if not recipe_uid:
-        return jsonify({"ok": False, "error": "Missing recipe_uid"}), 400
-    rec = get_recipe_by_uid(recipe_uid)
-    if not rec:
-        return jsonify({"ok": False, "error": "Recipe not found"}), 404
-    set_active_recipe_for_user(user["telegram_id"], recipe_uid)
-    return jsonify({"ok": True, "recipe_uid": recipe_uid, "active_recipe": get_active_recipe_for_user(user["telegram_id"])})
 
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        updates: Dict[str, Any] = {}
+        if "name" in body and str(body["name"]).strip():
+            updates["custom_name"] = str(body["name"]).strip()[:60]
+        if "city" in body and str(body["city"]).strip():
+            updates["city"] = str(body["city"]).strip()[:80]
+        if "lang" in body and str(body["lang"]).strip():
+            updates["lang"] = normalize_lang(str(body["lang"]))
+        user = update_user_fields(user["telegram_id"], **updates)
 
-@app.route("/api/bootstrap", methods=["GET"])
-@app.route("/api/auth/telegram", methods=["POST"])
-@app.route("/api/user/profile", methods=["GET"])
-def api_get_profile():
-    user, err = extract_authed_user()
-    if err:
-        return err
-    quota = get_user_weekly_quota(user)
+    quota_obj = get_user_weekly_quota(user)
     return jsonify({
         "ok": True,
+        "user": _user_payload(user),
+        "quota": quota_obj,
         "city_stores": build_city_stores(user["city"], lang=user["lang"]),
-        "recipes": get_user_recipes_list(user["telegram_id"]),
         "active_recipe": get_active_recipe_for_user(user["telegram_id"]),
+        "recipes": get_user_recipes_list(user["telegram_id"]),
         "collections": get_user_collections(user["telegram_id"], lang=user["lang"]),
         "airfryers": get_user_airfryers(user["telegram_id"]),
-        "quota": quota,
-        "user": {
-            "telegram_id": user["telegram_id"],
-            "name": user["display_name"],
-            "custom_name": user["custom_name"],
-            "city": user["city"],
-            "lang": user["lang"],
-            "is_premium": user["is_premium"],
-            "plan": user["plan_label"],
-            "premium_until": user["premium_until"],
-            "premium_until_iso": user["premium_until_iso"],
-        },
     })
 
 
-@app.route("/api/profile", methods=["POST"])
-@app.route("/api/user/profile", methods=["POST", "PATCH"])
 @app.route("/api/user/lang", methods=["POST"])
-def api_update_profile():
+def api_user_lang():
     user, err = extract_authed_user()
     if err:
         return err
+
     body = request.get_json(silent=True) or {}
-    updates: Dict[str, Any] = {}
-
-    if "lang" in body or "language" in body:
-        updates["lang"] = normalize_lang(str(body.get("lang") or body.get("language") or ""))
-
-    if "name" in body or "custom_name" in body:
-        raw_name = str(body.get("name") if "name" in body else body.get("custom_name") or "").strip()[:60]
-        if raw_name:
-            updates["custom_name"] = raw_name
-
-    if "city" in body:
-        raw_city = str(body.get("city") or "").strip()[:80]
-        if raw_city:
-            updates["city"] = raw_city
-
-    updated = update_user_fields(user["telegram_id"], **updates)
-    quota = get_user_weekly_quota(updated)
-
-    if "lang" in updates:
-        try:
-            sync_msg = {
-                "en": f"🌐 Language synced with Mini App: <b>{LANG_LABELS['en']}</b>",
-                "ru": f"🌐 Язык синхронизирован с Mini App: <b>{LANG_LABELS['ru']}</b>",
+    lang = normalize_lang(str(body.get("lang") or DEFAULT_LANG))
+    updated = update_user_fields(user["telegram_id"], lang=lang)
+    try:
+        bot.send_message(
+            updated["telegram_id"],
+            {
+                "en": f"🌐 Language synced from Mini App: <b>{LANG_LABELS['en']}</b>",
+                "ru": f"🌐 Язык синхронизирован из Mini App: <b>{LANG_LABELS['ru']}</b>",
                 "uk": f"🌐 Мову синхронізовано з Mini App: <b>{LANG_LABELS['uk']}</b>",
-            }[updated["lang"]]
-            bot.send_message(
-                updated["telegram_id"],
-                sync_msg,
-                reply_markup=main_menu_keyboard(updated["lang"], updated["telegram_id"]),
-            )
-        except Exception:
-            pass
-
+            }[lang],
+            reply_markup=main_menu_keyboard(lang, updated["telegram_id"]),
+        )
+    except Exception:
+        pass
     return jsonify({
         "ok": True,
+        "user": _user_payload(updated),
+        "quota": get_user_weekly_quota(updated),
         "city_stores": build_city_stores(updated["city"], lang=updated["lang"]),
+        "active_recipe": get_active_recipe_for_user(updated["telegram_id"]),
         "recipes": get_user_recipes_list(updated["telegram_id"]),
         "collections": get_user_collections(updated["telegram_id"], lang=updated["lang"]),
-        "quota": quota,
-        "user": {
-            "telegram_id": updated["telegram_id"],
-            "name": updated["display_name"],
-            "custom_name": updated["custom_name"],
-            "city": updated["city"],
-            "lang": updated["lang"],
-            "is_premium": updated["is_premium"],
-            "plan": updated["plan_label"],
-            "premium_until": updated["premium_until"],
-            "premium_until_iso": updated["premium_until_iso"],
-        },
     })
 
 
 @app.route("/api/premium/invoice", methods=["POST"])
-def api_create_premium_invoice():
+def api_premium_invoice():
     user, err = extract_authed_user()
     if err:
         return err
+
     body = request.get_json(silent=True) or {}
-    plan = str(body.get("plan") or "365").strip()
-    if plan in ("365", "1299", "year", "1y", "annual"):
+    plan = str(body.get("plan") or "30").strip()
+    if plan == "365":
         days, stars = 365, PRICE_365_DAYS_STARS
     else:
         days, stars = 30, PRICE_30_DAYS_STARS
 
-    send_stars_invoice(user["telegram_id"], user["telegram_id"], days, stars, user["lang"])
-    return jsonify({"ok": True, "days": days, "stars": stars, "sent_to_chat": True})
+    try:
+        send_stars_invoice(user["telegram_id"], user["telegram_id"], days, stars, user["lang"])
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Failed to send invoice: {exc}"}), 500
+
+    return jsonify({"ok": True, "days": days, "stars": stars})
 
 
-def start_bot_polling() -> None:
+@app.route("/health", methods=["GET"])
+def healthcheck():
+    return jsonify({"ok": True, "service": "ijlab", "db_path": DB_PATH})
+
+
+# ==============================================================================
+# Запуск Flask + Telegram Polling
+# ==============================================================================
+def run_bot_polling() -> None:
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+        print("WARNING: BOT_TOKEN is not set. Telegram polling skipped.")
         return
     try:
         bot.remove_webhook()
     except Exception:
         pass
-    bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
+    print("Starting Telegram Bot polling...")
+    bot.infinity_polling(timeout=20, long_polling_timeout=20, skip_pending=True)
 
 
 init_db()
-threading.Thread(target=start_bot_polling, daemon=True).start()
-
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")), debug=False)
+    t = threading.Thread(target=run_bot_polling, daemon=True)
+    t.start()
+    port = int(os.getenv("PORT", "8080"))
+    app.run(host="0.0.0.0", port=port)

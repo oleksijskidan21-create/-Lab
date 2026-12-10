@@ -319,7 +319,38 @@ def normalize_recipe_dict(recipe: Dict[str, Any], source_url: str = "") -> Dict[
 # ==============================================================================
 # Генерація через Gemini API (використовуємо актуальні моделі без 404)
 # ==============================================================================
-GEMINI_MODELS = ("gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash-latest")
+GEMINI_MODEL_ENV = os.getenv("GEMINI_MODEL", "").strip()
+DEFAULT_GEMINI_MODELS = (
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+)
+
+def _discover_gemini_models() -> List[str]:
+    models: List[str] = []
+    if GEMINI_MODEL_ENV:
+        models.append(GEMINI_MODEL_ENV)
+    for m in DEFAULT_GEMINI_MODELS:
+        if m not in models:
+            models.append(m)
+    if GEMINI_API_KEY:
+        try:
+            r = requests.get(
+                f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
+                timeout=8,
+            )
+            if r.ok:
+                for item in r.json().get("models") or []:
+                    methods = item.get("supportedGenerationMethods") or []
+                    if "generateContent" not in methods:
+                        continue
+                    name = (item.get("name") or "").replace("models/", "").strip()
+                    if name and "flash" in name and "tts" not in name and "image" not in name and name not in models:
+                        models.append(name)
+        except Exception:
+            pass
+    return models
 
 def fetch_url_preview(url: str) -> str:
     try:
@@ -366,7 +397,7 @@ def generate_recipe_with_ai(prompt_text: str, lang: str = "uk", airfryer_info: s
         user_content += f"\n\nКонтекст зі сторінки:\n{context_blob}"
 
     last_err: Optional[Exception] = None
-    for model_name in GEMINI_MODELS:
+    for model_name in _discover_gemini_models():
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
             payload = {

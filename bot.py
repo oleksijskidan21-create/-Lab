@@ -31,6 +31,8 @@ GEMINI_API_KEY = (
     or os.getenv("API_KEY")
     or ""
 ).strip()
+GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
+GROQ_MODEL = (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_PATH = os.getenv("DB_PATH", "/data/ijlab.db" if os.path.exists("/data") else "ijlab.db")
 
@@ -1207,6 +1209,100 @@ def parse_airfryer_input(raw_text: str) -> Optional[Tuple[str, float, int]]:
     return (model, vol, pwr)
 
 
+def _call_groq_chat(
+    sys_prompt: str,
+    user_content: str,
+    json_mode: bool = False,
+    temperature: float = 0.35,
+    timeout: int = 20,
+) -> str:
+    if not GROQ_API_KEY:
+        raise RuntimeError("MISSING_GROQ_API_KEY")
+
+    models_to_try = [GROQ_MODEL] if GROQ_MODEL else []
+    for fb in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+        if fb not in models_to_try:
+            models_to_try.append(fb)
+
+    last_err = "Groq API request failed"
+    for model_name in models_to_try:
+        try:
+            payload: Dict[str, Any] = {
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+                "temperature": temperature,
+            }
+            if json_mode:
+                payload["response_format"] = {"type": "json_object"}
+
+            resp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {GROQ_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=timeout,
+            )
+            if not resp.ok:
+                last_err = f"Groq HTTP {resp.status_code}: {resp.text[:220]}"
+                continue
+            choices = resp.json().get("choices") or []
+            if not choices:
+                last_err = "Empty choices from Groq"
+                continue
+            content = (choices[0].get("message") or {}).get("content") or ""
+            if content.strip():
+                return content.strip()
+        except Exception as exc:
+            last_err = str(exc)
+
+    if GROQ_API_KEY:
+        try:
+            txt = _call_groq_chat(
+                sys_prompt="You are an expert air-fryer culinary technologist for ЇжLab. Follow formatting rules strictly.",
+                user_content=sys_prompt,
+                json_mode=False,
+                temperature=0.3,
+                timeout=18,
+            )
+            txt = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", txt)
+            return txt
+        except Exception as g_exc:
+            last_err = f"{last_err} | Groq: {g_exc}"
+    raise RuntimeError(last_err)
+
+
+def _normalize_recipe_dict(parsed: Dict[str, Any], source_url: str = "") -> Optional[Dict[str, Any]]:
+    if not isinstance(parsed, dict) or not parsed.get("title") or not parsed.get("ingredients"):
+        return None
+    parsed["source_url"] = source_url
+    try:
+        parsed["servings"] = max(1, int(float(parsed.get("servings") or 2)))
+    except (TypeError, ValueError):
+        parsed["servings"] = 2
+    if not isinstance(parsed.get("steps"), list):
+        parsed["steps"] = [str(parsed.get("steps"))] if parsed.get("steps") else []
+    if not isinstance(parsed.get("airfryer_steps"), list):
+        parsed["airfryer_steps"] = []
+    norm_ings = []
+    for item in parsed.get("ingredients", []):
+        if isinstance(item, dict) and item.get("name"):
+            norm_ings.append({
+                "name": str(item.get("name", "")).strip(),
+                "amount": str(item.get("amount", "")).strip(),
+            })
+        elif isinstance(item, str) and item.strip():
+            norm_ings.append({"name": item.strip(), "amount": ""})
+    if not norm_ings:
+        return None
+    parsed["ingredients"] = norm_ings
+    return parsed
+
+
 def adapt_recipe_for_airfryer(recipe: Dict[str, Any], af: Optional[Dict[str, Any]], lang: str = "uk") -> str:
     if not GEMINI_API_KEY:
         raise RuntimeError("MISSING_GEMINI_API_KEY")
@@ -1282,7 +1378,7 @@ def generate_recipe_structured(
     lang: str = "uk",
     active_af: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    if not GEMINI_API_KEY:
+    if not GEMINI_API_KEY and not GROQ_API_KEY:
         raise RuntimeError("MISSING_GEMINI_API_KEY")
 
     source_url = extract_first_url(prompt_text)
@@ -1447,7 +1543,24 @@ def generate_recipe_structured(
         except Exception:
             pass
 
-    raise RuntimeError(f"GEMINI_ERROR: {last_error}")
+    if GROQ_API_KEY:
+        try:
+            raw_groq = _call_groq_chat(
+                sys_prompt=sys_prompt,
+                user_content=user_content,
+                json_mode=True,
+                temperature=0.35,
+                timeout=20,
+            )
+            parsed_groq = json.loads(_clean_json_text(raw_groq))
+            norm_groq = _normalize_recipe_dict(parsed_groq, source_url=source_url)
+            if norm_groq:
+                return norm_groq
+            last_error = f"{last_error} | Groq: incomplete JSON"
+        except Exception as g_exc:
+            last_error = f"{last_error} | Groq: {g_exc}"
+
+    raise RuntimeError(f"AI_ERROR: {last_error}")
 
 
 
@@ -1569,6 +1682,20 @@ CULINARY_FACTS = {
         "Кислота (лимонний сік, йогурт, оцет або томати) у маринаді розм'якшує м'ясні волокна і робить смак страви глибшим.",
         "Холодне вершкове масло, вмішане в гарячий соус у самому кінці приготування, надає йому ресторанного блиску та ніжної текстури.",
         "Тверді трави (розмарин, чебрець) додають на початку готування, а ніжні (базилік, кінзу, петрушку, кріп) — перед подачею.",
+        "Мед не псується роками: за правильного зберігання у герметичній тарі він залишається придатним дуже довго.",
+        "Устриці колись були їжею бідняків: у XIX столітті в Європі та Америці вони коштували дешево, але через надмірний вилов стали делікатесом.",
+        "Перший кетчуп був зовсім не томатним: у Китаї схожий соус робили з риби та спецій, а згодом з'явилися й грибні варіанти.",
+        "Шоколад спершу пили, а не їли: у давніх культурах какао готували як гіркуватий напій зі спеціями.",
+        "Фісташки — це не горіхи: з ботанічного погляду це насіння всередині кісточки плоду.",
+        "Арахіс з ботанічного погляду — це бобова культура, а не горіх, як волоський чи ліщина.",
+        "Полуниця насправді не є ягодою з ботанічного погляду, а от банан, кавун і помідор — ягоди.",
+        "Карамелізація починається приблизно за 160–170 °C, коли цукри розкладаються та утворюють нові ароматичні сполуки з горіховими й карамельними нотами.",
+        "Холодне тісто для пісочного або листкового тіста не дає маслу розтопитися завчасно — завдяки цьому випічка виходить шаруватою й розсипчастою.",
+        "Кава вбирає сторонні запахи наче губка, тому зерна й мелену каву краще тримати в щільно закритій банці подалі від спецій та цибулі.",
+        "Дрібка солі в какао або гарячому шоколаді підсилює солодкість і глибину смаку, не роблячи напій солоним.",
+        "Помідори краще зберігати за кімнатної температури, а не в холодильнику: низька температура погіршує їхній аромат і текстуру.",
+        "Лимон стає соковитішим, якщо перед вичавлюванням покатати його по столу, злегка притискаючи долонею.",
+        "Коли в рецепті вказано «масло кімнатної температури», воно має бути м'яким, але не розтопленим — інакше не втримає повітря при збиванні.",
     ],
     "ru": [
         "Соль в воде для пасты повышает температуру кипения лишь на доли градуса — её добавляют в первую очередь ради вкуса самой пасты и соуса.",
@@ -1579,6 +1706,20 @@ CULINARY_FACTS = {
         "Кислота (лимонный сок, йогурт, уксус или томаты) в маринаде мягко размягчает волокна мяса и балансирует вкус.",
         "Холодное сливочное масло, вмешиваемое в горячий соус в самом конце, делает его глянцевым и шелковистым.",
         "Жёсткие травы (розмарин, тимьян) закладывают в начале готовки, а нежные (базилик, укроп, петрушку, кинзу) — в самом конце.",
+        "Мёд не портится годами: при правильном хранении в закрытой таре он сохраняет свойства очень долго.",
+        "Устрицы когда-то были едой бедняков: в XIX веке в Европе и Америке они стоили недорого, но из-за вылова стали деликатесом.",
+        "Первый кетчуп был совсем не томатным: в Китае похожий соус делали из рыбы и специй, а позже появились и грибные варианты.",
+        "Шоколад сначала пили, а не ели: в древних культурах какао готовили как горьковатый напиток.",
+        "Фисташки — это не орехи: с ботанической точки зрения это семена внутри костянки плода.",
+        "Арахис с точки зрения ботаники — бобовое растение, а не орех.",
+        "С точки зрения ботаники банан и помидор — ягоды, а клубника — нет.",
+        "Карамелизация начинается примерно при 160–170 °C, когда сахара карамелизуются и формируют глубокий аромат с ореховыми и сливочными оттенками.",
+        "Холодное тесто для песочной или слоёной выпечки не даёт маслу растаять раньше времени — так изделия получаются более рассыпчатыми и слоистыми.",
+        "Кофе легко впитывает посторонние запахи, поэтому хранить его лучше в герметичной банке вдали от пряностей.",
+        "Щепотка соли в какао или шоколадном десерте подчёркивает сладость и делает вкус более выразительным.",
+        "Помидоры лучше хранить при комнатной температуре: холод ухудшает их аромат и структуру мякоти.",
+        "Если покатать лимон по столу с лёгким нажимом перед выжиманием, он отдаст больше сока.",
+        "Масло «комнатной температуры» для крема или теста должно быть мягким, но не растопленным — иначе оно не удержит воздух при взбивании.",
     ],
     "en": [
         "Salting pasta water barely raises its boiling point — you salt it to season the pasta from the inside out.",
@@ -1589,13 +1730,81 @@ CULINARY_FACTS = {
         "Adding a splash of acid (lemon juice, vinegar, yogurt, or tomatoes) tenderizes proteins and brightens rich dishes.",
         "Swirling cold butter into a warm pan sauce off the heat creates a glossy, velvety restaurant-style finish.",
         "Woody herbs like rosemary and thyme belong early in cooking, while delicate herbs like basil and cilantro shine when added at the very end.",
+        "Honey does not spoil easily: stored properly in a sealed jar, it stays good for years.",
+        "Oysters were once everyday food for working-class people in the 19th century before overharvesting turned them into a delicacy.",
+        "Early ketchup was not tomato-based: similar sauces originated in Asia with fish, spices, and later mushrooms.",
+        "Chocolate was originally drunk rather than eaten, prepared as a bitter spiced beverage in ancient cultures.",
+        "Botanically, pistachios are seeds inside a drupe fruit rather than true nuts.",
+        "Peanuts are botanically legumes rather than tree nuts.",
+        "Botanically, bananas and tomatoes are berries, while strawberries are not.",
+        "Caramelization typically starts around 160–170 °C, developing rich toasty, nutty, and buttery flavor compounds.",
+        "Keeping pastry dough chilled prevents fat from melting prematurely, yielding flakier layers and crisper texture.",
+        "Coffee absorbs surrounding odors easily, so airtight storage away from strong spices helps preserve its aroma.",
+        "A tiny pinch of salt in cocoa or chocolate desserts sharpens sweetness and adds depth.",
+        "Store tomatoes at room temperature rather than in the fridge to protect their aroma and texture.",
+        "Rolling a lemon firmly on the counter before juicing helps release more juice.",
+        "Softened butter for baking should yield gently to a finger press without looking melted or greasy.",
     ],
 }
 
+CULINARY_MYTHS = {
+    "uk": [
+        "<b>Міф:</b> Олія у воді не дає макаронам злипатися. <b>Факт:</b> Олія плаває на поверхні й майже не контактує з пастою під час варіння, а після зливання створює плівку, через яку гірше тримається соус. Краще взяти простору каструлю, більше води й перемішати в перші хвилини.",
+        "<b>Міф:</b> Під час готування алкоголь повністю випаровується. <b>Факт:</b> Навіть після тривалого тушкування або запікання частина алкоголю залишається у страві.",
+        "<b>Міф:</b> Обсмажування м'яса «запечатує» сік усередині. <b>Факт:</b> Рум'яна скоринка виникає через реакцію Майяра й додає смаку та аромату, але повністю не «запечатує» вологу.",
+        "<b>Міф:</b> Промивати готові макарони холодною водою потрібно завжди. <b>Факт:</b> Це змиває крохмаль, який допомагає соусу з'єднатися з пастою; мити варто лише для холодних салатів або локшини в азійських стравах.",
+        "<b>Міф:</b> Коричневі яйця завжди корисніші за білі. <b>Факт:</b> Колір шкаралупи залежить від породи курей, а поживна цінність залежить насамперед від раціону птиці.",
+        "<b>Міф:</b> Часник втрачає всі властивості під час термічної обробки. <b>Факт:</b> За короткого прогрівання він стає м'якшим і солодшим на смак, зберігаючи частину корисних сполук.",
+        "<b>Міф:</b> Дерев'яна дошка завжди менш гігієнічна за пластикову. <b>Факт:</b> На обох дошках з часом з'являються борозенки від ножа, тому головне — регулярне миття та своєчасна заміна зношеної дошки.",
+        "<b>Міф:</b> М'ясо після смаження чи запікання можна різати одразу. <b>Факт:</b> Якщо дати м'ясу кілька хвилин «відпочити», соки рівномірніше розподіляться по волокнах і не витечуть на дошку.",
+    ],
+    "ru": [
+        "<b>Миф:</b> Масло в воде не даёт макаронам слипаться. <b>Факт:</b> Масло держится на поверхности и почти не контактирует с пастой при варке, а после слива мешает соусу прилипать. Лучше взять просторную кастрюлю, больше воды и перемешать в начале.",
+        "<b>Миф:</b> Во время готовки алкоголь полностью испаряется. <b>Факт:</b> Даже после долгого тушения или запекания часть алкоголя остаётся в блюде.",
+        "<b>Миф:</b> Обжарка мяса «запечатывает» сок внутри. <b>Факт:</b> Корочка появляется благодаря реакции Майяра и даёт насыщенный вкус, но не запирает влагу намертво.",
+        "<b>Миф:</b> Сваренные макароны нужно всегда промывать холодной водой. <b>Факт:</b> Это смывает крахмал, который помогает соусу равномерно обволакивать пасту.",
+        "<b>Миф:</b> Коричневые яйца всегда полезнее белых. <b>Факт:</b> Цвет скорлупы зависит от породы кур, а состав — в первую очередь от питания.",
+        "<b>Миф:</b> При нагревании чеснок теряет всю пользу. <b>Факт:</b> При аккуратной термической обработке он становится мягче и слаще, сохраняя часть полезных веществ.",
+        "<b>Миф:</b> Деревянная доска всегда хуже пластиковой с точки зрения гигиены. <b>Факт:</b> На любой доске со временем остаются порезы от ножа, поэтому важны тщательное мытьё и своевременная замена.",
+        "<b>Миф:</b> Мясо стоит нарезать сразу после снятия с огня или духовки. <b>Факт:</b> Небольшой отдых помогает влаге равномернее распределиться по мясу и не вытечь при нарезке.",
+    ],
+    "en": [
+        "<b>Myth:</b> Oil in boiling water stops pasta from sticking. <b>Fact:</b> Oil floats on top and barely touches the pasta while boiling, while coating it afterward can keep sauce from clinging. Use plenty of water, a large pot, and stir early.",
+        "<b>Myth:</b> Cooking burns off 100% of alcohol. <b>Fact:</b> Even after simmering or baking, measurable amounts of alcohol can remain.",
+        "<b>Myth:</b> Searing meat 'seals in' juices. <b>Fact:</b> Browning builds rich flavor via the Maillard reaction, though it does not lock moisture inside like a seal.",
+        "<b>Myth:</b> You should always rinse cooked pasta with cold water. <b>Fact:</b> Rinsing washes away starch that helps sauce bind to the pasta unless you are making a cold salad.",
+        "<b>Myth:</b> Brown eggs are always more nutritious than white ones. <b>Fact:</b> Shell color comes from the hen breed, while nutrition largely reflects diet.",
+        "<b>Myth:</b> Garlic loses all benefits when cooked. <b>Fact:</b> Gentle cooking mellows and sweetens it while retaining beneficial compounds.",
+        "<b>Myth:</b> Wooden cutting boards are inherently less hygienic than plastic ones. <b>Fact:</b> Knife grooves form on both over time, so thorough cleaning and replacing worn boards matter most.",
+        "<b>Myth:</b> Meat should be sliced immediately after cooking. <b>Fact:</b> Resting meat briefly helps moisture redistribute so less juice runs out onto the board.",
+    ],
+}
 
-def get_random_culinary_fact(lang: str = "uk") -> str:
-    pool = CULINARY_FACTS.get(lang) or CULINARY_FACTS["uk"]
-    return random.choice(pool)
+_RECENT_TIPS_HISTORY: Dict[str, List[str]] = {}
+
+
+def get_random_culinary_fact(lang: str = "uk", scope_key: str = "global") -> str:
+    clean_lang = lang if lang in CULINARY_FACTS else "uk"
+    facts_pool = CULINARY_FACTS[clean_lang]
+    myths_pool = CULINARY_MYTHS.get(clean_lang) or CULINARY_MYTHS["uk"]
+
+    # Чергуємо факти та міфи, щоб вони не повторювались поспіль
+    hist_key = f"{scope_key}:{clean_lang}"
+    recent = _RECENT_TIPS_HISTORY.setdefault(hist_key, [])
+
+    use_myth = (len(recent) % 2 == 1) and bool(myths_pool)
+    candidates = myths_pool if use_myth else facts_pool
+
+    fresh_candidates = [item for item in candidates if item not in recent[-6:]]
+    if not fresh_candidates:
+        recent.clear()
+        fresh_candidates = list(candidates)
+
+    chosen = random.choice(fresh_candidates)
+    recent.append(chosen)
+    if len(recent) > 12:
+        del recent[:-12]
+    return chosen
 
 
 def get_user_collections(telegram_id: int, lang: str = "uk") -> List[Dict[str, Any]]:
@@ -1847,9 +2056,9 @@ def format_generation_error(err: Exception, lang: str) -> str:
     msg = str(err)
     if "MISSING_GEMINI_API_KEY" in msg:
         return {
-            "en": "⚠️ <b>GEMINI_API_KEY</b> is not set in Railway Variables. Add your Gemini API key in Railway → Variables and redeploy.",
-            "ru": "⚠️ Не задан ключ <b>GEMINI_API_KEY</b> в переменных Railway. Добавьте GEMINI_API_KEY в Railway → Variables, чтобы бот генерировал настоящие рецепты.",
-            "uk": "⚠️ Не задано ключ <b>GEMINI_API_KEY</b> у змінних Railway. Додайте GEMINI_API_KEY у Railway → Variables, щоб бот генерував справжні рецепти.",
+            "en": "⚠️ Neither <b>GEMINI_API_KEY</b> nor <b>GROQ_API_KEY</b> is set in Railway Variables. Add at least one key in Railway → Variables and redeploy.",
+            "ru": "⚠️ Не задан ключ <b>GEMINI_API_KEY</b> или <b>GROQ_API_KEY</b> в переменных Railway. Добавьте хотя бы один ключ в Railway → Variables.",
+            "uk": "⚠️ Не задано ключ <b>GEMINI_API_KEY</b> або <b>GROQ_API_KEY</b> у змінних Railway. Додайте хоча б один ключ у Railway → Variables.",
         }[lang]
     return {
         "en": f"⚠️ Could not generate the recipe right now ({msg[:140]}). Please try again.",
@@ -2571,7 +2780,7 @@ def handle_language_menu(message: types.Message) -> None:
 def handle_help_menu(message: types.Message) -> None:
     user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     lang = user["lang"]
-    fact = get_random_culinary_fact(lang)
+    fact = get_random_culinary_fact(lang, scope_key=f"u_{user['telegram_id']}")
     help_text = {
         "en": (
             "ℹ️ <b>ЇжLab — Complete User Guide</b>\n\n"
@@ -3134,7 +3343,7 @@ def handle_photo_recipe_request(message: types.Message) -> None:
         )
         return
 
-    fact = get_random_culinary_fact(lang)
+    fact = get_random_culinary_fact(lang, scope_key=f"u_{user['telegram_id']}")
     wait_msg = {
         "en": f"⏳ Analyzing photo/screenshot & calculating macros...\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
         "ru": f"⏳ Анализирую фото/скриншот и считаю КБЖУ...\n\n💡 <b>Знаете ли вы?</b>\n<i>{fact}</i>",
@@ -3298,7 +3507,7 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         )
         return
 
-    fact = get_random_culinary_fact(lang)
+    fact = get_random_culinary_fact(lang, scope_key=f"u_{user['telegram_id']}")
     wait_msg = {
         "en": f"⏳ Generating recipe & macros...\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
         "ru": f"⏳ Генерирую рецепт и расчёт КБЖУ...\n\n💡 <b>Знаете ли вы?</b>\n<i>{fact}</i>",
@@ -3354,6 +3563,44 @@ MINI_APP_HTML = """<!DOCTYPE html>
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: #fbf8f3;
       color: #1c2026;
+    }
+    body.anim-theme-active {
+      background: linear-gradient(135deg, #fbf8f3 0%, #f7efe2 50%, #fbf6ee 100%);
+      background-size: 240% 240%;
+      animation: ijlabAmbientShift 14s ease-in-out infinite;
+    }
+    @keyframes ijlabAmbientShift {
+      0% { background-position: 0% 50%; }
+      50% { background-position: 100% 50%; }
+      100% { background-position: 0% 50%; }
+    }
+    .anim-float-layer {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      overflow: hidden;
+      z-index: 0;
+      opacity: 0.22;
+    }
+    .anim-glyph {
+      position: absolute;
+      font-size: 20px;
+      animation: ijlabGlyphFloat 12s ease-in-out infinite;
+      will-change: transform, opacity;
+    }
+    @keyframes ijlabGlyphFloat {
+      0% { transform: translateY(18px) rotate(-6deg); opacity: 0.35; }
+      50% { transform: translateY(-14px) rotate(6deg); opacity: 0.75; }
+      100% { transform: translateY(18px) rotate(-6deg); opacity: 0.35; }
+    }
+    .top-bar, .tabs, .card {
+      position: relative;
+      z-index: 1;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      body.anim-theme-active, .anim-glyph {
+        animation: none !important;
+      }
     }
     .top-bar {
       display: flex;
@@ -3677,6 +3924,12 @@ MINI_APP_HTML = """<!DOCTYPE html>
   </style>
 </head>
 <body>
+  <div id="ijlab-anim-layer" class="anim-float-layer" aria-hidden="true">
+    <span class="anim-glyph" style="top:9%; left:6%; animation-delay:0s;">🍳</span>
+    <span class="anim-glyph" style="top:22%; right:8%; animation-delay:2.2s;">🌿</span>
+    <span class="anim-glyph" style="top:54%; left:5%; animation-delay:4.4s;">🍅</span>
+    <span class="anim-glyph" style="top:76%; right:7%; animation-delay:6.6s;">✨</span>
+  </div>
   <div class="top-bar">
     <div class="brand">🥙 ЇжLab</div>
     <div class="lang-group">
@@ -4653,7 +4906,31 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const data = await callApi("/api/collections/rename", "POST", { id: col.id, name: nextName.trim() });
       if (data && data.ok) {
         selectedCollectionFilter = nextName.trim();
-        refreshAccount();
+        const ANIM_THEMES = [
+      { bg: "linear-gradient(135deg, #fbf8f3 0%, #f7efe2 50%, #fbf6ee 100%)", glyphs: ["🍳", "🌿", "🍅", "✨"] },
+      { bg: "linear-gradient(135deg, #fff9f2 0%, #fcefe1 50%, #fff7ed 100%)", glyphs: ["🍟", "🧄", "🥕", "🔥"] },
+      { bg: "linear-gradient(135deg, #f6fbf7 0%, #e9f5ec 50%, #f4faf5 100%)", glyphs: ["🥗", "🥑", "🍋", "🌿"] }
+    ];
+    let animThemeIdx = 0;
+
+    function applyAnimatedCulinaryTheme() {
+      document.body.classList.add("anim-theme-active");
+      const theme = ANIM_THEMES[animThemeIdx % ANIM_THEMES.length];
+      document.body.style.backgroundImage = theme.bg;
+      const layer = document.getElementById("ijlab-anim-layer");
+      if (layer) {
+        const glyphs = layer.querySelectorAll(".anim-glyph");
+        glyphs.forEach((el, i) => {
+          el.textContent = theme.glyphs[i % theme.glyphs.length];
+        });
+      }
+      animThemeIdx += 1;
+    }
+
+    applyAnimatedCulinaryTheme();
+    setInterval(applyAnimatedCulinaryTheme, 18000);
+
+    refreshAccount();
       }
     }
 

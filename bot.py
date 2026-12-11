@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import html as html_lib
@@ -995,6 +996,51 @@ def fetch_url_recipe_context(url: str) -> str:
                     collected.append(f"TikTok description: {j['title']}")
         except Exception:
             pass
+    elif "instagram.com" in host or "instagr.am" in host:
+        # Для Instagram Reels/постов обычный GET без авторизации чаще всего отдаёт
+        # логин-заглушку (Login • Instagram) или пустой SPA-контейнер.
+        # Пробуем публичные oembed / embed / embed.js endpoints и отбрасываем login-заглушки.
+        ig_headers = {
+            "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+            "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
+        }
+        clean_ig_url = url.split("?", 1)[0].rstrip("/") + "/"
+        for ig_ep in (
+            f"https://api.instagram.com/oembed/?url={quote(clean_ig_url, safe='')}",
+            f"{clean_ig_url}embed/captioned/",
+            f"{clean_ig_url}embed/",
+        ):
+            try:
+                r_ig = requests.get(ig_ep, headers=ig_headers, timeout=6, allow_redirects=True)
+                if not r_ig.ok or not r_ig.text:
+                    continue
+                raw_ig = r_ig.text
+                low_ig = raw_ig.lower()
+                if any(bad in low_ig for bad in ("login • instagram", "accounts/login", "log in or sign up")):
+                    continue
+                if ig_ep.endswith("/oembed/") or "/oembed" in ig_ep:
+                    try:
+                        jg = r_ig.json()
+                        if jg.get("title"):
+                            collected.append(f"Instagram title: {jg['title']}")
+                        if jg.get("author_name"):
+                            collected.append(f"Instagram author: {jg['author_name']}")
+                        if jg.get("html"):
+                            cap_txt = html_lib.unescape(re.sub(r"<[^>]+>", " ", jg["html"]))
+                            cap_txt = re.sub(r"\s+", " ", cap_txt).strip()
+                            if cap_txt and len(cap_txt) > 15:
+                                collected.append(f"Instagram caption: {cap_txt[:2500]}")
+                    except Exception:
+                        pass
+                else:
+                    ig_txt = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw_ig, flags=re.I | re.S)
+                    ig_txt = html_lib.unescape(re.sub(r"<[^>]+>", " ", ig_txt))
+                    ig_txt = re.sub(r"\s+", " ", ig_txt).strip()
+                    if ig_txt and len(ig_txt) > 30:
+                        collected.append(f"Instagram embed text: {ig_txt[:3000]}")
+                        break
+            except Exception:
+                continue
 
     try:
         resp = requests.get(url, headers=headers, timeout=6, allow_redirects=True)
@@ -1013,6 +1059,9 @@ def fetch_url_recipe_context(url: str) -> str:
             ):
                 for m in re.findall(meta_pat, page_html, flags=re.I | re.S):
                     m_clean = html_lib.unescape(m).strip()
+                    low_m = m_clean.lower()
+                    if any(bad in low_m for bad in ("login • instagram", "create an account or log in", "log in to instagram")):
+                        continue
                     if m_clean and m_clean not in collected:
                         collected.append(f"Meta: {m_clean}")
 
@@ -1250,7 +1299,7 @@ def generate_recipe_structured(
         f"Respond strictly in {lang_name}. "
         f"CRITICAL RULE: Generate a recipe STRICTLY matching the dish, caption, or video link provided by the user. "
         f"NEVER invent or substitute a generic or unrelated dish (like salmon & broccoli) when a link or specific dish is given! "
-        f"If a URL (such as Instagram Reels, TikTok, YouTube, Pinterest, or a blog link) has limited or no public text/caption available, infer the most plausible dish/theme from the URL slug/context if present, or clearly reflect the requested dish/video without silently swapping to an unrelated meal. "
+        f"If a URL (such as Instagram Reels) has no public caption/text available in the extracted context, DO NOT invent a random dish like 'Хрустка картопля з пармезаном' or 'Лосось у медово-гірчичній глазурі'. Instead, set title to a neutral placeholder in {lang_name} stating that the Instagram Reels caption/description is private or unavailable from the link alone (e.g. 'Рецепт з Instagram Reels (опис відео закритий)') and briefly note that the user can paste the caption/ingredients or attach a screenshot/photo of the dish. "
         f"Calculate realistic calories (kcal) and macros (protein p, fat f, carbs c) per 100g and per serving based on the actual ingredients. "
         f"{af_clause} "
         f"Return ONLY valid JSON with these exact keys:\n"
@@ -1399,6 +1448,115 @@ def generate_recipe_structured(
             pass
 
     raise RuntimeError(f"GEMINI_ERROR: {last_error}")
+
+
+
+def analyze_image_recipe_structured(
+    image_bytes: bytes,
+    mime_type: str = "image/jpeg",
+    caption_text: str = "",
+    lang: str = "uk",
+    active_af: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    if not GEMINI_API_KEY:
+        raise RuntimeError("MISSING_GEMINI_API_KEY")
+    if not image_bytes:
+        raise RuntimeError("EMPTY_IMAGE")
+
+    lang_name = {"uk": "Ukrainian", "ru": "Russian", "en": "English"}.get(lang, "Ukrainian")
+    af_clause = (
+        f"Calibrate airfryer_tip and airfryer_steps specifically for the user's air fryer: {active_af['model_name']} ({active_af['volume_l']} L capacity, {active_af['power_w']} W power), specifying preheat, exact °C, minutes, batch load for {active_af['volume_l']} L, and flip/shake timing."
+        if active_af
+        else "Provide detailed air fryer instructions in airfryer_tip and step-by-step airfryer_steps (preheat, °C, minutes, basket load, and flip/shake timing)."
+    )
+
+    sys_prompt = (
+        f"You are an expert chef and nutritionist for the ЇжLab culinary app. "
+        f"Respond strictly in {lang_name}. "
+        f"Look closely at the attached image (which may be a photo of a dish, a screenshot of an Instagram Reel / TikTok / Pinterest recipe, or a list of ingredients/text on screen). "
+        f"Identify the dish or ingredients shown in the image (and respect any caption/text visible on the screenshot or provided by the user). "
+        f"Do NOT invent an unrelated dish. "
+        f"Calculate realistic calories (kcal) and macros (protein p, fat f, carbs c) per 100g and per serving based on the identified dish/ingredients. "
+        f"{af_clause} "
+        f"Return ONLY valid JSON with these exact keys:\n"
+        f'{{\n'
+        f'  "title": "Dish name in {lang_name}",\n'
+        f'  "servings": 2,\n'
+        f'  "ingredients": [{{"name": "Ingredient name", "amount": "weight or volume"}}],\n'
+        f'  "steps": ["Detailed standard cooking step 1", "Detailed standard cooking step 2"],\n'
+        f'  "airfryer_steps": ["Detailed air fryer step 1 with °C & minutes", "Detailed air fryer step 2"],\n'
+        f'  "nutrition_per_serving": {{"kcal": 350, "weight_g": 280, "p": 28.0, "f": 14.0, "c": 22.0}},\n'
+        f'  "nutrition_per_100g": {{"kcal": 125, "p": 10.0, "f": 5.0, "c": 7.8}},\n'
+        f'  "airfryer_tip": "Exact air fryer temperature in °C, cooking time in minutes, and flipping/shaking tip in {lang_name}"\n'
+        f'}}'
+    )
+
+    extra_note = f"User caption/note: {caption_text}" if caption_text else "Analyze the dish/ingredients/screenshot shown in this image."
+    b64_img = base64.b64encode(image_bytes).decode("ascii")
+    safe_mime = mime_type if mime_type in ("image/jpeg", "image/png", "image/webp") else "image/jpeg"
+
+    env_model = (os.getenv("GEMINI_MODEL") or "").strip()
+    models_to_try = [env_model] if env_model else []
+    for fallback_m in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"):
+        if fallback_m not in models_to_try:
+            models_to_try.append(fallback_m)
+
+    last_error = "Gemini vision request failed"
+    for model_name in models_to_try:
+        try:
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            payload = {
+                "contents": [
+                    {
+                        "parts": [
+                            {"text": f"{sys_prompt}\n\n{extra_note}"},
+                            {"inline_data": {"mime_type": safe_mime, "data": b64_img}},
+                        ]
+                    }
+                ],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "temperature": 0.35,
+                    **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
+                },
+            }
+            resp = requests.post(endpoint, json=payload, timeout=35)
+            if not resp.ok:
+                last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
+                continue
+            cands = resp.json().get("candidates") or []
+            if not cands:
+                last_error = "Empty candidates from Gemini vision"
+                continue
+            raw_text = cands[0]["content"]["parts"][0]["text"]
+            parsed = json.loads(_clean_json_text(raw_text))
+            if not parsed.get("title") or not parsed.get("ingredients"):
+                last_error = "Incomplete recipe JSON from vision"
+                continue
+            parsed["source_url"] = ""
+            try:
+                parsed["servings"] = max(1, int(float(parsed.get("servings") or 2)))
+            except (TypeError, ValueError):
+                parsed["servings"] = 2
+            if not isinstance(parsed.get("steps"), list):
+                parsed["steps"] = [str(parsed.get("steps"))] if parsed.get("steps") else []
+            if not isinstance(parsed.get("airfryer_steps"), list):
+                parsed["airfryer_steps"] = []
+            norm_ings = []
+            for item in parsed.get("ingredients", []):
+                if isinstance(item, dict) and item.get("name"):
+                    norm_ings.append({"name": str(item.get("name", "")).strip(), "amount": str(item.get("amount", "")).strip()})
+                elif isinstance(item, str) and item.strip():
+                    norm_ings.append({"name": item.strip(), "amount": ""})
+            if not norm_ings:
+                last_error = "Empty ingredients from vision"
+                continue
+            parsed["ingredients"] = norm_ings
+            return parsed
+        except Exception as exc:
+            last_error = str(exc)
+
+    raise RuntimeError(f"GEMINI_VISION_ERROR: {last_error}")
 
 
 CULINARY_FACTS = {
@@ -2959,6 +3117,68 @@ def handle_successful_payment(message: types.Message) -> None:
         "uk": f"🎉 <b>ЇжLab Преміум активовано на {days} днів!</b> Діє до <b>{user['premium_until_iso']}</b>.",
     }[lang]
     bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+
+
+@bot.message_handler(content_types=["photo"])
+def handle_photo_recipe_request(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    lang = user["lang"]
+    caption_text = (message.caption or "").strip()
+
+    allowed, quota_info = consume_weekly_generation(user)
+    if not allowed:
+        bot.send_message(
+            message.chat.id,
+            format_quota_reminder_html(quota_info, lang, exhausted=True),
+            reply_markup=premium_keyboard(lang),
+        )
+        return
+
+    fact = get_random_culinary_fact(lang)
+    wait_msg = {
+        "en": f"⏳ Analyzing photo/screenshot & calculating macros...\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
+        "ru": f"⏳ Анализирую фото/скриншот и считаю КБЖУ...\n\n💡 <b>Знаете ли вы?</b>\n<i>{fact}</i>",
+        "uk": f"⏳ Аналізую фото/скриншот та рахую КБЖВ...\n\n💡 <b>Чи знали ви?</b>\n<i>{fact}</i>",
+    }[lang]
+    bot.send_message(message.chat.id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+
+    try:
+        largest_photo = message.photo[-1]
+        file_info = bot.get_file(largest_photo.file_id)
+        img_bytes = bot.download_file(file_info.file_path)
+        recipe = analyze_image_recipe_structured(
+            image_bytes=img_bytes,
+            mime_type="image/jpeg",
+            caption_text=caption_text,
+            lang=lang,
+            active_af=get_active_airfryer(user["telegram_id"]),
+        )
+    except Exception as exc:
+        if not quota_info.get("is_premium"):
+            update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
+        bot.send_message(message.chat.id, format_generation_error(exc, lang))
+        return
+
+    recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
+    set_active_recipe_for_user(user["telegram_id"], recipe_uid)
+
+    msg_body = format_recipe_message_html(recipe, lang)
+    quota_note = format_quota_reminder_html(quota_info, lang, exhausted=False)
+    if quota_note:
+        msg_body += f"\n\n{quota_note}"
+
+    bot.send_message(
+        message.chat.id,
+        msg_body,
+        reply_markup=recipe_actions_keyboard(
+            recipe_uid,
+            recipe.get("source_url", ""),
+            lang,
+            is_premium=user_has_premium(user),
+            is_favorite=False,
+        ),
+        disable_web_page_preview=True,
+    )
 
 
 @bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
@@ -4726,8 +4946,10 @@ def api_generate_recipe():
         return err
     body = request.get_json(silent=True) or {}
     prompt = str(body.get("prompt") or "").strip()
-    if not prompt:
-        return jsonify({"ok": False, "error": "Enter a dish or URL"}), 400
+    image_b64 = str(body.get("image_base64") or "").strip()
+    image_mime = str(body.get("image_mime") or "image/jpeg").strip()
+    if not prompt and not image_b64:
+        return jsonify({"ok": False, "error": "Enter a dish, URL, or attach an image"}), 400
 
     allowed, quota_info = consume_weekly_generation(user)
     if not allowed:
@@ -4735,7 +4957,19 @@ def api_generate_recipe():
         return jsonify({"ok": False, "error": clean_err, "quota": quota_info, "premium_required": True}), 429
 
     try:
-        rec = generate_recipe_structured(prompt, lang=user["lang"], active_af=get_active_airfryer(user["telegram_id"]))
+        if image_b64:
+            if "," in image_b64:
+                image_b64 = image_b64.split(",", 1)[1]
+            img_raw = base64.b64decode(image_b64)
+            rec = analyze_image_recipe_structured(
+                image_bytes=img_raw,
+                mime_type=image_mime,
+                caption_text=prompt,
+                lang=user["lang"],
+                active_af=get_active_airfryer(user["telegram_id"]),
+            )
+        else:
+            rec = generate_recipe_structured(prompt, lang=user["lang"], active_af=get_active_airfryer(user["telegram_id"]))
     except Exception as exc:
         if not quota_info.get("is_premium"):
             update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))

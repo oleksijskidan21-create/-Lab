@@ -1260,19 +1260,6 @@ def _call_groq_chat(
         except Exception as exc:
             last_err = str(exc)
 
-    if GROQ_API_KEY:
-        try:
-            txt = _call_groq_chat(
-                sys_prompt="You are an expert air-fryer culinary technologist for ЇжLab. Follow formatting rules strictly.",
-                user_content=sys_prompt,
-                json_mode=False,
-                temperature=0.3,
-                timeout=18,
-            )
-            txt = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", txt)
-            return txt
-        except Exception as g_exc:
-            last_err = f"{last_err} | Groq: {g_exc}"
     raise RuntimeError(last_err)
 
 
@@ -1288,6 +1275,8 @@ def _normalize_recipe_dict(parsed: Dict[str, Any], source_url: str = "") -> Opti
         parsed["steps"] = [str(parsed.get("steps"))] if parsed.get("steps") else []
     if not isinstance(parsed.get("airfryer_steps"), list):
         parsed["airfryer_steps"] = []
+    parsed["chef_tip"] = str(parsed.get("chef_tip") or "").strip()
+    parsed["airfryer_tip"] = str(parsed.get("airfryer_tip") or "").strip()
     norm_ings = []
     for item in parsed.get("ingredients", []):
         if isinstance(item, dict) and item.get("name"):
@@ -1403,11 +1392,12 @@ def generate_recipe_structured(
         f'  "title": "Exact dish name in {lang_name}",\n'
         f'  "servings": 2,\n'
         f'  "ingredients": [{{"name": "Ingredient name", "amount": "weight or volume"}}],\n'
-        f'  "steps": ["Detailed standard cooking step 1", "Detailed standard cooking step 2"],\n'
-        f'  "airfryer_steps": ["Detailed air fryer step 1 with °C & minutes", "Detailed air fryer step 2"],\n'
+        f'  "steps": ["Detailed standard cooking step 1 with fitting culinary emojis", "Detailed standard cooking step 2"],\n'
+        f'  "airfryer_steps": ["Detailed air fryer step 1 with °C, minutes & emojis", "Detailed air fryer step 2"],\n'
         f'  "nutrition_per_serving": {{"kcal": 350, "weight_g": 280, "p": 28.0, "f": 14.0, "c": 22.0}},\n'
         f'  "nutrition_per_100g": {{"kcal": 125, "p": 10.0, "f": 5.0, "c": 7.8}},\n'
-        f'  "airfryer_tip": "Exact air fryer temperature in °C, cooking time in minutes, and flipping/shaking tip in {lang_name}"\n'
+        f'  "chef_tip": "Practical pro chef secret or serving/texture tip for this exact dish in {lang_name} with 2-3 fitting emojis",\n'
+        f'  "airfryer_tip": "Exact air fryer temperature in °C, cooking time in minutes, and flipping/shaking tip in {lang_name} with emojis"\n'
         f'}}'
     )
 
@@ -1462,6 +1452,8 @@ def generate_recipe_structured(
                 parsed["steps"] = [str(parsed.get("steps"))] if parsed.get("steps") else []
             if not isinstance(parsed.get("airfryer_steps"), list):
                 parsed["airfryer_steps"] = []
+            parsed["chef_tip"] = str(parsed.get("chef_tip") or "").strip()
+            parsed["airfryer_tip"] = str(parsed.get("airfryer_tip") or "").strip()
             norm_ings = []
             for item in parsed.get("ingredients", []):
                 if isinstance(item, dict) and item.get("name"):
@@ -1529,6 +1521,8 @@ def generate_recipe_structured(
                                 parsed["steps"] = [str(parsed.get("steps"))] if parsed.get("steps") else []
                             if not isinstance(parsed.get("airfryer_steps"), list):
                                 parsed["airfryer_steps"] = []
+                            parsed["chef_tip"] = str(parsed.get("chef_tip") or "").strip()
+                            parsed["airfryer_tip"] = str(parsed.get("airfryer_tip") or "").strip()
                             norm_ings = []
                             for item in parsed.get("ingredients", []):
                                 if isinstance(item, dict) and item.get("name"):
@@ -1596,11 +1590,12 @@ def analyze_image_recipe_structured(
         f'  "title": "Dish name in {lang_name}",\n'
         f'  "servings": 2,\n'
         f'  "ingredients": [{{"name": "Ingredient name", "amount": "weight or volume"}}],\n'
-        f'  "steps": ["Detailed standard cooking step 1", "Detailed standard cooking step 2"],\n'
-        f'  "airfryer_steps": ["Detailed air fryer step 1 with °C & minutes", "Detailed air fryer step 2"],\n'
+        f'  "steps": ["Detailed standard cooking step 1 with fitting culinary emojis", "Detailed standard cooking step 2"],\n'
+        f'  "airfryer_steps": ["Detailed air fryer step 1 with °C, minutes & emojis", "Detailed air fryer step 2"],\n'
         f'  "nutrition_per_serving": {{"kcal": 350, "weight_g": 280, "p": 28.0, "f": 14.0, "c": 22.0}},\n'
         f'  "nutrition_per_100g": {{"kcal": 125, "p": 10.0, "f": 5.0, "c": 7.8}},\n'
-        f'  "airfryer_tip": "Exact air fryer temperature in °C, cooking time in minutes, and flipping/shaking tip in {lang_name}"\n'
+        f'  "chef_tip": "Practical pro chef secret or serving/texture tip for this exact dish in {lang_name} with 2-3 fitting emojis",\n'
+        f'  "airfryer_tip": "Exact air fryer temperature in °C, cooking time in minutes, and flipping/shaking tip in {lang_name} with emojis"\n'
         f'}}'
     )
 
@@ -1655,6 +1650,8 @@ def analyze_image_recipe_structured(
                 parsed["steps"] = [str(parsed.get("steps"))] if parsed.get("steps") else []
             if not isinstance(parsed.get("airfryer_steps"), list):
                 parsed["airfryer_steps"] = []
+            parsed["chef_tip"] = str(parsed.get("chef_tip") or "").strip()
+            parsed["airfryer_tip"] = str(parsed.get("airfryer_tip") or "").strip()
             norm_ings = []
             for item in parsed.get("ingredients", []):
                 if isinstance(item, dict) and item.get("name"):
@@ -1948,6 +1945,7 @@ def save_recipe_for_user(telegram_id: int, recipe: Dict[str, Any], is_favorite: 
                     {
                         "per_serving": recipe.get("nutrition_per_serving", {}),
                         "per_100g": recipe.get("nutrition_per_100g", {}),
+                        "chef_tip": recipe.get("chef_tip", ""),
                         "airfryer_tip": recipe.get("airfryer_tip", ""),
                         "airfryer_steps": recipe.get("airfryer_steps", []),
                     },
@@ -1979,6 +1977,7 @@ def get_recipe_by_uid(recipe_uid: str) -> Optional[Dict[str, Any]]:
             "steps": json.loads(row["steps_json"] or "[]"),
             "nutrition_per_serving": nut.get("per_serving", {}),
             "nutrition_per_100g": nut.get("per_100g", {}),
+            "chef_tip": nut.get("chef_tip", ""),
             "airfryer_tip": nut.get("airfryer_tip", ""),
             "airfryer_steps": nut.get("airfryer_steps", []),
             "is_favorite": bool(row["is_favorite"]),
@@ -2020,12 +2019,16 @@ def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
         for i in ings
     )
     step_lines = "\n".join(f"{idx}. {st}" for idx, st in enumerate(steps, 1))
+    chef_tip = str(recipe.get("chef_tip") or "").strip()
+    chef_en = f"\n\n👨‍🍳 <b>Chef's Tip:</b> <i>{html_lib.escape(chef_tip)}</i>" if chef_tip else ""
+    chef_ru = f"\n\n👨‍🍳 <b>Совет от шефа:</b> <i>{html_lib.escape(chef_tip)}</i>" if chef_tip else ""
+    chef_uk = f"\n\n👨‍🍳 <b>Порада від шефа:</b> <i>{html_lib.escape(chef_tip)}</i>" if chef_tip else ""
 
     if lang == "en":
         return (
             f"🍳 <b>{title}</b> ({servings} serv.)\n\n"
             f"<b>Ingredients:</b>\n{ing_lines}\n\n"
-            f"<b>Instructions:</b>\n{step_lines}\n\n"
+            f"<b>Instructions:</b>\n{step_lines}{chef_en}\n\n"
             f"🔥 <b>Nutrition per serving:</b> {nps.get('kcal', 300)} kcal (~{nps.get('weight_g', 250)} g) "
             f"(🥩 P: {nps.get('p', 20)} g, 🧈 F: {nps.get('f', 10)} g, 🌾 C: {nps.get('c', 25)} g)\n"
             f"⚖️ <b>Nutrition per 100 g:</b> {n100.get('kcal', 120)} kcal "
@@ -2035,7 +2038,7 @@ def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
         return (
             f"🍳 <b>{title}</b> ({servings} порц.)\n\n"
             f"<b>Ингредиенты:</b>\n{ing_lines}\n\n"
-            f"<b>Приготовление:</b>\n{step_lines}\n\n"
+            f"<b>Приготовление:</b>\n{step_lines}{chef_ru}\n\n"
             f"🔥 <b>КБЖУ на порцию:</b> {nps.get('kcal', 300)} ккал (~{nps.get('weight_g', 250)} г) "
             f"(🥩 Б: {nps.get('p', 20)} г, 🧈 Ж: {nps.get('f', 10)} г, 🌾 У: {nps.get('c', 25)} г)\n"
             f"⚖️ <b>КБЖУ на 100 г:</b> {n100.get('kcal', 120)} ккал "
@@ -2044,7 +2047,7 @@ def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
     return (
         f"🍳 <b>{title}</b> ({servings} порц.)\n\n"
         f"<b>Інгредієнти:</b>\n{ing_lines}\n\n"
-        f"<b>Приготування:</b>\n{step_lines}\n\n"
+        f"<b>Приготування:</b>\n{step_lines}{chef_uk}\n\n"
         f"🔥 <b>КБЖВ на порцію:</b> {nps.get('kcal', 300)} ккал (~{nps.get('weight_g', 250)} г) "
         f"(🥩 Б: {nps.get('p', 20)} г, 🧈 Ж: {nps.get('f', 10)} г, 🌾 В: {nps.get('c', 25)} г)\n"
         f"⚖️ <b>КБЖВ на 100 г:</b> {n100.get('kcal', 120)} ккал "
@@ -4220,6 +4223,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         protRow: "Білки",
         sodiumRow: "Натрій",
         prepTitle: "Приготування",
+        chefTipTitle: "👨‍🍳 Порада від шефа",
         modeStandard: "🍳 Звичайний",
         modeAirfryer: "🍟 Аерогриль",
         adaptingAirfryer: "⏳ Адаптуємо кроки під ваш аерогриль...",
@@ -4289,6 +4293,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         protRow: "Protein",
         sodiumRow: "Sodium",
         prepTitle: "Preparation",
+        chefTipTitle: "👨‍🍳 Chef's Tip",
         modeStandard: "🍳 Standard",
         modeAirfryer: "🍟 Air Fryer",
         adaptingAirfryer: "⏳ Adapting steps for your air fryer...",
@@ -4358,6 +4363,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         protRow: "Белки",
         sodiumRow: "Натрий",
         prepTitle: "Приготовление",
+        chefTipTitle: "👨‍🍳 Совет от шефа",
         modeStandard: "🍳 Обычный",
         modeAirfryer: "🍟 Аэрогриль",
         adaptingAirfryer: "⏳ Адаптируем шаги под ваш аэрогриль...",
@@ -4720,8 +4726,12 @@ MINI_APP_HTML = """<!DOCTYPE html>
         ? `<div style="margin-bottom:8px;"><a href="${esc(rec.source_url)}" target="_blank" rel="noopener noreferrer">${esc(t("openSource"))}</a></div>`
         : "";
 
+      const chefTipHtml = rec.chef_tip
+        ? `<div class="recipe-pill" style="background:#fff8eb;border:1px solid #f3dfb9;color:#5c3d0c;margin-top:10px;"><strong>${esc(t("chefTipTitle"))}:</strong> ${esc(rec.chef_tip)}</div>`
+        : "";
+
       const airTipHtml = (cookingMode === "airfryer" && rec.airfryer_tip)
-        ? `<div class="recipe-pill">🍟 ${rec.airfryer_tip}</div>`
+        ? `<div class="recipe-pill">🍟 ${esc(rec.airfryer_tip)}</div>`
         : "";
 
       container.innerHTML = `
@@ -4846,7 +4856,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
           </div>
           <span class="start-cook-arrow">→</span>
         </div>
-        <div id="recipe-steps-list-container">${stepsHtml}</div>
+        <div id="recipe-steps-list-container">${stepsHtml}
+        ${chefTipHtml}</div>
       `;
     }
 
@@ -5022,7 +5033,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const data = await callApi("/api/collections/rename", "POST", { id: col.id, name: nextName.trim() });
       if (data && data.ok) {
         selectedCollectionFilter = nextName.trim();
-        const SEASONAL_THEMES = [
+        refreshAccount();
+      }
+    }
+
+    const SEASONAL_THEMES = [
       {
         id: "christmas",
         icons: [
@@ -5159,7 +5174,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
           .map(ic => `<span class="s-ico ${ic.cls}" aria-hidden="true">${ic.ch}</span>`)
           .join("");
         const title = (item.label && (item.label[lang] || item.label.uk)) || "";
-        return `<button type="button" class="season-chip${isActive ? " active" : ""}" onclick="selectSeasonalTheme('${item.id}')">${iconsHtml}<span>${escapeHtml(title)}</span></button>`;
+        return `<button type="button" class="season-chip${isActive ? " active" : ""}" onclick="selectSeasonalTheme('${item.id}')">${iconsHtml}<span>${esc(title)}</span></button>`;
       }).join("");
     }
 
@@ -5180,10 +5195,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
     renderSeasonalThemesBar();
     applyAnimatedCulinaryTheme();
     setInterval(applyAnimatedCulinaryTheme, 18000);
-
-    refreshAccount();
-      }
-    }
 
     async function deleteSelectedCollectionInApp() {
       const col = (lastCollections || []).find(c => String(c.name || "").toLowerCase() === selectedCollectionFilter.toLowerCase());
@@ -5428,6 +5439,7 @@ def get_user_recipes_list(telegram_id: int) -> List[Dict[str, Any]]:
             "steps": json.loads(r["steps_json"] or "[]"),
             "nutrition_per_serving": nut.get("per_serving", {}),
             "nutrition_per_100g": nut.get("per_100g", {}),
+            "chef_tip": nut.get("chef_tip", ""),
             "airfryer_tip": nut.get("airfryer_tip", ""),
             "airfryer_steps": nut.get("airfryer_steps", []),
             "is_favorite": bool(r["is_favorite"]),

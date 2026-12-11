@@ -2006,6 +2006,95 @@ def update_recipe_airfryer_steps(recipe_uid: str, af_steps: List[str], af_tip: s
             conn.commit()
 
 
+
+def decorate_ingredient_with_emoji(name: str) -> str:
+    clean = str(name or "").strip()
+    if not clean:
+        return clean
+    if re.match(r"^[\U0001F300-\U0001FAFF\u2600-\u27BF]", clean):
+        return clean
+    low = clean.lower()
+    rules = [
+        (r"куриц|курк|філе куряч|филе кури|chicken|грудк|стегн|бедр|крил|крыл", "🍗"),
+        (r"яловичин|говядин|свинин|м'яс|мяс|фарш|бекон|ковбас|колбас|шинка|ветчин|индейк|індич|beef|pork|meat|bacon", "🥩"),
+        (r"лосос|риб|рыб|тунец|тунц|кревет|кальмар|мид|міді|форел|скумбр|fish|salmon|shrimp|tuna", "🐟"),
+        (r"яйц|яєц|egg|жовт|желт|білок|белок", "🥚"),
+        (r"молок|вершк|сливк|сметан|йогурт|кефір|кефир|milk|cream|yogurt", "🥛"),
+        (r"сир|сыр|пармезан|моцарел|чеддер|фета|творог|cheese|parmesan|mozzarella", "🧀"),
+        (r"масло вершк|сливочн.*масл|butter", "🧈"),
+        (r"олія|масло олив|оливков|растительн|соняшник|подсолнеч|oil|olive", "🫒"),
+        (r"часник|чеснок|garlic", "🧄"),
+        (r"цибул|лук|onion|шалот", "🧅"),
+        (r"помідор|томат|черрі|черри|tomato", "🍅"),
+        (r"картопл|картошк|potato", "🥔"),
+        (r"моркв|морков|carrot", "🥕"),
+        (r"перец.*болгар|солодк.*перец|сладк.*перец|bell pepper|paprika", "🫑"),
+        (r"перец.*чилі|чили|гостр.*перец|остр.*перец|chili|jalapeno", "🌶️"),
+        (r"огір|огур|cucumber", "🥒"),
+        (r"капуст|брокол|броккол|цвітн.*капуст|цветн.*капуст|broccoli|cabbage", "🥦"),
+        (r"гриб|шампіньйон|шампиньон|глив|вешенк|білі гриб|mushroom", "🍄"),
+        (r"лимон|лайм|lemon|lime", "🍋"),
+        (r"апельсин|мандарин|orange", "🍊"),
+        (r"яблук|яблок|apple", "🍎"),
+        (r"банан|banana", "🍌"),
+        (r"полуниц|клубник|ягод|малин|чорниц|черник|вишн|strawberr|berr", "🍓"),
+        (r"авокадо|avocado", "🥑"),
+        (r"зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|шпинат|рукол|салат|herb|parsley|basil|spinach", "🌿"),
+        (r"рис|гречк|вівсян|овсян|круп|кіноа|киноа|rice|oat|quinoa|buckwheat", "🍚"),
+        (r"паста|макарон|спагет|локшин|лапш|pasta|spaghetti|noodle", "🍝"),
+        (r"хліб|хлеб|батон|багет|тост|лаваш|булк|bread|toast|baguette", "🍞"),
+        (r"борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|flour|yeast", "🌾"),
+        (r"цукор|сахар|мед|мёд|сироп|sugar|honey|syrup", "🍯"),
+        (r"шоколад|какао|chocolate|cocoa", "🍫"),
+        (r"горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|насін|семеч|кунжут|nut|almond|walnut|sesame", "🥜"),
+        (r"соєв|соев|соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|sauce|soy|mustard|vinegar", "🥫"),
+        (r"сіль|соль|перець|перец|спец|паприк|карі|карри|орігано|орегано|тим'ян|тимьян|розмарин|salt|pepper|spice", "🧂"),
+        (r"вод|бульйон|бульон|water|broth|stock", "💧"),
+        (r"вино|wine", "🍷"),
+        (r"кава|кофе|coffee", "☕"),
+    ]
+    for pat, emo in rules:
+        if re.search(pat, low):
+            return f"{emo} {clean}"
+    return f"🥗 {clean}"
+
+
+def decorate_step_with_emoji_and_bold(step_text: str, for_html: bool = True) -> str:
+    clean = str(step_text or "").strip()
+    if not clean:
+        return clean
+    low = clean.lower()
+    step_rules = [
+        (r"наріж|нареж|подрібн|измельч|нашинк|поріж|пореж|очист|почист|slice|chop|dice|cut|peel", "🔪"),
+        (r"зміш|смеш|переміш|перемеш|збий|взбей|з'єдна|соедин|замарин|марин|mix|stir|whisk|marinate|combine", "🥣"),
+        (r"розігрій|разогрей|нагрій|нагрей|сковород|обсмаж|обжар|підсмаж|поджар|тушку|туш|fry|sear|saute|pan|skillet", "🍳"),
+        (r"варіть|варит|відвар|отвар|закип|кип'ят|кипят|каструл|кастрюл|boil|simmer|pot", "🍲"),
+        (r"духовк|запік|запек|випік|выпек|oven|bake|roast", "♨️"),
+        (r"аерогрил|аэрогрил|кошик|корзин|air\s*fryer|basket|прех|прогр", "🍟"),
+        (r"подав|подай|прикрас|украс|виклад|вылож|посип|посып|охолод|охлад|serve|garnish|plate", "🍽️"),
+    ]
+    chosen_emo = "👨‍🍳"
+    for pat, emo in step_rules:
+        if re.search(pat, low):
+            chosen_emo = emo
+            break
+
+    has_leading_emoji = bool(re.match(r"^[\U0001F300-\U0001FAFF\u2600-\u27BF]", clean))
+    prefix_emo = "" if has_leading_emoji else f"{chosen_emo} "
+
+    m = re.match(r"^([^,:;.!?—–-]{3,42}?)([,:;.!?—–-]\s*|\s+)(.+)$", clean)
+    if m:
+        lead = m.group(1).strip()
+        sep = m.group(2)
+        rest = m.group(3)
+        if for_html:
+            return f"{prefix_emo}<b>{html_lib.escape(lead)}</b>{html_lib.escape(sep + rest)}"
+        return f"{prefix_emo}{lead}{sep}{rest}"
+    if for_html:
+        return f"{prefix_emo}<b>{html_lib.escape(clean)}</b>"
+    return f"{prefix_emo}{clean}"
+
+
 def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
     title = recipe.get("title", "Рецепт")
     servings = recipe.get("servings", 2)
@@ -2015,10 +2104,15 @@ def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
     n100 = recipe.get("nutrition_per_100g", {})
 
     ing_lines = "\n".join(
-        f"• {i.get('name')} — {i.get('amount')}" if i.get("amount") else f"• {i.get('name')}"
+        f"• {html_lib.escape(decorate_ingredient_with_emoji(i.get('name', '')))} — {html_lib.escape(str(i.get('amount', '')))}"
+        if i.get("amount")
+        else f"• {html_lib.escape(decorate_ingredient_with_emoji(i.get('name', '')))}"
         for i in ings
     )
-    step_lines = "\n".join(f"{idx}. {st}" for idx, st in enumerate(steps, 1))
+    step_lines = "\n".join(
+        f"{idx}. {decorate_step_with_emoji_and_bold(st, for_html=True)}"
+        for idx, st in enumerate(steps, 1)
+    )
     chef_tip = str(recipe.get("chef_tip") or "").strip()
     chef_en = f"\n\n👨‍🍳 <b>Chef's Tip:</b> <i>{html_lib.escape(chef_tip)}</i>" if chef_tip else ""
     chef_ru = f"\n\n👨‍🍳 <b>Совет от шефа:</b> <i>{html_lib.escape(chef_tip)}</i>" if chef_tip else ""
@@ -3013,17 +3107,24 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
         for rr in rec_rows:
             rec = get_recipe_by_uid(rr["recipe_uid"])
             if rec:
+                rk = recipe_actions_keyboard(
+                    rec["recipe_uid"],
+                    rec.get("source_url", ""),
+                    lang,
+                    in_collection=True,
+                    is_premium=user_has_premium(user),
+                    is_favorite=bool(rec.get("is_favorite")),
+                )
+                move_btn_lbl = {
+                    "en": "🔀 Move to another collection",
+                    "ru": "🔀 Переместить в другую коллекцию",
+                    "uk": "🔀 Перемістити в іншу колекцію",
+                }[lang]
+                rk.row(types.InlineKeyboardButton(move_btn_lbl, callback_data=f"colpick_{rec['recipe_uid']}"))
                 bot.send_message(
                     call.message.chat.id,
                     format_recipe_message_html(rec, lang),
-                    reply_markup=recipe_actions_keyboard(
-                        rec["recipe_uid"],
-                        rec.get("source_url", ""),
-                        lang,
-                        in_collection=True,
-                        is_premium=user_has_premium(user),
-                        is_favorite=bool(rec.get("is_favorite")),
-                    ),
+                    reply_markup=rk,
                     disable_web_page_preview=True,
                 )
         return
@@ -3194,10 +3295,11 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
         item_blocks = []
         for ing in ings:
             name = ing.get("name", "")
+            disp_name = decorate_ingredient_with_emoji(name)
             amount = ing.get("amount", "")
             links_html = format_ingredient_store_links_html(name, city, lang=lang)
             amt_part = f" — {amount}" if amount else ""
-            item_blocks.append(f"◻️ {name}{amt_part}\n{links_html}")
+            item_blocks.append(f"◻️ {html_lib.escape(disp_name)}{html_lib.escape(amt_part)}\n{links_html}")
 
         city_stores_data = build_city_stores(city, lang=lang)
         general_links = " · ".join(
@@ -4059,12 +4161,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
   <div id="tab-recipes">
     <div class="card">
-      <div class="seasonal-bar-wrap">
-        <div class="seasonal-bar-title">
-          <span id="lbl-seasonal-themes">🎄 Сезонні та святкові теми</span>
-        </div>
-        <div id="seasonal-themes-strip" class="seasonal-strip"></div>
-      </div>
       <div id="lbl-new-recipe-title" style="font-weight:700; margin-bottom:6px;">✨ Новий рецепт або посилання</div>
       <div class="row">
         <div class="col">
@@ -4160,6 +4256,15 @@ MINI_APP_HTML = """<!DOCTYPE html>
       <div class="row">
         <button id="btn-save-profile" class="action" onclick="saveProfile()">💾 Зберегти Ім'я та Місто</button>
         <button id="btn-refresh-profile" class="action sec" onclick="refreshAccount()">🔄 Оновити</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="seasonal-bar-wrap" style="margin-bottom:0;">
+        <div class="seasonal-bar-title">
+          <span id="lbl-seasonal-themes">🎄 Сезонні та святкові теми</span>
+        </div>
+        <div id="seasonal-themes-strip" class="seasonal-strip"></div>
       </div>
     </div>
 
@@ -4657,6 +4762,85 @@ MINI_APP_HTML = """<!DOCTYPE html>
       }
     }
 
+        function decorateIngJs(rawName) {
+      const clean = String(rawName || "").trim();
+      if (!clean) return "";
+      if (/^[\\u{1F300}-\\u{1FAFF}\\u2600-\\u27BF]/u.test(clean)) return clean;
+      const low = clean.toLowerCase();
+      const rules = [
+        [/куриц|курк|філе куряч|филе кури|chicken|грудк|стегн|бедр|крил|крыл/, "🍗"],
+        [/яловичин|говядин|свинин|м'яс|мяс|фарш|бекон|ковбас|колбас|шинка|ветчин|индейк|індич|beef|pork|meat|bacon/, "🥩"],
+        [/лосос|риб|рыб|тунец|тунц|кревет|кальмар|мид|міді|форел|скумбр|fish|salmon|shrimp|tuna/, "🐟"],
+        [/яйц|яєц|egg|жовт|желт|білок|белок/, "🥚"],
+        [/молок|вершк|сливк|сметан|йогурт|кефір|кефир|milk|cream|yogurt/, "🥛"],
+        [/сир|сыр|пармезан|моцарел|чеддер|фета|творог|cheese|parmesan|mozzarella/, "🧀"],
+        [/масло вершк|сливочн.*масл|butter/, "🧈"],
+        [/олія|масло олив|оливков|растительн|соняшник|подсолнеч|oil|olive/, "🫒"],
+        [/часник|чеснок|garlic/, "🧄"],
+        [/цибул|лук|onion|шалот/, "🧅"],
+        [/помідор|томат|черрі|черри|tomato/, "🍅"],
+        [/картопл|картошк|potato/, "🥔"],
+        [/моркв|морков|carrot/, "🥕"],
+        [/перец.*болгар|солодк.*перец|сладк.*перец|bell pepper|paprika/, "🫑"],
+        [/перец.*чилі|чили|гостр.*перец|остр.*перец|chili|jalapeno/, "🌶️"],
+        [/огір|огур|cucumber/, "🥒"],
+        [/капуст|брокол|броккол|цвітн.*капуст|цветн.*капуст|broccoli|cabbage/, "🥦"],
+        [/гриб|шампіньйон|шампиньон|глив|вешенк|білі гриб|mushroom/, "🍄"],
+        [/лимон|лайм|lemon|lime/, "🍋"],
+        [/апельсин|мандарин|orange/, "🍊"],
+        [/яблук|яблок|apple/, "🍎"],
+        [/банан|banana/, "🍌"],
+        [/полуниц|клубник|ягод|малин|чорниц|черник|вишн|strawberr|berr/, "🍓"],
+        [/авокадо|avocado/, "🥑"],
+        [/зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|шпинат|рукол|салат|herb|parsley|basil|spinach/, "🌿"],
+        [/рис|гречк|вівсян|овсян|круп|кіноа|киноа|rice|oat|quinoa|buckwheat/, "🍚"],
+        [/паста|макарон|спагет|локшин|лапш|pasta|spaghetti|noodle/, "🍝"],
+        [/хліб|хлеб|батон|багет|тост|лаваш|булк|bread|toast|baguette/, "🍞"],
+        [/борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|flour|yeast/, "🌾"],
+        [/цукор|сахар|мед|мёд|сироп|sugar|honey|syrup/, "🍯"],
+        [/шоколад|какао|chocolate|cocoa/, "🍫"],
+        [/горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|насін|семеч|кунжут|nut|almond|walnut|sesame/, "🥜"],
+        [/соєв|соев|соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|sauce|soy|mustard|vinegar/, "🥫"],
+        [/сіль|соль|перець|перец|спец|паприк|карі|карри|орігано|орегано|тим'ян|тимьян|розмарин|salt|pepper|spice/, "🧂"],
+        [/вод|бульйон|бульон|water|broth|stock/, "💧"],
+        [/вино|wine/, "🍷"],
+        [/кава|кофе|coffee/, "☕"]
+      ];
+      for (const [pat, emo] of rules) {
+        if (pat.test(low)) return `${emo} ${clean}`;
+      }
+      return `🥗 ${clean}`;
+    }
+
+    function formatStepHtmlJs(rawStep) {
+      const clean = String(rawStep || "").trim();
+      if (!clean) return "";
+      const low = clean.toLowerCase();
+      const rules = [
+        [/наріж|нареж|подрібн|измельч|нашинк|поріж|пореж|очист|почист|slice|chop|dice|cut|peel/, "🔪"],
+        [/зміш|смеш|переміш|перемеш|збий|взбей|з'єдна|соедин|замарин|марин|mix|stir|whisk|marinate|combine/, "🥣"],
+        [/розігрій|разогрей|нагрій|нагрей|сковород|обсмаж|обжар|підсмаж|поджар|тушку|туш|fry|sear|saute|pan|skillet/, "🍳"],
+        [/варіть|варит|відвар|отвар|закип|кип'ят|кипят|каструл|кастрюл|boil|simmer|pot/, "🍲"],
+        [/духовк|запік|запек|випік|выпек|oven|bake|roast/, "♨️"],
+        [/аерогрил|аэрогрил|кошик|корзин|air\s*fryer|basket|прех|прогр/, "🍟"],
+        [/подав|подай|прикрас|украс|виклад|вылож|посип|посып|охолод|охлад|serve|garnish|plate/, "🍽️"]
+      ];
+      let emo = "👨‍🍳";
+      for (const [pat, icon] of rules) {
+        if (pat.test(low)) {
+          emo = icon;
+          break;
+        }
+      }
+      const hasLeadEmo = /^[\\u{1F300}-\\u{1FAFF}\\u2600-\\u27BF]/u.test(clean);
+      const prefix = hasLeadEmo ? "" : `${emo} `;
+      const m = clean.match(/^([^,:;.!?—–-]{3,42}?)([,:;.!?—–-]\s*|\s+)(.+)$/);
+      if (m) {
+        return `${prefix}<strong>${esc(m[1].trim())}</strong>${esc(m[2] + m[3])}`;
+      }
+      return `${prefix}<strong>${esc(clean)}</strong>`;
+    }
+
     function renderSingleActiveRecipe(rec) {
       const container = document.getElementById("active-recipe-container");
       if (!container) return;
@@ -4704,7 +4888,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const ings = rec.ingredients || [];
       const ingRowsHtml = ings.map(i => `
         <div class="ing-row-item">
-          <span>${esc(i.name)}</span>
+          <span>${esc(decorateIngJs(i.name))}</span>
           <span class="ing-amt-val">${esc(scaleAmountString(i.amount || "", ratio))}</span>
         </div>
       `).join("");
@@ -4718,7 +4902,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const stepsHtml = activeSteps.map((st, idx) => `
         <div class="step-card-box">
           <span class="step-num-badge">${idx + 1}</span>
-          <div>${esc(st)}</div>
+          <div>${formatStepHtmlJs(st)}</div>
         </div>
       `).join("");
 
@@ -4939,6 +5123,20 @@ MINI_APP_HTML = """<!DOCTYPE html>
       }
     }
 
+    async function moveRecipeToCollectionInApp(recipeUid, targetColName) {
+      const data = await callApi("/api/recipes/collection", "POST", {
+        recipe_uid: recipeUid,
+        collection_name: targetColName || ""
+      });
+      if (data && data.ok) {
+        if (data.collections) renderCollectionsChips(data.collections);
+        if (data.recipes) renderCollectionRecipesList(data.recipes);
+        if (activeRecipe && activeRecipe.recipe_uid === recipeUid) {
+          activeRecipe.collection_name = targetColName || "";
+        }
+      }
+    }
+
     function renderCollectionRecipesList(recipes) {
       const colFeed = document.getElementById("collections-feed");
       lastRecipes = recipes || [];
@@ -4953,15 +5151,35 @@ MINI_APP_HTML = """<!DOCTYPE html>
         return;
       }
 
+      const noColLabel = currentLang === "en" ? "— No collection —" : (currentLang === "ru" ? "— Без коллекции —" : "— Без колекції —");
+      const moveLabel = currentLang === "en" ? "📁 Folder:" : (currentLang === "ru" ? "📁 Папка:" : "📁 Папка:");
+
       colFeed.innerHTML = "";
       filtered.forEach(r => {
         const kcalVal = (r.nutrition_per_serving && r.nutrition_per_serving.kcal) ? `${r.nutrition_per_serving.kcal} ${t("kcalUnit")}` : "";
+        const curCol = String(r.collection_name || "").trim();
+        const optsHtml = [
+          `<option value="" ${!curCol ? "selected" : ""}>${esc(noColLabel)}</option>`,
+          ...(lastCollections || []).map(c => {
+            const cName = String(c.name || "").trim();
+            const isSel = curCol.toLowerCase() === cName.toLowerCase();
+            return `<option value="${esc(cName)}" ${isSel ? "selected" : ""}>📁 ${esc(cName)}</option>`;
+          })
+        ].join("");
+
         const row = document.createElement("div");
         row.className = "col-item-row";
         row.innerHTML = `
-          <div>
+          <div style="flex:1; min-width:170px;">
             <div><strong>🍳 ${esc(r.title)}</strong></div>
             <div class="muted">${esc(r.servings || 2)} ${esc(t("portionsCountLbl"))}${kcalVal ? " · " + esc(kcalVal) : ""}</div>
+            <div style="margin-top:6px; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <span class="muted" style="font-size:12px;">${esc(moveLabel)}</span>
+              <select
+                style="padding:5px 8px; border-radius:8px; border:1px solid #cfd6df; font-size:12px; background:#fff; color:#1c2026;"
+                onchange="moveRecipeToCollectionInApp('${esc(r.recipe_uid)}', this.value)"
+              >${optsHtml}</select>
+            </div>
           </div>
           <button class="action" onclick="selectRecipeFromCollection('${esc(r.recipe_uid)}')">${esc(t("openRecipeBtn"))}</button>
         `;
@@ -5188,6 +5406,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const inp = document.getElementById("inp-recipe-prompt");
       if (inp) {
         inp.value = (item.prompt && (item.prompt[lang] || item.prompt.uk)) || "";
+        switchTab("recipes");
         inp.focus();
       }
     }

@@ -3597,8 +3597,116 @@ MINI_APP_HTML = """<!DOCTYPE html>
       position: relative;
       z-index: 1;
     }
+    .seasonal-bar-wrap {
+      margin-bottom: 10px;
+    }
+    .seasonal-bar-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: #6b6359;
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .seasonal-strip {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding: 2px 2px 6px;
+      scrollbar-width: none;
+    }
+    .seasonal-strip::-webkit-scrollbar {
+      display: none;
+    }
+    .season-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 999px;
+      border: 1px solid #e6dac8;
+      background: #fffdf9;
+      color: #1f1b16;
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      cursor: pointer;
+      box-shadow: 0 2px 6px rgba(28, 32, 38, 0.04);
+      transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease, background 0.18s ease;
+    }
+    .season-chip:hover {
+      transform: translateY(-1px);
+      border-color: #d96b27;
+      box-shadow: 0 4px 12px rgba(217, 107, 39, 0.12);
+    }
+    .season-chip.active {
+      background: linear-gradient(135deg, #fff3e4 0%, #ffe7cc 100%);
+      border-color: #d96b27;
+      color: #8f3b08;
+      box-shadow: 0 4px 12px rgba(217, 107, 39, 0.16);
+    }
+    .s-ico {
+      display: inline-block;
+      font-size: 15px;
+      line-height: 1;
+    }
+    .s-anim-tree {
+      animation: ijlabTreeGlow 2.4s ease-in-out infinite;
+    }
+    .s-anim-bauble {
+      transform-origin: top center;
+      animation: ijlabBaubleSwing 2.2s ease-in-out infinite;
+    }
+    .s-anim-snow {
+      animation: ijlabSnowSpin 5.5s linear infinite;
+    }
+    .s-anim-bloom {
+      animation: ijlabBloomPulse 2.6s ease-in-out infinite;
+    }
+    .s-anim-sun {
+      animation: ijlabSunPulse 3.2s ease-in-out infinite;
+    }
+    .s-anim-leaf {
+      animation: ijlabLeafSway 2.8s ease-in-out infinite;
+    }
+    .s-anim-heart {
+      animation: ijlabHeartBeat 1.8s ease-in-out infinite;
+    }
+    @keyframes ijlabTreeGlow {
+      0%, 100% { transform: scale(1); filter: drop-shadow(0 0 0 rgba(255, 195, 55, 0)); }
+      50% { transform: scale(1.12); filter: drop-shadow(0 0 6px rgba(255, 190, 45, 0.85)); }
+    }
+    @keyframes ijlabBaubleSwing {
+      0%, 100% { transform: rotate(-12deg); }
+      50% { transform: rotate(12deg); }
+    }
+    @keyframes ijlabSnowSpin {
+      0% { transform: rotate(0deg) scale(1); }
+      50% { transform: rotate(180deg) scale(1.1); }
+      100% { transform: rotate(360deg) scale(1); }
+    }
+    @keyframes ijlabBloomPulse {
+      0%, 100% { transform: scale(1) rotate(-4deg); }
+      50% { transform: scale(1.14) rotate(6deg); }
+    }
+    @keyframes ijlabSunPulse {
+      0%, 100% { transform: scale(1) rotate(0deg); filter: drop-shadow(0 0 0 rgba(255, 175, 30, 0)); }
+      50% { transform: scale(1.12) rotate(12deg); filter: drop-shadow(0 0 6px rgba(255, 175, 30, 0.7)); }
+    }
+    @keyframes ijlabLeafSway {
+      0%, 100% { transform: translateY(0) rotate(-8deg); }
+      50% { transform: translateY(-2px) rotate(10deg); }
+    }
+    @keyframes ijlabHeartBeat {
+      0%, 100% { transform: scale(1); }
+      35% { transform: scale(1.18); }
+      65% { transform: scale(0.96); }
+    }
     @media (prefers-reduced-motion: reduce) {
-      body.anim-theme-active, .anim-glyph {
+      body.anim-theme-active, .anim-glyph,
+      .s-anim-tree, .s-anim-bauble, .s-anim-snow,
+      .s-anim-bloom, .s-anim-sun, .s-anim-leaf, .s-anim-heart {
         animation: none !important;
       }
     }
@@ -3948,6 +4056,12 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
   <div id="tab-recipes">
     <div class="card">
+      <div class="seasonal-bar-wrap">
+        <div class="seasonal-bar-title">
+          <span id="lbl-seasonal-themes">🎄 Сезонні та святкові теми</span>
+        </div>
+        <div id="seasonal-themes-strip" class="seasonal-strip"></div>
+      </div>
       <div id="lbl-new-recipe-title" style="font-weight:700; margin-bottom:6px;">✨ Новий рецепт або посилання</div>
       <div class="row">
         <div class="col">
@@ -4319,6 +4433,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
       setTxt("tab-btn-collections", t("tabCollections"));
       setTxt("tab-btn-airfryers", t("tabAirfryers"));
       setTxt("tab-btn-account", t("tabAccount"));
+      setTxt("lbl-seasonal-themes", currentLang === "en" ? "🎄 Seasonal & Holiday Themes" : (currentLang === "ru" ? "🎄 Сезонные и праздничные темы" : "🎄 Сезонні та святкові теми"));
+      if (typeof renderSeasonalThemesBar === "function") renderSeasonalThemesBar();
       setTxt("lbl-new-recipe-title", t("newRecipeTitle"));
       setPh("inp-recipe-prompt", t("recipePlaceholder"));
       setTxt("btn-create-recipe", t("createBtn"));
@@ -4906,27 +5022,162 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const data = await callApi("/api/collections/rename", "POST", { id: col.id, name: nextName.trim() });
       if (data && data.ok) {
         selectedCollectionFilter = nextName.trim();
-        const ANIM_THEMES = [
+        const SEASONAL_THEMES = [
+      {
+        id: "christmas",
+        icons: [
+          { ch: "🎄", cls: "s-anim-tree" },
+          { ch: "🔮", cls: "s-anim-bauble" }
+        ],
+        label: { uk: "Різдво і Новий рік", en: "Christmas & New Year", ru: "Рождество и Новый год" },
+        prompt: {
+          uk: "Святкова страва до Різдва та Нового року",
+          en: "Festive Christmas and New Year dish",
+          ru: "Праздничное блюдо к Рождеству и Новому году"
+        },
+        bg: "linear-gradient(135deg, #f5fbf7 0%, #eef6f0 50%, #fdf6ee 100%)",
+        glyphs: ["🎄", "🔮", "✨", "❄️"]
+      },
+      {
+        id: "winter",
+        icons: [{ ch: "❄️", cls: "s-anim-snow" }],
+        label: { uk: "Зима", en: "Winter", ru: "Зима" },
+        prompt: {
+          uk: "Зимова зігріваюча ситна страва",
+          en: "Cozy warming winter comfort dish",
+          ru: "Зимнее согревающее сытное блюдо"
+        },
+        bg: "linear-gradient(135deg, #f4f9fd 0%, #e8f2fa 50%, #f7fbff 100%)",
+        glyphs: ["❄️", "🍲", "🧣", "✨"]
+      },
+      {
+        id: "easter",
+        icons: [
+          { ch: "🌷", cls: "s-anim-bloom" },
+          { ch: "🥚", cls: "s-anim-bauble" }
+        ],
+        label: { uk: "Великдень", en: "Easter", ru: "Пасха" },
+        prompt: {
+          uk: "Святкова страва або випічка до Великодня",
+          en: "Traditional festive Easter dish or baking",
+          ru: "Праздничное блюдо или выпечка на Пасху"
+        },
+        bg: "linear-gradient(135deg, #fffaf0 0%, #fdf1db 50%, #f8fbf2 100%)",
+        glyphs: ["🌷", "🥚", "🌿", "✨"]
+      },
+      {
+        id: "spring",
+        icons: [{ ch: "🌸", cls: "s-anim-bloom" }],
+        label: { uk: "Весна", en: "Spring", ru: "Весна" },
+        prompt: {
+          uk: "Легка весняна страва зі свіжою зеленню та овочами",
+          en: "Light fresh spring dish with herbs and vegetables",
+          ru: "Лёгкое весеннее блюдо со свежей зеленью и овощами"
+        },
+        bg: "linear-gradient(135deg, #f6fbf7 0%, #e9f5ec 50%, #fff7fa 100%)",
+        glyphs: ["🌸", "🥗", "🌿", "🍋"]
+      },
+      {
+        id: "summer",
+        icons: [{ ch: "☀️", cls: "s-anim-sun" }],
+        label: { uk: "Літо і гриль", en: "Summer & Grill", ru: "Лето и гриль" },
+        prompt: {
+          uk: "Літня страва на грилі або освіжаюча легка закуска",
+          en: "Summer grill dish or refreshing light meal",
+          ru: "Летнее блюдо на гриле или освежающая лёгкая закуска"
+        },
+        bg: "linear-gradient(135deg, #fffbf0 0%, #fff2d6 50%, #f6fbf4 100%)",
+        glyphs: ["☀️", "🍉", "🔥", "🥗"]
+      },
+      {
+        id: "autumn",
+        icons: [{ ch: "🍂", cls: "s-anim-leaf" }],
+        label: { uk: "Осінь", en: "Autumn", ru: "Осень" },
+        prompt: {
+          uk: "Затишна осіння страва з гарбуза, грибів або яблук",
+          en: "Cozy autumn recipe with pumpkin, mushrooms, or apples",
+          ru: "Уютное осеннее блюдо из тыквы, грибов или яблок"
+        },
+        bg: "linear-gradient(135deg, #fff8f1 0%, #fcede0 50%, #fbf5ec 100%)",
+        glyphs: ["🍂", "🎃", "🍄", "🥧"]
+      },
+      {
+        id: "romantic",
+        icons: [{ ch: "💖", cls: "s-anim-heart" }],
+        label: { uk: "Романтична вечеря", en: "Romantic Dinner", ru: "Романтический ужин" },
+        prompt: {
+          uk: "Вишукана вечеря на двох",
+          en: "Elegant romantic dinner for two",
+          ru: "Изысканный романтический ужин на двоих"
+        },
+        bg: "linear-gradient(135deg, #fff6f8 0%, #fcebf0 50%, #fff9f5 100%)",
+        glyphs: ["💖", "🕯️", "🍷", "✨"]
+      }
+    ];
+
+    let selectedSeasonalThemeId = "";
+
+    const ANIM_THEMES = [
       { bg: "linear-gradient(135deg, #fbf8f3 0%, #f7efe2 50%, #fbf6ee 100%)", glyphs: ["🍳", "🌿", "🍅", "✨"] },
       { bg: "linear-gradient(135deg, #fff9f2 0%, #fcefe1 50%, #fff7ed 100%)", glyphs: ["🍟", "🧄", "🥕", "🔥"] },
       { bg: "linear-gradient(135deg, #f6fbf7 0%, #e9f5ec 50%, #f4faf5 100%)", glyphs: ["🥗", "🥑", "🍋", "🌿"] }
     ];
     let animThemeIdx = 0;
 
-    function applyAnimatedCulinaryTheme() {
+    function applyThemeVisuals(bg, glyphsList) {
       document.body.classList.add("anim-theme-active");
-      const theme = ANIM_THEMES[animThemeIdx % ANIM_THEMES.length];
-      document.body.style.backgroundImage = theme.bg;
+      document.body.style.backgroundImage = bg;
       const layer = document.getElementById("ijlab-anim-layer");
-      if (layer) {
+      if (layer && Array.isArray(glyphsList) && glyphsList.length) {
         const glyphs = layer.querySelectorAll(".anim-glyph");
         glyphs.forEach((el, i) => {
-          el.textContent = theme.glyphs[i % theme.glyphs.length];
+          el.textContent = glyphsList[i % glyphsList.length];
         });
       }
+    }
+
+    function applyAnimatedCulinaryTheme() {
+      if (selectedSeasonalThemeId) {
+        const activeTheme = SEASONAL_THEMES.find(x => x.id === selectedSeasonalThemeId);
+        if (activeTheme) {
+          applyThemeVisuals(activeTheme.bg, activeTheme.glyphs);
+          return;
+        }
+      }
+      const theme = ANIM_THEMES[animThemeIdx % ANIM_THEMES.length];
+      applyThemeVisuals(theme.bg, theme.glyphs);
       animThemeIdx += 1;
     }
 
+    function renderSeasonalThemesBar() {
+      const strip = document.getElementById("seasonal-themes-strip");
+      if (!strip) return;
+      const lang = I18N[currentLang] ? currentLang : "uk";
+      strip.innerHTML = SEASONAL_THEMES.map(item => {
+        const isActive = selectedSeasonalThemeId === item.id;
+        const iconsHtml = item.icons
+          .map(ic => `<span class="s-ico ${ic.cls}" aria-hidden="true">${ic.ch}</span>`)
+          .join("");
+        const title = (item.label && (item.label[lang] || item.label.uk)) || "";
+        return `<button type="button" class="season-chip${isActive ? " active" : ""}" onclick="selectSeasonalTheme('${item.id}')">${iconsHtml}<span>${escapeHtml(title)}</span></button>`;
+      }).join("");
+    }
+
+    function selectSeasonalTheme(themeId) {
+      const lang = I18N[currentLang] ? currentLang : "uk";
+      const item = SEASONAL_THEMES.find(x => x.id === themeId);
+      if (!item) return;
+      selectedSeasonalThemeId = item.id;
+      renderSeasonalThemesBar();
+      applyThemeVisuals(item.bg, item.glyphs);
+      const inp = document.getElementById("inp-recipe-prompt");
+      if (inp) {
+        inp.value = (item.prompt && (item.prompt[lang] || item.prompt.uk)) || "";
+        inp.focus();
+      }
+    }
+
+    renderSeasonalThemesBar();
     applyAnimatedCulinaryTheme();
     setInterval(applyAnimatedCulinaryTheme, 18000);
 

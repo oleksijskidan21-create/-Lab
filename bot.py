@@ -965,7 +965,7 @@ def fetch_url_recipe_context(url: str) -> str:
         ),
         "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
     }
-    collected: List[str] = []
+    collected: List[str] = [f"Source URL: {url}"]
 
     parsed_u = urlparse(url)
     host = (parsed_u.netloc or "").lower()
@@ -1248,8 +1248,9 @@ def generate_recipe_structured(
     sys_prompt = (
         f"You are an expert chef and nutritionist for the ЇжLab culinary app. "
         f"Respond strictly in {lang_name}. "
-        f"Generate an authentic, accurate, detailed recipe strictly for the exact dish or recipe link requested by the user "
-        f"(never substitute with an unrelated dish!). "
+        f"CRITICAL RULE: Generate a recipe STRICTLY matching the dish, caption, or video link provided by the user. "
+        f"NEVER invent or substitute a generic or unrelated dish (like salmon & broccoli) when a link or specific dish is given! "
+        f"If a URL (such as Instagram Reels, TikTok, YouTube, Pinterest, or a blog link) has limited or no public text/caption available, infer the most plausible dish/theme from the URL slug/context if present, or clearly reflect the requested dish/video without silently swapping to an unrelated meal. "
         f"Calculate realistic calories (kcal) and macros (protein p, fat f, carbs c) per 100g and per serving based on the actual ingredients. "
         f"{af_clause} "
         f"Return ONLY valid JSON with these exact keys:\n"

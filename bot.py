@@ -61,6 +61,8 @@ WEEK_SECONDS = 7 * 86400
 
 DEFAULT_LANG = "uk"
 DEFAULT_CITY = "Запоріжжя"
+DEVELOPER_USERNAME = (os.getenv("DEVELOPER_USERNAME") or "ijlab_support").lstrip("@").strip()
+SUPPORT_EMAIL = (os.getenv("SUPPORT_EMAIL") or "support@ijlab.app").strip()
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 app = Flask(__name__)
@@ -2627,6 +2629,27 @@ def _render_favorites_list_message(telegram_id: int, lang: str, page: int = 0) -
 # ==============================================================================
 # Обробники Telegram Bot
 # ==============================================================================
+
+@bot.message_handler(commands=["timer"])
+def handle_timer_command(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    lang = user["lang"]
+    parts = (message.text or "").split(maxsplit=1)
+    mins = 10
+    if len(parts) > 1:
+        m = re.search(r"(\d{1,3})", parts[1])
+        if m:
+            mins = max(1, min(240, int(m.group(1))))
+    kb = types.InlineKeyboardMarkup()
+    app_url = build_user_webapp_url(user["telegram_id"])
+    kb.row(types.InlineKeyboardButton({"en": f"⏱ Open Timer ({mins} min)", "ru": f"⏱ Открыть таймер ({mins} мин)", "uk": f"⏱ Відкрити таймер ({mins} хв)"}[lang], web_app=types.WebAppInfo(url=app_url)))
+    msg = {
+        "en": f"⏱ <b>Timer ready for {mins} min!</b> Open <b>ЇжLab App</b> to run the live ring timer with sound & vibration, or set any minutes via <code>/timer 15</code>.",
+        "ru": f"⏱ <b>Таймер на {mins} мин готов!</b> Откройте <b>ЇжLab App</b> для живого таймера с кольцом прогресса и сигналом, или укажите минуты через <code>/timer 15</code>.",
+        "uk": f"⏱ <b>Таймер на {mins} хв готовий!</b> Відкрийте <b>ЇжLab App</b> для живого таймера з кільцем прогресу та звуковим сигналом або вкажіть хвилини через <code>/timer 15</code>.",
+    }[lang]
+    bot.send_message(message.chat.id, msg, reply_markup=kb)
+
 @bot.message_handler(commands=["start"])
 def handle_start(message: types.Message) -> None:
     user = get_or_create_user(
@@ -4134,6 +4157,128 @@ MINI_APP_HTML = """<!DOCTYPE html>
       flex-wrap: wrap;
     }
     .col-item-row:first-child { border-top: none; padding-top: 0; }
+
+    .fb-trigger-btn {
+      width: 100%;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 13px 15px;
+      border-radius: 12px;
+      border: 1px solid #e6d8c7;
+      background: linear-gradient(135deg, #fffdf9 0%, #fff4e6 100%);
+      color: #1c2026;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: transform 0.14s ease, border-color 0.15s ease;
+    }
+    .fb-trigger-btn:active { transform: scale(0.985); }
+    .fb-trigger-arrow {
+      font-size: 18px;
+      font-weight: 800;
+      color: #c85a32;
+    }
+    .fb-modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(20, 23, 28, 0.55);
+      z-index: 9999;
+      align-items: flex-end;
+      justify-content: center;
+      padding: 12px;
+    }
+    .fb-modal-backdrop.open {
+      display: flex;
+    }
+    .fb-modal-sheet {
+      width: 100%;
+      max-width: 500px;
+      background: #ffffff;
+      color: #1c2026;
+      border-radius: 20px;
+      padding: 18px 16px 22px;
+      border: 1px solid #e6e0d6;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.22);
+      animation: fbSlideUp 0.2s ease-out;
+    }
+    @keyframes fbSlideUp {
+      from { transform: translateY(28px); opacity: 0.6; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+    .fb-modal-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .fb-modal-title {
+      font-size: 17px;
+      font-weight: 800;
+      color: #1c2026;
+    }
+    .fb-modal-close {
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      border: 1px solid #e6e0d6;
+      background: #fbf8f3;
+      color: #5b6370;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .fb-cat-row {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .fb-cat-btn {
+      flex: 1;
+      padding: 8px 6px;
+      border-radius: 10px;
+      border: 1px solid #dfd7cb;
+      background: #fbf8f3;
+      color: #2b3038;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .fb-cat-btn.active {
+      background: #fff1e6;
+      border-color: #c85a32;
+      color: #a8431f;
+    }
+    .fb-textarea {
+      width: 100%;
+      padding: 11px 12px;
+      border-radius: 12px;
+      border: 1px solid #cfd6df;
+      font-size: 14px;
+      font-family: inherit;
+      background: #fff;
+      color: #1c2026;
+      resize: none;
+      margin-bottom: 10px;
+    }
+    .fb-textarea:focus {
+      outline: none;
+      border-color: #c85a32;
+    }
+    .fb-direct-box {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid #efe9df;
+      text-align: center;
+    }
+    .fb-direct-links {
+      display: flex;
+      gap: 8px;
+      justify-content: center;
+      flex-wrap: wrap;
+      margin-top: 8px;
+    }
   </style>
 </head>
 <body>
@@ -4274,6 +4419,37 @@ MINI_APP_HTML = """<!DOCTYPE html>
       <div class="row">
         <button id="btn-prem-30" class="action sec" onclick="requestInvoice('30')">⭐ 30 днів — 150 Stars</button>
         <button id="btn-prem-365" class="action" onclick="requestInvoice('365')">👑 1 рік (365 днів) — 1299 Stars</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <button type="button" class="fb-trigger-btn" onclick="openFeedbackModal()">
+        <span id="lbl-fb-trigger">💡 Ідеї та зв'язок з розробником</span>
+        <span class="fb-trigger-arrow">›</span>
+      </button>
+    </div>
+  </div>
+
+  <div id="fb-modal" class="fb-modal-backdrop" onclick="closeFeedbackBackdrop(event)">
+    <div class="fb-modal-sheet">
+      <div class="fb-modal-head">
+        <div id="lbl-fb-modal-title" class="fb-modal-title">💡 Ідеї та зв'язок з розробником</div>
+        <button type="button" class="fb-modal-close" onclick="closeFeedbackModal()">✕</button>
+      </div>
+      <div class="fb-cat-row">
+        <button type="button" id="fb-cat-idea" class="fb-cat-btn active" data-cat="idea" onclick="selectFbCategory(this)">💡 Ідея</button>
+        <button type="button" id="fb-cat-bug" class="fb-cat-btn" data-cat="bug" onclick="selectFbCategory(this)">🐞 Помилка</button>
+        <button type="button" id="fb-cat-other" class="fb-cat-btn" data-cat="other" onclick="selectFbCategory(this)">💬 Питання</button>
+      </div>
+      <textarea id="fb-message-input" class="fb-textarea" rows="4" maxlength="1200" placeholder="Опишіть пропозицію щодо рецептів, аерогрилю чи роботи ЇжLab..."></textarea>
+      <div id="fb-status-msg" class="muted" style="margin-bottom:8px;"></div>
+      <button type="button" id="btn-fb-submit" class="primary-cta-btn" style="margin-bottom:0;" onclick="submitFeedbackInApp()">📩 Надіслати розробнику</button>
+      <div class="fb-direct-box">
+        <div id="lbl-fb-direct" class="muted" style="font-size:12px;">Або зв'яжіться напряму:</div>
+        <div class="fb-direct-links">
+          <button type="button" id="btn-fb-tg" class="action sec" onclick="openDevTelegram()">✈️ Telegram</button>
+          <button type="button" id="btn-fb-email" class="action sec" onclick="copyDevEmail()">📧 Скопіювати Email</button>
+        </div>
       </div>
     </div>
   </div>
@@ -4566,6 +4742,138 @@ MINI_APP_HTML = """<!DOCTYPE html>
       setHtml("lbl-prem-desc", t("premDesc"));
       setTxt("btn-prem-30", t("prem30Btn"));
       setTxt("btn-prem-365", t("prem365Btn"));
+      setTxt("lbl-fb-trigger", t("fbTrigger"));
+      setTxt("lbl-fb-modal-title", t("fbModalTitle"));
+      setTxt("fb-cat-idea", t("fbCatIdea"));
+      setTxt("fb-cat-bug", t("fbCatBug"));
+      setTxt("fb-cat-other", t("fbCatOther"));
+      setPh("fb-message-input", t("fbPlaceholder"));
+      setTxt("btn-fb-submit", t("fbSubmitBtn"));
+      setTxt("lbl-fb-direct", t("fbDirectLbl"));
+      setTxt("btn-fb-email", t("fbCopyEmailBtn"));
+    }
+
+    let fbSelectedCategory = "idea";
+    let devTelegramUsername = "__DEV_USERNAME__";
+    let devSupportEmail = "__DEV_EMAIL__";
+
+    function openFeedbackModal() {
+      const modal = document.getElementById("fb-modal");
+      const statusEl = document.getElementById("fb-status-msg");
+      if (statusEl) {
+        statusEl.classList.remove("err-text");
+        statusEl.textContent = "";
+      }
+      if (modal) modal.classList.add("open");
+      try {
+        if (tg && tg.HapticFeedback && tg.HapticFeedback.impactOccurred) {
+          tg.HapticFeedback.impactOccurred("light");
+        }
+      } catch (e) {}
+    }
+
+    function closeFeedbackModal() {
+      const modal = document.getElementById("fb-modal");
+      if (modal) modal.classList.remove("open");
+    }
+
+    function closeFeedbackBackdrop(e) {
+      if (e && e.target && e.target.id === "fb-modal") {
+        closeFeedbackModal();
+      }
+    }
+
+    function selectFbCategory(btn) {
+      document.querySelectorAll(".fb-cat-btn").forEach(b => b.classList.remove("active"));
+      if (btn) {
+        btn.classList.add("active");
+        fbSelectedCategory = btn.getAttribute("data-cat") || "idea";
+      }
+    }
+
+    function openDevTelegram() {
+      const uname = (devTelegramUsername || "ijlab_support").replace(/^@/, "");
+      const prefill = encodeURIComponent("ЇжLab: ");
+      const url = `https://t.me/${uname}?text=${prefill}`;
+      if (tg && tg.openTelegramLink) {
+        tg.openTelegramLink(url);
+      } else {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    }
+
+    function copyDevEmail() {
+      const email = devSupportEmail || "support@ijlab.app";
+      const doneMsg = t("fbEmailCopied").replace("{email}", email);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(email).then(() => {
+          if (tg && tg.showAlert) tg.showAlert(doneMsg);
+          else alert(doneMsg);
+        }).catch(() => {
+          if (tg && tg.showAlert) tg.showAlert(email);
+          else alert(email);
+        });
+      } else {
+        if (tg && tg.showAlert) tg.showAlert(email);
+        else alert(email);
+      }
+    }
+
+    async function submitFeedbackInApp() {
+      const inp = document.getElementById("fb-message-input");
+      const btn = document.getElementById("btn-fb-submit");
+      const statusEl = document.getElementById("fb-status-msg");
+      const text = inp ? inp.value.trim() : "";
+
+      if (text.length < 3) {
+        if (statusEl) {
+          statusEl.classList.add("err-text");
+          statusEl.textContent = t("fbShortErr");
+        }
+        return;
+      }
+
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = t("fbSendingBtn");
+      }
+      if (statusEl) {
+        statusEl.classList.remove("err-text");
+        statusEl.textContent = "";
+      }
+
+      try {
+        const data = await callApi("/api/feedback", "POST", {
+          category: fbSelectedCategory,
+          message: text
+        });
+        if (data && data.ok) {
+          if (inp) inp.value = "";
+          closeFeedbackModal();
+          try {
+            if (tg && tg.HapticFeedback && tg.HapticFeedback.notificationOccurred) {
+              tg.HapticFeedback.notificationOccurred("success");
+            }
+          } catch (e) {}
+          if (tg && tg.showAlert) tg.showAlert(t("fbSentOk"));
+          else alert(t("fbSentOk"));
+        } else {
+          if (statusEl) {
+            statusEl.classList.add("err-text");
+            statusEl.textContent = (data && data.error) || t("fbSendErr");
+          }
+        }
+      } catch (e) {
+        if (statusEl) {
+          statusEl.classList.add("err-text");
+          statusEl.textContent = t("fbSendErr");
+        }
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = t("fbSubmitBtn");
+        }
+      }
     }
 
     function parseHashParams() {
@@ -5043,6 +5351,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         <div id="recipe-steps-list-container">${stepsHtml}
         ${chefTipHtml}</div>
       `;
+      updateWowTimerDom();
     }
 
     function renderCollectionsChips(collections) {
@@ -5637,7 +5946,12 @@ def add_no_cache_headers(resp: Response) -> Response:
 @app.route("/webapp", methods=["GET"])
 @app.route("/", methods=["GET"])
 def serve_miniapp():
-    return Response(MINI_APP_HTML, mimetype="text/html; charset=utf-8")
+    rendered_html = (
+        MINI_APP_HTML
+        .replace("__DEV_USERNAME__", html_lib.escape(DEVELOPER_USERNAME))
+        .replace("__DEV_EMAIL__", html_lib.escape(SUPPORT_EMAIL))
+    )
+    return Response(rendered_html, mimetype="text/html; charset=utf-8")
 
 
 def get_user_recipes_list(telegram_id: int) -> List[Dict[str, Any]]:
@@ -6042,6 +6356,65 @@ def api_premium_invoice():
         return jsonify({"ok": False, "error": f"Failed to send invoice: {exc}"}), 500
 
     return jsonify({"ok": True, "days": days, "stars": stars})
+
+
+
+@app.route("/api/feedback", methods=["POST"])
+def api_feedback():
+    user, err = extract_authed_user()
+    if err:
+        return err
+
+    body = request.get_json(silent=True) or {}
+    category = str(body.get("category") or "idea").strip().lower()
+    message_txt = str(body.get("message") or "").strip()
+
+    if len(message_txt) < 3:
+        return jsonify({"ok": False, "error": "Повідомлення занадто коротке"}), 400
+
+    cat_labels = {
+        "idea": "💡 Нова ідея",
+        "bug": "🐞 Повідомлення про помилку",
+        "other": "💬 Питання / Звернення",
+    }
+    cat_title = cat_labels.get(category, "📩 Звернення")
+
+    uid = int(user["telegram_id"])
+    disp_name = html_lib.escape(str(user.get("display_name") or f"User {uid}"))
+    city_str = html_lib.escape(str(user.get("city") or "—"))
+    plan_str = html_lib.escape(str(user.get("plan_label") or "Basic"))
+    safe_msg = html_lib.escape(message_txt[:1500])
+
+    admin_msg = (
+        f"<b>{cat_title} — ЇжLab Mini App</b>\n\n"
+        f"👤 <b>Користувач:</b> {disp_name} (<code>{uid}</code>)\n"
+        f"📍 <b>Місто:</b> {city_str} | <b>Тариф:</b> {plan_str}\n\n"
+        f"📝 <b>Текст звернення:</b>\n{safe_msg}"
+    )
+
+    recipients = set(ADMIN_IDS)
+    raw_admin_chat = (os.getenv("ADMIN_CHAT_ID") or "").strip()
+    if raw_admin_chat:
+        try:
+            recipients.add(int(raw_admin_chat))
+        except ValueError:
+            pass
+
+    if not recipients:
+        return jsonify({"ok": False, "error": "ADMIN_ID not configured on server"}), 500
+
+    sent_any = False
+    for chat_id in recipients:
+        try:
+            bot.send_message(chat_id, admin_msg, parse_mode="HTML")
+            sent_any = True
+        except Exception:
+            pass
+
+    if not sent_any:
+        return jsonify({"ok": False, "error": "Could not deliver message to developer"}), 502
+
+    return jsonify({"ok": True})
 
 
 @app.route("/health", methods=["GET"])

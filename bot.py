@@ -1305,16 +1305,38 @@ def adapt_recipe_for_airfryer(recipe: Dict[str, Any], af: Optional[Dict[str, Any
 
     ings = ", ".join(f"{i.get('name', '')} ({i.get('amount', '')})" for i in recipe.get("ingredients", []))
     steps = " | ".join(recipe.get("steps", []))
+    vol_val = af['volume_l'] if af else 5.0
+    pwr_val = af['power_w'] if af else 1700
+    if lang == "uk":
+        struct_block = (
+            f"Обов'язково оформи відповідь УКРАЇНСЬКОЮ МОВОЮ (включаючи всі заголовки пунктів, без англійських назв секцій) у вигляді 4 чітких пунктів:\n"
+            f"• <b>1. Розігрів і підготовка:</b> Точна температура та хвилини розігріву (або вкажіть, чи не потрібен розігрів для {pwr_val} Вт), змащування олією, пергамент/фольга/перфорована вставка без блокування потоку повітря.\n"
+            f"• <b>2. Завантаження чаші ({vol_val} л):</b> Точні поради щодо порцій та шарів для об'єму {vol_val} л (готувати в 1 захід чи розділити на 2, щоб уникнути пропарювання).\n"
+            f"• <b>3. Температура і час ({pwr_val} Вт):</b> Температура в °C та точний час у хвилинах (за потреби з поділом на етапи), адаптовані під потужність {pwr_val} Вт.\n"
+            f"• <b>4. Перемішування / перевертання та готовність:</b> На якій хвилині струсити кошик або перевернути шматочки та ознаки повної готовності страви."
+        )
+    elif lang == "ru":
+        struct_block = (
+            f"Обязательно оформи ответ НА РУССКОМ ЯЗЫКЕ (включая все заголовки пунктов, без английских названий разделов) в виде 4 пунктов:\n"
+            f"• <b>1. Разогрев и подготовка:</b> Точная температура и минуты разогрева (или укажите, нужен ли разогрев для {pwr_val} Вт), масло, пергамент/фольга/вставка без блокировки потока воздуха.\n"
+            f"• <b>2. Загрузка чаши ({vol_val} л):</b> Рекомендации по загрузке и слоям для объёма {vol_val} л (в 1 заход или в 2 захода).\n"
+            f"• <b>3. Температура и время ({pwr_val} Вт):</b> Температура в °C и точное время в минутах под мощность {pwr_val} Вт.\n"
+            f"• <b>4. Перемешивание / переворачивание и готовность:</b> На какой минуте встряхнуть корзину или перевернуть кусочки и признаки готовности."
+        )
+    else:
+        struct_block = (
+            f"Structure the adaptation clearly into 4 concise, actionable points in English:\n"
+            f"• <b>1. Preheating & Prep:</b> Exact preheat temperature & minutes (or state if no preheat is needed for {pwr_val} W), oil spray/brushing, parchment/foil/perforated liner placement so airflow isn't blocked.\n"
+            f"• <b>2. Basket Load ({vol_val} L):</b> Exact portion/layer guidance for {vol_val} L capacity (whether to cook in 1 batch or split into 2 batches to prevent steaming).\n"
+            f"• <b>3. Temp & Time ({pwr_val} W):</b> Calibrated °C and exact minutes (split into phases if needed, e.g., initial crisp + finish) adjusted for {pwr_val} W wattage.\n"
+            f"• <b>4. Shaking / Flipping & Doneness:</b> Exact minute(s) to shake basket or flip pieces, plus visual/internal temperature doneness cue."
+        )
     sys_prompt = (
         f"You are an expert air-fryer culinary technologist for the ЇжLab app. "
-        f"Respond strictly in {lang_name}. Output clean Telegram HTML using ONLY <b>, <i>, and • bullet points (NO Markdown ** or #). "
+        f"Respond strictly in {lang_name}. NEVER use English section titles when the user language is Ukrainian or Russian. "
+        f"Output clean Telegram HTML using ONLY <b>, <i>, and • bullet points (NO Markdown ** or #). "
         f"Adapt the exact dish «{recipe.get('title', '')}» specifically for this air fryer model: {af_desc}. "
-        f"Ingredients: {ings}. Original recipe steps: {steps}.\n\n"
-        f"Structure the adaptation clearly into 4 concise, actionable points:\n"
-        f"• <b>1. Preheating & Prep:</b> Exact preheat temperature & minutes (or state if no preheat is needed for {af['power_w'] if af else 1700} W), oil spray/brushing, parchment/foil/perforated liner placement so airflow isn't blocked.\n"
-        f"• <b>2. Basket Load ({af['volume_l'] if af else 5.0} L):</b> Exact portion/layer guidance for {af['volume_l'] if af else 5.0} L capacity (whether to cook in 1 batch or split into 2 batches to prevent steaming).\n"
-        f"• <b>3. Temp & Time ({af['power_w'] if af else 1700} W):</b> Calibrated °C and exact minutes (split into phases if needed, e.g., initial crisp + finish) adjusted for {af['power_w'] if af else 1700} W wattage.\n"
-        f"• <b>4. Shaking / Flipping & Doneness:</b> Exact minute(s) to shake basket or flip pieces, plus visual/internal temperature doneness cue."
+        f"Ingredients: {ings}. Original recipe steps: {steps}.\n\n{struct_block}"
     )
     env_model = (os.getenv("GEMINI_MODEL") or "").strip()
     models_to_try = [env_model] if env_model else []
@@ -3299,6 +3321,14 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
             "uk": f"🍟 <b>Адаптація для аерогрилю — {html_lib.escape(recipe['title'])}</b>{af_label}:\n\n{tip}",
         }[lang]
         kb = types.InlineKeyboardMarkup()
+        timer_mins = []
+        for m1, m2 in re.findall(r"(\d+)(?:\s*[–-]\s*(\d+))?\s*(?:хв|мин|min)", re.sub(r"<[^>]+>", " ", tip), flags=re.I):
+            val = int(m2 or m1)
+            if 1 <= val <= 180 and val not in timer_mins:
+                timer_mins.append(val)
+        for tm in timer_mins[:3]:
+            t_lbl = {"en": f"⏱ Timer {tm} min", "ru": f"⏱ Таймер {tm} мин", "uk": f"⏱ Таймер {tm} хв"}[lang]
+            kb.row(types.InlineKeyboardButton(t_lbl, callback_data=f"af_timer_{tm}"))
         kb.row(
             types.InlineKeyboardButton(
                 {"en": "⚙️ Change air fryer", "ru": "⚙️ Сменить аэрогриль", "uk": "⚙️ Змінити аерогриль"}[lang],
@@ -4423,8 +4453,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="card">
-      <button type="button" class="fb-trigger-btn" onclick="openFeedbackModal()">
-        <span id="lbl-fb-trigger">💡 Ідеї та зв'язок з розробником</span>
+      <button type="button" id="fbTrigger" class="fb-trigger-btn" aria-label="Підтримка" title="Підтримка" onclick="openFeedbackModal()">
+        <span id="lbl-fb-trigger">Підтримка</span>
         <span class="fb-trigger-arrow">›</span>
       </button>
     </div>
@@ -4542,7 +4572,9 @@ MINI_APP_HTML = """<!DOCTYPE html>
         kcalUnit: "ккал",
         mgUnit: "мг",
         gramUnit: "г",
-        invoiceSent: "💳 Рахунок на {stars} Stars надіслано у чат із ботом"
+        invoiceSent: "💳 Рахунок на {stars} Stars надіслано у чат із ботом",
+        fbTrigger: "Підтримка",
+        fbTitle: "Підтримка"
       },
       en: {
         tabRecipes: "🍳 Recipes",
@@ -4612,7 +4644,9 @@ MINI_APP_HTML = """<!DOCTYPE html>
         kcalUnit: "kcal",
         mgUnit: "mg",
         gramUnit: "g",
-        invoiceSent: "💳 Invoice for {stars} Stars sent to your bot chat"
+        invoiceSent: "💳 Invoice for {stars} Stars sent to your bot chat",
+        fbTrigger: "Support",
+        fbTitle: "Support"
       },
       ru: {
         tabRecipes: "🍳 Рецепты",
@@ -4682,7 +4716,9 @@ MINI_APP_HTML = """<!DOCTYPE html>
         kcalUnit: "ккал",
         mgUnit: "мг",
         gramUnit: "г",
-        invoiceSent: "💳 Счёт на {stars} Stars отправлен в чат с ботом"
+        invoiceSent: "💳 Счёт на {stars} Stars отправлен в чат с ботом",
+        fbTrigger: "Поддержка",
+        fbTitle: "Поддержка"
       }
     };
 
@@ -4743,7 +4779,12 @@ MINI_APP_HTML = """<!DOCTYPE html>
       setTxt("btn-prem-30", t("prem30Btn"));
       setTxt("btn-prem-365", t("prem365Btn"));
       setTxt("lbl-fb-trigger", t("fbTrigger"));
-      setTxt("lbl-fb-modal-title", t("fbModalTitle"));
+      const fbBtnEl = document.getElementById("fbTrigger");
+      if (fbBtnEl) {
+        fbBtnEl.setAttribute("aria-label", t("fbTitle"));
+        fbBtnEl.setAttribute("title", t("fbTitle"));
+      }
+      setTxt("lbl-fb-modal-title", t("fbTitle"));
       setTxt("fb-cat-idea", t("fbCatIdea"));
       setTxt("fb-cat-bug", t("fbCatBug"));
       setTxt("fb-cat-other", t("fbCatOther"));
@@ -5207,12 +5248,15 @@ MINI_APP_HTML = """<!DOCTYPE html>
         ? rec.airfryer_steps
         : (rec.steps || []);
 
-      const stepsHtml = activeSteps.map((st, idx) => `
+      const stepsHtml = activeSteps.map((st, idx) => {
+        const cleanStep = cookingMode === "airfryer" ? cleanAirfryerTextJs(st) : st;
+        return `
         <div class="step-card-box">
           <span class="step-num-badge">${idx + 1}</span>
-          <div>${formatStepHtmlJs(st)}</div>
+          <div>${formatStepHtmlJs(cleanStep)}</div>
         </div>
-      `).join("");
+      `;
+      }).join("");
 
       const srcLinkHtml = rec.source_url
         ? `<div style="margin-bottom:8px;"><a href="${esc(rec.source_url)}" target="_blank" rel="noopener noreferrer">${esc(t("openSource"))}</a></div>`
@@ -5222,8 +5266,16 @@ MINI_APP_HTML = """<!DOCTYPE html>
         ? `<div class="recipe-pill" style="background:#fff8eb;border:1px solid #f3dfb9;color:#5c3d0c;margin-top:10px;"><strong>${esc(t("chefTipTitle"))}:</strong> ${esc(rec.chef_tip)}</div>`
         : "";
 
+      function cleanAirfryerTextJs(raw) {
+        return String(raw || "")
+          .replace(/<br\s*\/?>/gi, " ")
+          .replace(/<\/?(b|strong|i|em|u|span|p|div)[^>]*>/gi, "")
+          .replace(/&lt;\/?(b|strong|i|em|u|span|p|div)[^&]*&gt;/gi, "")
+          .replace(/\s{2,}/g, " ")
+          .trim();
+      }
       const airTipHtml = (cookingMode === "airfryer" && rec.airfryer_tip)
-        ? `<div class="recipe-pill">🍟 ${esc(rec.airfryer_tip)}</div>`
+        ? `<div class="recipe-pill">🍟 ${esc(cleanAirfryerTextJs(rec.airfryer_tip))}</div>`
         : "";
 
       container.innerHTML = `
@@ -5348,6 +5400,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
           </div>
           <span class="start-cook-arrow">→</span>
         </div>
+        <div id="ijlab-cook-session-timer"></div>
         <div id="recipe-steps-list-container">${stepsHtml}
         ${chefTipHtml}</div>
       `;
@@ -5423,6 +5476,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
     }
 
     async function selectRecipeFromCollection(recipeUid) {
+      switchTab("recipes");
       const data = await callApi("/api/recipes/select_active", "POST", { recipe_uid: recipeUid });
       if (data && data.ok && data.active_recipe) {
         cookingMode = "standard";
@@ -5925,6 +5979,189 @@ MINI_APP_HTML = """<!DOCTYPE html>
       } catch (e) {}
     }
 
+
+    const _stepTimersState = {};
+    let _cookSessionTimer = { seconds: 0, remaining: 0, running: false, interval: null };
+
+    function _playTimerAlarm() {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        [0, 0.25, 0.5].forEach((offset) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(880, ctx.currentTime + offset);
+          gain.gain.setValueAtTime(0.18, ctx.currentTime + offset);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + offset + 0.2);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(ctx.currentTime + offset);
+          osc.stop(ctx.currentTime + offset + 0.2);
+        });
+      } catch (e) {}
+      try {
+        if (tg && tg.HapticFeedback && tg.HapticFeedback.notificationOccurred) {
+          tg.HapticFeedback.notificationOccurred("success");
+        }
+      } catch (e) {}
+    }
+
+    function _fmtMmSs(sec) {
+      const s = Math.max(0, Number(sec || 0));
+      const mm = String(Math.floor(s / 60)).padStart(2, "0");
+      const ss = String(s % 60).padStart(2, "0");
+      return `${mm}:${ss}`;
+    }
+
+    function _extractMinutesList(text) {
+      const out = [];
+      const reTime = /(\d+)(?:\s*[–-]\s*(\d+))?\s*(?:хв|мин|min)/gi;
+      let m;
+      while ((m = reTime.exec(String(text || ""))) !== null) {
+        const val = parseInt(m[2] || m[1], 10);
+        if (val >= 1 && val <= 240 && !out.includes(val)) out.push(val);
+      }
+      return out.slice(0, 3);
+    }
+
+    function toggleStepTimer(key, minutes) {
+      if (!_stepTimersState[key]) {
+        _stepTimersState[key] = { total: minutes * 60, remaining: minutes * 60, running: false, interval: null };
+      }
+      const st = _stepTimersState[key];
+      if (st.running) {
+        clearInterval(st.interval);
+        st.interval = null;
+        st.running = false;
+        updateWowTimerDom();
+        return;
+      }
+      if (st.remaining <= 0) st.remaining = st.total;
+      st.running = true;
+      st.interval = setInterval(() => {
+        st.remaining -= 1;
+        if (st.remaining <= 0) {
+          st.remaining = 0;
+          clearInterval(st.interval);
+          st.interval = null;
+          st.running = false;
+          _playTimerAlarm();
+        }
+        updateWowTimerDom();
+      }, 1000);
+      updateWowTimerDom();
+    }
+
+    function resetStepTimer(key, minutes) {
+      const st = _stepTimersState[key];
+      if (st && st.interval) clearInterval(st.interval);
+      _stepTimersState[key] = { total: minutes * 60, remaining: minutes * 60, running: false, interval: null };
+      updateWowTimerDom();
+    }
+
+    function setCookSessionMinutes(mins) {
+      if (_cookSessionTimer.interval) clearInterval(_cookSessionTimer.interval);
+      _cookSessionTimer = { seconds: mins * 60, remaining: mins * 60, running: false, interval: null };
+      updateWowTimerDom();
+    }
+
+    function toggleCookSessionTimer() {
+      const defaultSec = (_cookSessionTimer.seconds > 0) ? _cookSessionTimer.seconds : 10 * 60;
+      if (!_cookSessionTimer.seconds) {
+        _cookSessionTimer.seconds = defaultSec;
+        _cookSessionTimer.remaining = defaultSec;
+      }
+      if (_cookSessionTimer.running) {
+        clearInterval(_cookSessionTimer.interval);
+        _cookSessionTimer.interval = null;
+        _cookSessionTimer.running = false;
+        updateWowTimerDom();
+        return;
+      }
+      if (_cookSessionTimer.remaining <= 0) _cookSessionTimer.remaining = _cookSessionTimer.seconds;
+      _cookSessionTimer.running = true;
+      _cookSessionTimer.interval = setInterval(() => {
+        _cookSessionTimer.remaining -= 1;
+        if (_cookSessionTimer.remaining <= 0) {
+          _cookSessionTimer.remaining = 0;
+          clearInterval(_cookSessionTimer.interval);
+          _cookSessionTimer.interval = null;
+          _cookSessionTimer.running = false;
+          _playTimerAlarm();
+        }
+        updateWowTimerDom();
+      }, 1000);
+      updateWowTimerDom();
+    }
+
+    function resetCookSessionTimer() {
+      if (_cookSessionTimer.interval) clearInterval(_cookSessionTimer.interval);
+      const sec = _cookSessionTimer.seconds || (10 * 60);
+      _cookSessionTimer = { seconds: sec, remaining: sec, running: false, interval: null };
+      updateWowTimerDom();
+    }
+
+    function updateWowTimerDom() {
+      const sessionBox = document.getElementById("ijlab-cook-session-timer");
+      if (sessionBox && activeRecipe) {
+        const curSec = _cookSessionTimer.seconds ? _cookSessionTimer.remaining : (10 * 60);
+        const startLbl = currentLang === "en" ? "Start" : (currentLang === "ru" ? "Старт" : "Старт");
+        const pauseLbl = currentLang === "en" ? "Pause" : (currentLang === "ru" ? "Пауза" : "Пауза");
+        const resetLbl = currentLang === "en" ? "Reset" : (currentLang === "ru" ? "Сбросить" : "Скинути");
+        const tLbl = currentLang === "en" ? "Timer" : (currentLang === "ru" ? "Таймер" : "Таймер");
+        sessionBox.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 12px;margin-bottom:10px;border-radius:12px;border:1px solid #e6dac8;background:#fffdf9;">
+            <div><strong>⏱ ${esc(tLbl)}:</strong> <span style="font-weight:800;font-size:15px;">${_fmtMmSs(curSec)}</span></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="action" style="padding:6px 10px;font-size:12px;" onclick="setCookSessionMinutes(3)">3 ${currentLang === "en" ? "m" : "хв"}</button>
+              <button type="button" class="action" style="padding:6px 10px;font-size:12px;" onclick="setCookSessionMinutes(10)">10 ${currentLang === "en" ? "m" : "хв"}</button>
+              <button type="button" class="action" style="padding:6px 10px;font-size:12px;" onclick="setCookSessionMinutes(15)">15 ${currentLang === "en" ? "m" : "хв"}</button>
+              <button type="button" class="action" style="padding:6px 10px;font-size:12px;" onclick="toggleCookSessionTimer()">${_cookSessionTimer.running ? pauseLbl : startLbl}</button>
+              <button type="button" class="action sec" style="padding:6px 10px;font-size:12px;" onclick="resetCookSessionTimer()">${resetLbl}</button>
+            </div>
+          </div>
+        `;
+      }
+
+      const listEl = document.getElementById("recipe-steps-list-container");
+      if (!listEl || !activeRecipe) return;
+      const stepsArr = (cookingMode === "airfryer" && activeRecipe.airfryer_steps && activeRecipe.airfryer_steps.length)
+        ? activeRecipe.airfryer_steps
+        : (activeRecipe.steps || []);
+      const cards = listEl.querySelectorAll(".step-card-box");
+      cards.forEach((card, idx) => {
+        const rawStep = stepsArr[idx] || "";
+        const minsList = _extractMinutesList(rawStep);
+        let badgeWrap = card.querySelector(".step-timer-controls");
+        if (!minsList.length) {
+          if (badgeWrap) badgeWrap.remove();
+          return;
+        }
+        if (!badgeWrap) {
+          badgeWrap = document.createElement("div");
+          badgeWrap.className = "step-timer-controls";
+          badgeWrap.style.cssText = "margin-top:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+          const rightCol = card.lastElementChild || card;
+          rightCol.appendChild(badgeWrap);
+        }
+        const m = minsList[0];
+        const key = `${activeRecipe.recipe_uid || "r"}_${cookingMode}_${idx}_${m}`;
+        const st = _stepTimersState[key];
+        const rem = st ? st.remaining : m * 60;
+        const isRun = Boolean(st && st.running);
+        const startLbl = currentLang === "en" ? `⏱ ${m}m` : (currentLang === "ru" ? `⏱ ${m} мин` : `⏱ ${m} хв`);
+        const pauseLbl = "⏸";
+        const resetLbl = "↺";
+        badgeWrap.innerHTML = `
+          <span style="font-weight:700;font-size:12px;">${_fmtMmSs(rem)}</span>
+          <button type="button" class="action" style="padding:4px 9px;font-size:12px;" onclick="toggleStepTimer('${key}', ${m})">${isRun ? pauseLbl : startLbl}</button>
+          <button type="button" class="action sec" style="padding:4px 8px;font-size:12px;" onclick="resetStepTimer('${key}', ${m})">${resetLbl}</button>
+        `;
+      });
+    }
+
     refreshAccount();
     setTimeout(refreshAccount, 600);
   </script>
@@ -6425,6 +6662,84 @@ def healthcheck():
 # ==============================================================================
 # Запуск Flask + Telegram Polling
 # ==============================================================================
+
+def _init_bot_timers_table() -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_timers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                minutes INTEGER NOT NULL,
+                lang TEXT DEFAULT 'uk',
+                end_ts INTEGER NOT NULL,
+                notified INTEGER DEFAULT 0
+            )
+            """
+        )
+        conn.commit()
+
+
+@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("af_timer_"))
+def handle_af_timer_callback(call: types.CallbackQuery) -> None:
+    user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
+    lang = user["lang"]
+    raw_m = call.data.replace("af_timer_", "", 1)
+    if not raw_m.isdigit():
+        bot.answer_callback_query(call.id)
+        return
+    mins = max(1, min(240, int(raw_m)))
+    end_ts = int(time.time()) + mins * 60
+    _init_bot_timers_table()
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO bot_timers (chat_id, minutes, lang, end_ts, notified) VALUES (?, ?, ?, ?, 0)",
+            (call.message.chat.id, mins, lang, end_ts),
+        )
+        conn.commit()
+    started_alert = {
+        "en": f"⏱ Timer set for {mins} min",
+        "ru": f"⏱ Таймер на {mins} мин запущен",
+        "uk": f"⏱ Таймер на {mins} хв запущено",
+    }[lang]
+    started_msg = {
+        "en": f"⏱ <b>Timer started for {mins} min.</b> I will notify you when time is up!",
+        "ru": f"⏱ <b>Таймер запущен на {mins} мин.</b> Напишу, когда время выйдет!",
+        "uk": f"⏱ <b>Таймер запущено на {mins} хв.</b> Повідомлю, щойно час завершиться!",
+    }[lang]
+    bot.answer_callback_query(call.id, started_alert)
+    bot.send_message(call.message.chat.id, started_msg)
+
+
+def _bot_timers_loop() -> None:
+    _init_bot_timers_table()
+    while True:
+        try:
+            now_ts = int(time.time())
+            with get_conn() as conn:
+                due = conn.execute(
+                    "SELECT id, chat_id, minutes, lang FROM bot_timers WHERE notified = 0 AND end_ts <= ?",
+                    (now_ts,),
+                ).fetchall()
+                for row in due:
+                    r_lang = normalize_lang(row["lang"])
+                    r_mins = int(row["minutes"] or 1)
+                    done_txt = {
+                        "en": f"⏰ <b>Time's up!</b> Your <b>{r_mins} min</b> timer has finished.",
+                        "ru": f"⏰ <b>Время вышло!</b> Таймер на <b>{r_mins} мин</b> завершён.",
+                        "uk": f"⏰ <b>Час вийшов!</b> Таймер на <b>{r_mins} хв</b> завершився.",
+                    }[r_lang]
+                    try:
+                        bot.send_message(row["chat_id"], done_txt)
+                    except Exception:
+                        pass
+                    conn.execute("UPDATE bot_timers SET notified = 1 WHERE id = ?", (row["id"],))
+                conn.commit()
+        except Exception:
+            pass
+        time.sleep(5)
+
+
 def run_bot_polling() -> None:
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
         print("WARNING: BOT_TOKEN is not set. Telegram polling skipped.")
@@ -6440,6 +6755,8 @@ def run_bot_polling() -> None:
 init_db()
 
 if __name__ == "__main__":
+    _init_bot_timers_table()
+    threading.Thread(target=_bot_timers_loop, daemon=True).start()
     t = threading.Thread(target=run_bot_polling, daemon=True)
     t.start()
     port = int(os.getenv("PORT", "8080"))

@@ -1095,7 +1095,69 @@ def _clean_json_text(raw: str) -> str:
     if start != -1 and end != -1 and end > start:
         txt = txt[start:end + 1]
     txt = re.sub(r",\s*([}\]])", r"\1", txt)
+    txt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", txt)
     return txt.strip()
+
+
+def _parse_ai_json(raw: str) -> Dict[str, Any]:
+    """Robustly parse JSON from LLM responses, recovering from minor syntax/escaping glitches."""
+    cleaned = _clean_json_text(raw)
+    try:
+        data = json.loads(cleaned)
+        if isinstance(data, dict):
+            return data
+    except json.JSONDecodeError:
+        pass
+
+    # Attempt 1: strict=False allows unescaped newlines/tabs inside JSON string literals
+    try:
+        data = json.loads(cleaned, strict=False)
+        if isinstance(data, dict):
+            return data
+    except json.JSONDecodeError:
+        pass
+
+    # Attempt 2: repair unescaped inner double quotes inside JSON string values
+    repaired_chars: List[str] = []
+    in_string = False
+    escape = False
+    n = len(cleaned)
+    for idx, ch in enumerate(cleaned):
+        if escape:
+            repaired_chars.append(ch)
+            escape = False
+            continue
+        if ch == "\\":
+            repaired_chars.append(ch)
+            escape = True
+            continue
+        if ch == '"':
+            if not in_string:
+                in_string = True
+                repaired_chars.append(ch)
+            else:
+                j = idx + 1
+                while j < n and cleaned[j] in " \t\r\n":
+                    j += 1
+                next_ch = cleaned[j] if j < n else ""
+                if next_ch in (",", "}", "]", ":", ""):
+                    in_string = False
+                    repaired_chars.append(ch)
+                else:
+                    repaired_chars.append('\\"')
+        else:
+            if in_string and ch == "\n":
+                repaired_chars.append("\\n")
+            elif in_string and ch == "\r":
+                continue
+            else:
+                repaired_chars.append(ch)
+
+    repaired = re.sub(r",\s*([}\]])", r"\1", "".join(repaired_chars))
+    data = json.loads(repaired, strict=False)
+    if isinstance(data, dict):
+        return data
+    raise json.JSONDecodeError("Parsed AI output is not a JSON object", cleaned, 0)
 
 
 def get_user_airfryers(telegram_id: int) -> List[Dict[str, Any]]:
@@ -1221,8 +1283,9 @@ def _call_groq_chat(
     if not GROQ_API_KEY:
         raise RuntimeError("MISSING_GROQ_API_KEY")
 
-    models_to_try = [GROQ_MODEL] if GROQ_MODEL else []
-    for fb in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+    deprecated_groq = {"llama-3.1-8b-instant", "llama3-8b-8192", "llama3-70b-8192", "mixtral-8x7b-32768", "gemma2-9b-it"}
+    models_to_try = [GROQ_MODEL] if (GROQ_MODEL and GROQ_MODEL not in deprecated_groq) else []
+    for fb in ("llama-3.3-70b-versatile", "meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3-32b"):
         if fb not in models_to_try:
             models_to_try.append(fb)
 
@@ -1340,7 +1403,7 @@ def adapt_recipe_for_airfryer(recipe: Dict[str, Any], af: Optional[Dict[str, Any
     )
     env_model = (os.getenv("GEMINI_MODEL") or "").strip()
     models_to_try = [env_model] if env_model else []
-    for fallback_m in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"):
+    for fallback_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
         if fallback_m not in models_to_try:
             models_to_try.append(fallback_m)
     last_err = "Airfryer adaptation failed"
@@ -1431,7 +1494,7 @@ def generate_recipe_structured(
 
     env_model = (os.getenv("GEMINI_MODEL") or "").strip()
     models_to_try = [env_model] if env_model else []
-    for fallback_m in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"):
+    for fallback_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
         if fallback_m not in models_to_try:
             models_to_try.append(fallback_m)
 
@@ -1446,7 +1509,8 @@ def generate_recipe_structured(
                 ],
                 "generationConfig": {
                     "responseMimeType": "application/json",
-                    "temperature": 0.4,
+                    "temperature": 0.35,
+                    "maxOutputTokens": 4096,
                     **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
                 },
             }
@@ -1462,7 +1526,7 @@ def generate_recipe_structured(
                 continue
 
             raw_text = candidates[0]["content"]["parts"][0]["text"]
-            parsed = json.loads(_clean_json_text(raw_text))
+            parsed = _parse_ai_json(raw_text)
             if not parsed.get("title") or not parsed.get("ingredients"):
                 last_error = "Incomplete recipe JSON"
                 continue
@@ -1523,7 +1587,8 @@ def generate_recipe_structured(
                             "contents": [{"parts": [{"text": f"{sys_prompt}\n\n{user_content}"}]}],
                             "generationConfig": {
                                 "responseMimeType": "application/json",
-                                "temperature": 0.4,
+                                "temperature": 0.35,
+                                "maxOutputTokens": 4096,
                             },
                         }
                         resp = requests.post(endpoint, json=payload, timeout=30)
@@ -1534,7 +1599,7 @@ def generate_recipe_structured(
                         if not candidates:
                             continue
                         raw_text = candidates[0]["content"]["parts"][0]["text"]
-                        parsed = json.loads(_clean_json_text(raw_text))
+                        parsed = _parse_ai_json(raw_text)
                         if parsed.get("title") and parsed.get("ingredients"):
                             parsed["source_url"] = source_url
                             try:
@@ -1570,7 +1635,7 @@ def generate_recipe_structured(
                 temperature=0.35,
                 timeout=20,
             )
-            parsed_groq = json.loads(_clean_json_text(raw_groq))
+            parsed_groq = _parse_ai_json(raw_groq)
             norm_groq = _normalize_recipe_dict(parsed_groq, source_url=source_url)
             if norm_groq:
                 return norm_groq
@@ -1629,7 +1694,7 @@ def analyze_image_recipe_structured(
 
     env_model = (os.getenv("GEMINI_MODEL") or "").strip()
     models_to_try = [env_model] if env_model else []
-    for fallback_m in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"):
+    for fallback_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
         if fallback_m not in models_to_try:
             models_to_try.append(fallback_m)
 
@@ -1661,7 +1726,7 @@ def analyze_image_recipe_structured(
                 last_error = "Empty candidates from Gemini vision"
                 continue
             raw_text = cands[0]["content"]["parts"][0]["text"]
-            parsed = json.loads(_clean_json_text(raw_text))
+            parsed = _parse_ai_json(raw_text)
             if not parsed.get("title") or not parsed.get("ingredients"):
                 last_error = "Incomplete recipe JSON from vision"
                 continue

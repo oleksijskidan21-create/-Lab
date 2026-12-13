@@ -6465,7 +6465,7 @@ def serve_miniapp():
 def get_user_recipes_list(telegram_id: int) -> List[Dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM recipes WHERE telegram_id = ? ORDER BY id DESC LIMIT 25",
+            "SELECT * FROM recipes WHERE telegram_id = ? ORDER BY id DESC LIMIT 500",
             (telegram_id,),
         ).fetchall()
     result = []

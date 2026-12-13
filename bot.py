@@ -2021,6 +2021,10 @@ def remove_recipe_from_collection(telegram_id: int, recipe_uid: str) -> bool:
 
 def save_recipe_for_user(telegram_id: int, recipe: Dict[str, Any], is_favorite: int = 0) -> str:
     recipe_uid = f"r_{telegram_id}_{int(time.time() * 1000)}"
+    recipe["_owner_telegram_id"] = int(telegram_id)
+    if len(RECIPE_CACHE) > 500:
+        for old_k in list(RECIPE_CACHE.keys())[:100]:
+            RECIPE_CACHE.pop(old_k, None)
     RECIPE_CACHE[recipe_uid] = recipe
     with get_conn() as conn:
         conn.execute(
@@ -2828,7 +2832,7 @@ def handle_favorites_navigation_callbacks(call: types.CallbackQuery) -> None:
         rest = call.data.replace("favopen_", "", 1)
         page_str, recipe_uid = rest.split("_", 1)
         page = int(page_str or 0)
-        rec = get_recipe_by_uid(recipe_uid)
+        rec = get_recipe_by_uid(recipe_uid, telegram_id=uid)
         if not rec:
             not_found = {"en": "Recipe not found", "ru": "Рецепт не найден", "uk": "Рецепт не знайдено"}[lang]
             bot.answer_callback_query(call.id, not_found)
@@ -3227,7 +3231,7 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
 
     if call.data.startswith("colrec_"):
         recipe_uid = call.data.replace("colrec_", "", 1)
-        rec = get_recipe_by_uid(recipe_uid)
+        rec = get_recipe_by_uid(recipe_uid, telegram_id=uid)
         if not rec:
             not_found = {"en": "Recipe not found", "ru": "Рецепт не найден", "uk": "Рецепт не знайдено"}[lang]
             bot.answer_callback_query(call.id, not_found)
@@ -5136,8 +5140,38 @@ MINI_APP_HTML = """<!DOCTYPE html>
       lastCollections = [];
       lastAirfryers = [];
       activeRecipe = null;
+      displayServings = 2;
+      cookingMode = "standard";
       editingAirfryerId = null;
       selectedCollectionFilter = "ALL";
+      selectedSeasonalThemeId = "";
+      try {
+        Object.keys(_stepTimersState).forEach((k) => {
+          if (_stepTimersState[k] && _stepTimersState[k].interval) {
+            clearInterval(_stepTimersState[k].interval);
+          }
+          delete _stepTimersState[k];
+        });
+        if (_cookSessionTimer && _cookSessionTimer.interval) {
+          clearInterval(_cookSessionTimer.interval);
+        }
+        _cookSessionTimer = { seconds: 0, remaining: 0, running: false, interval: null };
+      } catch (e) {}
+      setTxt("val-id", "—");
+      setTxt("val-name", "—");
+      setTxt("val-city", "—");
+      setTxt("val-lang", "—");
+      setTxt("val-plan", "—");
+      setTxt("val-quota", "—");
+      setTxt("val-reset", "—");
+      const nameInp = document.getElementById("inp-name");
+      const cityInp = document.getElementById("inp-city");
+      if (nameInp) nameInp.value = "";
+      if (cityInp) cityInp.value = "";
+      renderSingleActiveRecipe(null);
+      renderCollectionsChips([]);
+      renderCollectionRecipesList([]);
+      renderAirfryersList([]);
     }
 
     function getAuthContext() {
@@ -6077,9 +6111,21 @@ MINI_APP_HTML = """<!DOCTYPE html>
       return await resp.json();
     }
 
+    let refreshSeq = 0;
+
     async function refreshAccount() {
+      const reqSeq = ++refreshSeq;
+      const reqCtx = getAuthContext();
       try {
         const data = await callApi("/api/user/profile", "GET", null);
+        if (reqSeq !== refreshSeq) return;
+        const liveCtx = getAuthContext();
+        if (liveCtx.uid && data && data.user && Number(data.user.telegram_id) !== Number(liveCtx.uid)) {
+          return;
+        }
+        if (reqCtx.uid && liveCtx.uid && Number(reqCtx.uid) !== Number(liveCtx.uid)) {
+          return;
+        }
         if (data && data.ok && data.user) {
           renderProfile(data.user, data.city_stores, data.recipes, data.collections, data.quota);
           const chosenRec = data.active_recipe || (data.recipes && data.recipes[0]) || null;
@@ -6374,10 +6420,16 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
+        getAuthContext();
         refreshAccount();
       }
     });
     window.addEventListener("focus", () => {
+      getAuthContext();
+      refreshAccount();
+    });
+    window.addEventListener("pageshow", () => {
+      getAuthContext();
       refreshAccount();
     });
 
@@ -6438,7 +6490,13 @@ def get_user_recipes_list(telegram_id: int) -> List[Dict[str, Any]]:
 
 
 def set_active_recipe_for_user(telegram_id: int, recipe_uid: str) -> None:
-    update_user_fields(telegram_id, active_recipe_uid=str(recipe_uid or "").strip())
+    clean_uid = str(recipe_uid or "").strip()
+    if not clean_uid:
+        update_user_fields(telegram_id, active_recipe_uid="")
+        return
+    rec = get_recipe_by_uid(clean_uid, telegram_id=int(telegram_id))
+    if rec:
+        update_user_fields(telegram_id, active_recipe_uid=clean_uid)
 
 
 def get_active_recipe_for_user(telegram_id: int) -> Optional[Dict[str, Any]]:
@@ -6525,7 +6583,7 @@ def api_recipe_cooking_mode():
     body = request.get_json(silent=True) or {}
     recipe_uid = str(body.get("recipe_uid") or "").strip()
     mode = str(body.get("mode") or "standard").strip().lower()
-    recipe = get_recipe_by_uid(recipe_uid)
+    recipe = get_recipe_by_uid(recipe_uid, telegram_id=user["telegram_id"])
     if not recipe:
         return jsonify({"ok": False, "error": "Recipe not found"}), 404
 

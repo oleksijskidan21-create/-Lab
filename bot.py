@@ -249,8 +249,8 @@ def _migrate_legacy_recipes_from_table(conn: sqlite3.Connection, legacy_table: s
             or rd.get("collection")
             or rd.get("folder")
             or rd.get("category")
-            or "Улюблені"
-        ).strip() or "Улюблені"
+            or ""
+        ).strip()
 
         is_fav = rd.get("is_favorite")
         if is_fav is None:
@@ -427,6 +427,7 @@ def init_db() -> None:
                     week_start INTEGER DEFAULT 0,
                     active_recipe_uid TEXT DEFAULT '',
                     pending_action TEXT DEFAULT NULL,
+                    last_active INTEGER DEFAULT 0,
                     updated_at INTEGER DEFAULT 0
                 )
                 """
@@ -484,6 +485,7 @@ def init_db() -> None:
                 "week_start": "INTEGER DEFAULT 0",
                 "active_recipe_uid": "TEXT DEFAULT ''",
                 "pending_action": "TEXT DEFAULT NULL",
+                "last_active": "INTEGER DEFAULT 0",
                 "updated_at": "INTEGER DEFAULT 0",
             }
             for col_name, col_def in needed_u.items():
@@ -853,10 +855,10 @@ def get_or_create_user(telegram_id: int, tg_first_name: str = "", tg_lang: Optio
                 """
                 INSERT INTO users (
                     telegram_id, tg_first_name, custom_name, city, lang,
-                    premium_until, weekly_recipes_used, week_start, pending_action, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, NULL, ?)
+                    premium_until, weekly_recipes_used, week_start, pending_action, last_active, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, NULL, ?, ?)
                 """,
-                (telegram_id, tg_first_name or "", "", DEFAULT_CITY, norm_lang, now, now),
+                (telegram_id, tg_first_name or "", "", DEFAULT_CITY, norm_lang, now, now, now),
             )
             conn.commit()
             row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
@@ -866,8 +868,13 @@ def get_or_create_user(telegram_id: int, tg_first_name: str = "", tg_lang: Optio
                 updates_needed["tg_first_name"] = tg_first_name
             if int(row["week_start"] or 0) <= 0:
                 updates_needed["week_start"] = now
+            # Оновлюємо last_active не частіше ніж раз на 60 сек для продуктивності
+            prev_active = int(row["last_active"] or 0) if "last_active" in row.keys() else 0
+            if now - prev_active >= 60:
+                updates_needed["last_active"] = now
             if updates_needed:
-                updates_needed["updated_at"] = now
+                if len(updates_needed) > 1 or "last_active" not in updates_needed:
+                    updates_needed["updated_at"] = now
                 set_q = ", ".join(f"{k} = ?" for k in updates_needed)
                 conn.execute(
                     f"UPDATE users SET {set_q} WHERE telegram_id = ?",
@@ -1919,6 +1926,7 @@ def get_user_collections(telegram_id: int, lang: str = "uk") -> List[Dict[str, A
             FROM user_collections uc
             LEFT JOIN recipes r
               ON r.telegram_id = uc.telegram_id
+             AND TRIM(COALESCE(r.collection_name, '')) != ''
              AND LOWER(TRIM(r.collection_name)) = LOWER(TRIM(uc.name))
             WHERE uc.telegram_id = ?
             GROUP BY uc.id, uc.name
@@ -2784,6 +2792,30 @@ def handle_prem_status(message: types.Message) -> None:
     )
 
 
+@bot.message_handler(commands=["stats"])
+def handle_stats_command(message: types.Message) -> None:
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    now_ts = int(time.time())
+    day_ago = now_ts - 86400
+    week_ago = now_ts - 7 * 86400
+    with get_conn() as conn:
+        total_users = int((conn.execute("SELECT COUNT(*) AS c FROM users").fetchone() or {"c": 0})["c"] or 0)
+        active_24h = int((conn.execute("SELECT COUNT(*) AS c FROM users WHERE COALESCE(last_active, updated_at, 0) >= ?", (day_ago,)).fetchone() or {"c": 0})["c"] or 0)
+        active_7d = int((conn.execute("SELECT COUNT(*) AS c FROM users WHERE COALESCE(last_active, updated_at, 0) >= ?", (week_ago,)).fetchone() or {"c": 0})["c"] or 0)
+        prem_users = int((conn.execute("SELECT COUNT(*) AS c FROM users WHERE COALESCE(premium_until, 0) > ?", (now_ts,)).fetchone() or {"c": 0})["c"] or 0)
+        total_recipes = int((conn.execute("SELECT COUNT(*) AS c FROM recipes").fetchone() or {"c": 0})["c"] or 0)
+    stats_html = (
+        "📊 <b>Статистика ЇжLab</b>\n\n"
+        f"👥 Усього користувачів: <b>{total_users}</b>\n"
+        f"🟢 Активні за 24 год: <b>{active_24h}</b>\n"
+        f"📅 Активні за 7 днів: <b>{active_7d}</b>\n"
+        f"💎 Активний Преміум: <b>{prem_users}</b>\n"
+        f"🍳 Збережено рецептів: <b>{total_recipes}</b>"
+    )
+    bot.send_message(message.chat.id, stats_html)
+
+
 @bot.message_handler(func=lambda m: m.text in (
     "⭐ Улюблені рецепти", "⭐ Favorite recipes", "⭐ Избранные рецепты"
 ))
@@ -3041,7 +3073,52 @@ def handle_help_menu(message: types.Message) -> None:
             f"💡 <b>Кулінарний факт дня:</b>\n<i>{fact}</i>"
         ),
     }[lang]
-    bot.send_message(message.chat.id, help_text, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+    dev_u = (DEVELOPER_USERNAME or "ijlab_support").lstrip("@")
+    help_kb = types.InlineKeyboardMarkup(row_width=1)
+    if lang == "en":
+        idea_q = quote("Hi ЇжLab! I have an idea / suggestion: ")
+        bug_q = quote("Hi ЇжLab! I found a technical issue: ")
+        ask_q = quote("Hi ЇжLab! I have a question: ")
+        extra_sec = (
+            "\n\n<b>6. Ideas, Suggestions & Technical Issues</b>\n"
+            "• <b>💡 Ideas & Suggestions:</b> share new dish ideas, air fryer presets, or Mini App improvements.\n"
+            "• <b>🐞 Technical Issues:</b> report bugs, link parsing errors, or sync problems.\n"
+            "• <b>💬 Questions:</b> ask anything about bot features or Premium.\n"
+            "Tap a button below — the chat will open with a ready-made message template:"
+        )
+        help_kb.add(types.InlineKeyboardButton("💡 Send Idea / Suggestion", url=f"https://t.me/{dev_u}?text={idea_q}"))
+        help_kb.add(types.InlineKeyboardButton("🐞 Report Technical Issue", url=f"https://t.me/{dev_u}?text={bug_q}"))
+        help_kb.add(types.InlineKeyboardButton("💬 Ask a Question", url=f"https://t.me/{dev_u}?text={ask_q}"))
+    elif lang == "ru":
+        idea_q = quote("Привет, ЇжLab! Есть идея / предложение: ")
+        bug_q = quote("Привет, ЇжLab! Нашёл техническую проблему: ")
+        ask_q = quote("Привет, ЇжLab! У меня вопрос: ")
+        extra_sec = (
+            "\n\n<b>6. Идеи, предложения и технические проблемы</b>\n"
+            "• <b>💡 Идеи и предложения:</b> напишите, какие функции, рецепты или настройки стоит добавить.\n"
+            "• <b>🐞 Технические проблемы:</b> опишите сбой, ошибку разбора ссылки или проблему с синхронизацией.\n"
+            "• <b>💬 Вопросы:</b> задайте любой вопрос по работе бота или Премиум-подписки.\n"
+            "Нажмите кнопку ниже — откроется чат уже с готовым началом сообщения:"
+        )
+        help_kb.add(types.InlineKeyboardButton("💡 Предложить идею / улучшение", url=f"https://t.me/{dev_u}?text={idea_q}"))
+        help_kb.add(types.InlineKeyboardButton("🐞 Сообщить о технической проблеме", url=f"https://t.me/{dev_u}?text={bug_q}"))
+        help_kb.add(types.InlineKeyboardButton("💬 Задать вопрос", url=f"https://t.me/{dev_u}?text={ask_q}"))
+    else:
+        idea_q = quote("Привіт, ЇжLab! Маю ідею / пропозицію: ")
+        bug_q = quote("Привіт, ЇжLab! Виникла технічна проблема: ")
+        ask_q = quote("Привіт, ЇжLab! Маю запитання: ")
+        extra_sec = (
+            "\n\n<b>6. Ідеї, пропозиції та технічні проблеми</b>\n"
+            "• <b>💡 Ідеї та пропозиції:</b> діліться пропозиціями щодо нових страв, аерогрилю чи функцій бота й Mini App.\n"
+            "• <b>🐞 Технічні проблеми:</b> повідомляйте про збої, проблеми з посиланнями або синхронізацією.\n"
+            "• <b>💬 Запитання:</b> ставте будь-які питання щодо роботи бота чи Преміум-підписки.\n"
+            "Натисніть кнопку нижче — відкриється чат із уже підставленим початком повідомлення:"
+        )
+        help_kb.add(types.InlineKeyboardButton("💡 Надіслати ідею / пропозицію", url=f"https://t.me/{dev_u}?text={idea_q}"))
+        help_kb.add(types.InlineKeyboardButton("🐞 Повідомити про технічну проблему", url=f"https://t.me/{dev_u}?text={bug_q}"))
+        help_kb.add(types.InlineKeyboardButton("💬 Поставити запитання", url=f"https://t.me/{dev_u}?text={ask_q}"))
+
+    bot.send_message(message.chat.id, help_text + extra_sec, reply_markup=help_kb, disable_web_page_preview=True)
 
 
 # ==============================================================================
@@ -3103,7 +3180,7 @@ def handle_airfryer_callbacks(call: types.CallbackQuery) -> None:
         return
 
 
-@bot.callback_query_handler(func=lambda c: c.data == "col_create" or c.data.startswith(("colview_", "colpick_", "colset_", "colren_", "coldel_", "colrm_")))
+@bot.callback_query_handler(func=lambda c: c.data in ("col_create", "colback_") or c.data.startswith(("colview_", "colrec_", "colpick_", "colset_", "colren_", "coldel_", "colrm_")))
 def handle_collection_callbacks(call: types.CallbackQuery) -> None:
     user = get_or_create_user(call.from_user.id, call.from_user.first_name or "", call.from_user.language_code)
     lang = user["lang"]
@@ -3166,6 +3243,57 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
         bot.send_message(call.message.chat.id, done_msg)
         return
 
+    if call.data.startswith("colrec_"):
+        recipe_uid = call.data.replace("colrec_", "", 1)
+        rec = get_recipe_by_uid(recipe_uid)
+        if not rec:
+            not_found = {"en": "Recipe not found", "ru": "Рецепт не найден", "uk": "Рецепт не знайдено"}[lang]
+            bot.answer_callback_query(call.id, not_found)
+            return
+        bot.answer_callback_query(call.id)
+        rk = recipe_actions_keyboard(
+            rec["recipe_uid"],
+            rec.get("source_url", ""),
+            lang,
+            in_collection=bool(rec.get("collection_name")),
+            is_premium=user_has_premium(user),
+            is_favorite=bool(rec.get("is_favorite")),
+        )
+        move_btn_lbl = {
+            "en": "🔀 Move to another collection",
+            "ru": "🔀 Переместить в другую коллекцию",
+            "uk": "🔀 Перемістити в іншу колекцію",
+        }[lang]
+        rk.row(types.InlineKeyboardButton(move_btn_lbl, callback_data=f"colpick_{rec['recipe_uid']}"))
+        bot.send_message(
+            call.message.chat.id,
+            format_recipe_message_html(rec, lang),
+            reply_markup=rk,
+            disable_web_page_preview=True,
+        )
+        return
+
+    if call.data == "colback_":
+        bot.answer_callback_query(call.id)
+        cols = get_user_collections(uid, lang=lang)
+        unit_lbl = {"en": "rec.", "ru": "рец.", "uk": "рец."}[lang]
+        header_lbl = {
+            "en": "📁 <b>Your recipe collections:</b>\nTap a collection to view its recipes or create a new folder:",
+            "ru": "📁 <b>Ваши коллекции рецептов:</b>\nНажмите на коллекцию, чтобы открыть рецепты, или создайте новую:",
+            "uk": "📁 <b>Ваші колекції рецептів:</b>\nНатисніть на колекцію, щоб відкрити рецепти, або створіть нову:",
+        }[lang]
+        lines = "\n".join(f"• <b>{c['name']}</b> — {c['count']} {unit_lbl}" for c in cols)
+        try:
+            bot.edit_message_text(
+                f"{header_lbl}\n\n{lines}",
+                call.message.chat.id,
+                call.message.message_id,
+                reply_markup=build_collections_keyboard(uid, lang),
+            )
+        except Exception:
+            bot.send_message(call.message.chat.id, f"{header_lbl}\n\n{lines}", reply_markup=build_collections_keyboard(uid, lang))
+        return
+
     if call.data.startswith("colview_"):
         col_id_str = call.data.replace("colview_", "", 1)
         if not col_id_str.isdigit():
@@ -3180,15 +3308,65 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
             if not col_row:
                 bot.answer_callback_query(call.id, "Not found")
                 return
-            col_name = col_row["name"]
+            col_name = str(col_row["name"]).strip()
             rec_rows = conn.execute(
-                "SELECT recipe_uid FROM recipes WHERE telegram_id = ? AND LOWER(TRIM(collection_name)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 15",
+                """
+                SELECT recipe_uid, title, nutrition_json
+                FROM recipes
+                WHERE telegram_id = ?
+                  AND TRIM(COALESCE(collection_name, '')) != ''
+                  AND LOWER(TRIM(collection_name)) = LOWER(TRIM(?))
+                ORDER BY id DESC LIMIT 20
+                """,
                 (uid, col_name),
             ).fetchall()
 
         bot.answer_callback_query(call.id)
-        manage_kb = types.InlineKeyboardMarkup()
-        manage_kb.row(
+        list_kb = types.InlineKeyboardMarkup(row_width=1)
+
+        if not rec_rows:
+            empty_msg = {
+                "en": f"📂 Collection <b>{html_lib.escape(col_name)}</b> is empty so far. Tap «📁 To collection» under any recipe to add it here!",
+                "ru": f"📂 Коллекция <b>{html_lib.escape(col_name)}</b> пока пуста. Нажмите «📁 В коллекцию» под любым рецептом, чтобы добавить его сюда!",
+                "uk": f"📂 Колекція <b>{html_lib.escape(col_name)}</b> поки порожня. Натисніть «📁 У колекцію» під будь-яким рецептом, щоб додати його сюди!",
+            }[lang]
+            list_kb.row(
+                types.InlineKeyboardButton(
+                    {"en": "✏️ Rename", "ru": "✏️ Переименовать", "uk": "✏️ Перейменувати"}[lang],
+                    callback_data=f"colren_{col_id}",
+                ),
+                types.InlineKeyboardButton(
+                    {"en": "🗑 Delete folder", "ru": "🗑 Удалить папку", "uk": "🗑 Видалити папку"}[lang],
+                    callback_data=f"coldel_{col_id}",
+                ),
+            )
+            list_kb.row(
+                types.InlineKeyboardButton(
+                    {"en": "⬅️ Back to collections", "ru": "⬅️ Назад к коллекциям", "uk": "⬅️ Назад до колекцій"}[lang],
+                    callback_data="colback_",
+                )
+            )
+            try:
+                bot.edit_message_text(empty_msg, call.message.chat.id, call.message.message_id, reply_markup=list_kb)
+            except Exception:
+                bot.send_message(call.message.chat.id, empty_msg, reply_markup=list_kb)
+            return
+
+        pick_hint = {
+            "en": f"📂 <b>{html_lib.escape(col_name)}</b> ({len(rec_rows)} rec.) — choose a recipe to open in chat:",
+            "ru": f"📂 <b>{html_lib.escape(col_name)}</b> ({len(rec_rows)} рец.) — выберите рецепт, чтобы он появился в чате:",
+            "uk": f"📂 <b>{html_lib.escape(col_name)}</b> ({len(rec_rows)} рец.) — оберіть рецепт, щоб він з'явився в чаті:",
+        }[lang]
+        lines = [pick_hint, ""]
+        for idx, rr in enumerate(rec_rows, start=1):
+            nut = json.loads(rr["nutrition_json"] or "{}")
+            kcal = (nut.get("per_serving") or {}).get("kcal")
+            kcal_suffix = f" ({kcal} ккал)" if kcal else ""
+            lines.append(f"{idx}. <b>{html_lib.escape(str(rr['title']))}</b>{kcal_suffix}")
+            btn_lbl = f"🍽 {str(rr['title'])[:32]}{kcal_suffix}"[:60]
+            list_kb.add(types.InlineKeyboardButton(btn_lbl, callback_data=f"colrec_{rr['recipe_uid']}"))
+
+        list_kb.row(
             types.InlineKeyboardButton(
                 {"en": "✏️ Rename", "ru": "✏️ Переименовать", "uk": "✏️ Перейменувати"}[lang],
                 callback_data=f"colren_{col_id}",
@@ -3198,45 +3376,16 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
                 callback_data=f"coldel_{col_id}",
             ),
         )
-
-        if not rec_rows:
-            empty_msg = {
-                "en": f"📂 Collection <b>{html_lib.escape(col_name)}</b> is empty so far. Tap «📁 To collection» under any recipe to add it here!",
-                "ru": f"📂 Коллекция <b>{html_lib.escape(col_name)}</b> пока пуста. Нажмите «📁 В коллекцию» под любым рецептом, чтобы добавить его сюда!",
-                "uk": f"📂 Колекція <b>{html_lib.escape(col_name)}</b> поки порожня. Натисніть «📁 У колекцію» під будь-яким рецептом, щоб додати його сюди!",
-            }[lang]
-            bot.send_message(call.message.chat.id, empty_msg, reply_markup=manage_kb)
-            return
-
-        title_msg = {
-            "en": f"📂 <b>Collection: {html_lib.escape(col_name)}</b> ({len(rec_rows)} rec.)",
-            "ru": f"📂 <b>Коллекция: {html_lib.escape(col_name)}</b> ({len(rec_rows)} рец.)",
-            "uk": f"📂 <b>Колекція: {html_lib.escape(col_name)}</b> ({len(rec_rows)} рец.)",
-        }[lang]
-        bot.send_message(call.message.chat.id, title_msg, reply_markup=manage_kb)
-        for rr in rec_rows:
-            rec = get_recipe_by_uid(rr["recipe_uid"])
-            if rec:
-                rk = recipe_actions_keyboard(
-                    rec["recipe_uid"],
-                    rec.get("source_url", ""),
-                    lang,
-                    in_collection=True,
-                    is_premium=user_has_premium(user),
-                    is_favorite=bool(rec.get("is_favorite")),
-                )
-                move_btn_lbl = {
-                    "en": "🔀 Move to another collection",
-                    "ru": "🔀 Переместить в другую коллекцию",
-                    "uk": "🔀 Перемістити в іншу колекцію",
-                }[lang]
-                rk.row(types.InlineKeyboardButton(move_btn_lbl, callback_data=f"colpick_{rec['recipe_uid']}"))
-                bot.send_message(
-                    call.message.chat.id,
-                    format_recipe_message_html(rec, lang),
-                    reply_markup=rk,
-                    disable_web_page_preview=True,
-                )
+        list_kb.row(
+            types.InlineKeyboardButton(
+                {"en": "⬅️ Back to collections", "ru": "⬅️ Назад к коллекциям", "uk": "⬅️ Назад до колекцій"}[lang],
+                callback_data="colback_",
+            )
+        )
+        try:
+            bot.edit_message_text("\n".join(lines), call.message.chat.id, call.message.message_id, reply_markup=list_kb)
+        except Exception:
+            bot.send_message(call.message.chat.id, "\n".join(lines), reply_markup=list_kb)
         return
 
     if call.data.startswith("colpick_"):

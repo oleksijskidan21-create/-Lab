@@ -2057,15 +2057,24 @@ def save_recipe_for_user(telegram_id: int, recipe: Dict[str, Any], is_favorite: 
     return recipe_uid
 
 
-def get_recipe_by_uid(recipe_uid: str) -> Optional[Dict[str, Any]]:
-    if recipe_uid in RECIPE_CACHE:
-        return RECIPE_CACHE[recipe_uid]
+def get_recipe_by_uid(recipe_uid: str, telegram_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM recipes WHERE recipe_uid = ?", (recipe_uid,)).fetchone()
+        if telegram_id is not None:
+            row = conn.execute(
+                "SELECT * FROM recipes WHERE recipe_uid = ? AND telegram_id = ?",
+                (recipe_uid, int(telegram_id)),
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM recipes WHERE recipe_uid = ?", (recipe_uid,)).fetchone()
         if not row:
             return None
+        owner_id = int(row["telegram_id"])
+        cached = RECIPE_CACHE.get(recipe_uid)
+        if cached and int(cached.get("_owner_telegram_id", owner_id)) == owner_id:
+            return cached
         nut = json.loads(row["nutrition_json"] or "{}")
         rec = {
+            "_owner_telegram_id": owner_id,
             "recipe_uid": row["recipe_uid"],
             "title": row["title"],
             "servings": row["servings"],
@@ -2397,19 +2406,6 @@ def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple[Resp
             tg_lang = tg_user.get("language_code")
             return get_or_create_user(tg_id, tg_first_name=first_name, tg_lang=tg_lang), None
         return None, (jsonify({"ok": False, "error": "Недійсний або застарілий підпис сесії Telegram. Перевідкрийте Mini App у чаті бота."}), 401)
-
-    raw_hash = (
-        request.headers.get("X-Telegram-Hash", "").strip()
-        or str(body.get("urlHash") or "").strip()
-    )
-    if raw_hash:
-        hash_user = _extract_user_from_hash_fragment(raw_hash)
-        if hash_user and "id" in hash_user:
-            return get_or_create_user(
-                int(hash_user["id"]),
-                tg_first_name=str(hash_user.get("first_name") or ""),
-                tg_lang=hash_user.get("language_code"),
-            ), None
 
     return None, (jsonify({"ok": False, "error": "Відкрийте Mini App через кнопку в чаті Telegram"}), 401)
 
@@ -3439,7 +3435,7 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
     lang = user["lang"]
     uid = user["telegram_id"]
     action, recipe_uid = call.data.split("_", 1)
-    recipe = get_recipe_by_uid(recipe_uid)
+    recipe = get_recipe_by_uid(recipe_uid, telegram_id=int(user["telegram_id"]))
     if not recipe:
         not_found = {"en": "Recipe not found", "ru": "Рецепт не найден", "uk": "Рецепт не знайдено"}[lang]
         bot.answer_callback_query(call.id, not_found)
@@ -5131,6 +5127,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
     }
 
     let currentSessionUid = 0;
+    let currentInitDataRaw = "";
 
     function resetSessionState() {
       lastUser = null;
@@ -5176,11 +5173,14 @@ MINI_APP_HTML = """<!DOCTYPE html>
         } catch (e) {}
       }
 
-      if (uid && currentSessionUid && uid !== currentSessionUid) {
+      if ((uid && currentSessionUid && uid !== currentSessionUid) || (initData && currentInitDataRaw && initData !== currentInitDataRaw)) {
         resetSessionState();
       }
       if (uid) {
         currentSessionUid = uid;
+      }
+      if (initData) {
+        currentInitDataRaw = initData;
       }
 
       return { initData, uid, firstName, langCode, urlHash: window.location.hash || "" };

@@ -2326,13 +2326,28 @@ def recipe_actions_keyboard(
 # ==============================================================================
 # Універсальна ідентифікація користувача Mini App
 # ==============================================================================
-def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: int = 86400 * 7) -> Optional[Dict[str, Any]]:
-    if not init_data:
+def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: int = 86400) -> Optional[Dict[str, Any]]:
+    if not init_data or not bot_token or bot_token == "YOUR_BOT_TOKEN_HERE":
         return None
     parsed = dict(parse_qsl(init_data, keep_blank_values=True))
     received_hash = parsed.pop("hash", None)
     user_raw = parsed.get("user")
-    if not user_raw:
+    if not received_hash or not user_raw:
+        return None
+
+    try:
+        auth_date = int(parsed.get("auth_date", "0"))
+    except (TypeError, ValueError):
+        return None
+
+    now_ts = int(time.time())
+    if auth_date <= 0 or (now_ts - auth_date) > max_age_seconds or (auth_date - now_ts) > 300:
+        return None
+
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(computed_hash, received_hash):
         return None
 
     try:
@@ -2346,19 +2361,7 @@ def verify_and_parse_init_data(init_data: str, bot_token: str, max_age_seconds: 
     if not isinstance(user_obj, dict) or "id" not in user_obj:
         return None
 
-    if received_hash and bot_token and bot_token != "YOUR_BOT_TOKEN_HERE":
-        try:
-            auth_date = int(parsed.get("auth_date", "0"))
-            if auth_date > 0 and (int(time.time()) - auth_date) <= max_age_seconds:
-                data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
-                secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
-                computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
-                if hmac.compare_digest(computed_hash, received_hash):
-                    return {"user": user_obj, "verified": True}
-        except Exception:
-            pass
-
-    return {"user": user_obj, "verified": False}
+    return {"user": user_obj, "verified": True}
 
 
 def _extract_user_from_hash_fragment(raw_fragment: str) -> Optional[Dict[str, Any]]:
@@ -2369,7 +2372,7 @@ def _extract_user_from_hash_fragment(raw_fragment: str) -> Optional[Dict[str, An
     tg_data = params.get("tgWebAppData")
     if tg_data:
         res = verify_and_parse_init_data(tg_data, BOT_TOKEN)
-        if res:
+        if res and res.get("verified"):
             return res["user"]
     return None
 
@@ -2387,12 +2390,13 @@ def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple[Resp
 
     if init_data:
         parsed_res = verify_and_parse_init_data(init_data, BOT_TOKEN)
-        if parsed_res and parsed_res.get("user"):
+        if parsed_res and parsed_res.get("verified") and parsed_res.get("user"):
             tg_user = parsed_res["user"]
             tg_id = int(tg_user["id"])
             first_name = str(tg_user.get("first_name") or "")
             tg_lang = tg_user.get("language_code")
             return get_or_create_user(tg_id, tg_first_name=first_name, tg_lang=tg_lang), None
+        return None, (jsonify({"ok": False, "error": "Недійсний або застарілий підпис сесії Telegram. Перевідкрийте Mini App у чаті бота."}), 401)
 
     raw_hash = (
         request.headers.get("X-Telegram-Hash", "").strip()
@@ -2407,23 +2411,6 @@ def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple[Resp
                 tg_lang=hash_user.get("language_code"),
             ), None
 
-    raw_uid = (
-        request.headers.get("X-Telegram-User-Id", "").strip()
-        or request.args.get("user_id")
-        or request.args.get("uid")
-        or body.get("user_id")
-        or body.get("uid")
-    )
-    if raw_uid:
-        try:
-            uid = int(str(raw_uid).strip())
-            if uid > 0:
-                first_name = str(body.get("first_name") or "").strip()
-                tg_lang = body.get("language_code")
-                return get_or_create_user(uid, tg_first_name=first_name, tg_lang=tg_lang), None
-        except (TypeError, ValueError):
-            pass
-
     return None, (jsonify({"ok": False, "error": "Відкрийте Mini App через кнопку в чаті Telegram"}), 401)
 
 
@@ -2437,9 +2424,8 @@ LANG_LABELS = {
 }
 
 
-def build_user_webapp_url(telegram_id: int) -> str:
-    sep = "&" if "?" in WEBAPP_FULL_URL else "?"
-    return f"{WEBAPP_FULL_URL}{sep}uid={telegram_id}"
+def build_user_webapp_url(telegram_id: int = 0) -> str:
+    return WEBAPP_FULL_URL
 
 
 def main_menu_keyboard(lang: str, telegram_id: int = 0) -> types.ReplyKeyboardMarkup:
@@ -5144,16 +5130,30 @@ MINI_APP_HTML = """<!DOCTYPE html>
       return out;
     }
 
+    let currentSessionUid = 0;
+
+    function resetSessionState() {
+      lastUser = null;
+      lastStores = null;
+      lastRecipes = [];
+      lastCollections = [];
+      lastAirfryers = [];
+      activeRecipe = null;
+      editingAirfryerId = null;
+      selectedCollectionFilter = "ALL";
+    }
+
     function getAuthContext() {
-      let initData = (tg && tg.initData) ? String(tg.initData) : "";
+      const liveTg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : tg;
+      let initData = (liveTg && liveTg.initData) ? String(liveTg.initData) : "";
       let uid = 0;
       let firstName = "";
       let langCode = "";
 
-      if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
-        uid = Number(tg.initDataUnsafe.user.id);
-        firstName = String(tg.initDataUnsafe.user.first_name || "");
-        langCode = String(tg.initDataUnsafe.user.language_code || "");
+      if (liveTg && liveTg.initDataUnsafe && liveTg.initDataUnsafe.user && liveTg.initDataUnsafe.user.id) {
+        uid = Number(liveTg.initDataUnsafe.user.id);
+        firstName = String(liveTg.initDataUnsafe.user.first_name || "");
+        langCode = String(liveTg.initDataUnsafe.user.language_code || "");
       }
 
       const hashParams = parseHashParams();
@@ -5176,12 +5176,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
         } catch (e) {}
       }
 
-      if (!uid) {
-        const qp = new URLSearchParams(window.location.search);
-        const qUid = qp.get("uid") || qp.get("user_id") || hashParams.uid;
-        if (qUid && Number(qUid) > 0) {
-          uid = Number(qUid);
-        }
+      if (uid && currentSessionUid && uid !== currentSessionUid) {
+        resetSessionState();
+      }
+      if (uid) {
+        currentSessionUid = uid;
       }
 
       return { initData, uid, firstName, langCode, urlHash: window.location.hash || "" };
@@ -6054,14 +6053,12 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const ctx = getAuthContext();
       const headers = { "Content-Type": "application/json" };
       if (ctx.initData) headers["X-Telegram-Init-Data"] = ctx.initData;
-      if (ctx.uid) headers["X-Telegram-User-Id"] = String(ctx.uid);
       if (ctx.urlHash) headers["X-Telegram-Hash"] = ctx.urlHash;
 
       let fullUrl = url;
       if (method === "GET") {
         const q = [];
         if (ctx.initData) q.push("initData=" + encodeURIComponent(ctx.initData));
-        if (ctx.uid) q.push("user_id=" + encodeURIComponent(String(ctx.uid)));
         if (q.length) fullUrl += (url.includes("?") ? "&" : "?") + q.join("&");
       }
 
@@ -6070,7 +6067,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
         opts.body = JSON.stringify({
           ...(payload || {}),
           initData: ctx.initData || undefined,
-          user_id: ctx.uid || undefined,
           first_name: ctx.firstName || undefined,
           language_code: ctx.langCode || undefined,
           urlHash: ctx.urlHash || undefined
@@ -6375,6 +6371,15 @@ MINI_APP_HTML = """<!DOCTYPE html>
         `;
       });
     }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        refreshAccount();
+      }
+    });
+    window.addEventListener("focus", () => {
+      refreshAccount();
+    });
 
     refreshAccount();
     setTimeout(refreshAccount, 600);

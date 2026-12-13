@@ -1007,6 +1007,85 @@ def fetch_url_recipe_context(url: str) -> str:
                     collected.append(f"TikTok description: {j['title']}")
         except Exception:
             pass
+    elif "threads.net" in host or "threads.com" in host:
+        # Threads (Meta) часто блокує звичайний браузерний User-Agent SPA-заглушкою,
+        # але віддає og:title / og:description та вбудований JSON для crawler User-Agent
+        # (facebookexternalhit / WhatsApp / Twitterbot) та /embed endpoint.
+        clean_th_url = url.split("?", 1)[0].rstrip("/")
+        th_variants = [
+            (clean_th_url, "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"),
+            (clean_th_url, "WhatsApp/2.23.20.0"),
+            (f"{clean_th_url}/embed", "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"),
+        ]
+        for th_ep, th_ua in th_variants:
+            try:
+                r_th = requests.get(
+                    th_ep,
+                    headers={
+                        "User-Agent": th_ua,
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
+                    },
+                    timeout=7,
+                    allow_redirects=True,
+                )
+                if not r_th.ok or not r_th.text:
+                    continue
+                raw_th = r_th.text[:250000]
+                low_th = raw_th.lower()
+                if any(bad in low_th for bad in ("log in • threads", "login • threads", "accounts/login")):
+                    continue
+
+                got_th_data = False
+                for meta_pat in (
+                    r'<meta[^>]+(?:name|property)=["\'](?:description|og:title|og:description|twitter:title|twitter:description)["\'][^>]+content=["\'](.*?)["\']',
+                    r'<meta[^>]+content=["\'](.*?)["\'][^>]+(?:name|property)=["\'](?:description|og:title|og:description|twitter:title|twitter:description)["\']',
+                ):
+                    for m in re.findall(meta_pat, raw_th, flags=re.I | re.S):
+                        m_clean = html_lib.unescape(m).strip()
+                        if (
+                            m_clean
+                            and len(m_clean) > 12
+                            and "threads" != m_clean.lower()
+                            and "say more with threads" not in m_clean.lower()
+                            and f"Threads meta: {m_clean}" not in collected
+                        ):
+                            collected.append(f"Threads meta: {m_clean[:2500]}")
+                            got_th_data = True
+
+                # Шукаємо текстові фрагменти поста у вбудованих JSON-скриптах Threads
+                json_texts: List[str] = []
+                for tm in re.findall(r'"text"\s*:\s*"((?:\\.|[^"\\]){25,3000})"', raw_th):
+                    try:
+                        decoded_t = json.loads(f'"{tm}"')
+                    except Exception:
+                        decoded_t = html_lib.unescape(tm)
+                    decoded_t = re.sub(r"\s+", " ", decoded_t).strip()
+                    if (
+                        len(decoded_t) >= 25
+                        and not decoded_t.startswith(("http://", "https://", "{", "["))
+                        and "say more with threads" not in decoded_t.lower()
+                        and decoded_t not in json_texts
+                    ):
+                        json_texts.append(decoded_t)
+                        if len(json_texts) >= 6:
+                            break
+                if json_texts:
+                    collected.append("Threads post text: " + " | ".join(json_texts)[:3500])
+                    got_th_data = True
+
+                if "/embed" in th_ep:
+                    th_txt = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw_th, flags=re.I | re.S)
+                    th_txt = html_lib.unescape(re.sub(r"<[^>]+>", " ", th_txt))
+                    th_txt = re.sub(r"\s+", " ", th_txt).strip()
+                    if th_txt and len(th_txt) > 35:
+                        collected.append(f"Threads embed text: {th_txt[:3000]}")
+                        got_th_data = True
+
+                if got_th_data:
+                    break
+            except Exception:
+                continue
     elif "instagram.com" in host or "instagr.am" in host:
         # Для Instagram Reels/постов обычный GET без авторизации чаще всего отдаёт
         # логин-заглушку (Login • Instagram) или пустой SPA-контейнер.
@@ -1044,7 +1123,7 @@ def fetch_url_recipe_context(url: str) -> str:
                     except Exception:
                         pass
                 else:
-                    ig_txt = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw_ig, flags=re.I | re.S)
+                    ig_txt = re.sub(r"<(script|style)[^>]*>.*?</>", " ", raw_ig, flags=re.I | re.S)
                     ig_txt = html_lib.unescape(re.sub(r"<[^>]+>", " ", ig_txt))
                     ig_txt = re.sub(r"\s+", " ", ig_txt).strip()
                     if ig_txt and len(ig_txt) > 30:
@@ -1478,7 +1557,7 @@ def generate_recipe_structured(
         f"Respond strictly in {lang_name}. "
         f"CRITICAL RULE: Generate a recipe STRICTLY matching the dish, caption, or video link provided by the user. "
         f"NEVER invent or substitute a generic or unrelated dish (like salmon & broccoli) when a link or specific dish is given! "
-        f"If a URL (such as Instagram Reels) has no public caption/text available in the extracted context, DO NOT invent a random dish like 'Хрустка картопля з пармезаном' or 'Лосось у медово-гірчичній глазурі'. Instead, set title to a neutral placeholder in {lang_name} stating that the Instagram Reels caption/description is private or unavailable from the link alone (e.g. 'Рецепт з Instagram Reels (опис відео закритий)') and briefly note that the user can paste the caption/ingredients or attach a screenshot/photo of the dish. "
+        f"If a URL (such as Instagram Reels or Threads) has no public caption/text available in the extracted context, DO NOT invent a random dish like 'Хрустка картопля з пармезаном' or 'Лосось у медово-гірчичній глазурі'. Instead, set title to a neutral placeholder in {lang_name} stating that the Instagram Reels caption/description is private or unavailable from the link alone (e.g. 'Рецепт з Instagram Reels (опис відео закритий)') and briefly note that the user can paste the caption/ingredients or attach a screenshot/photo of the dish. "
         f"Calculate realistic calories (kcal) and macros (protein p, fat f, carbs c) per 100g and per serving based on the actual ingredients. "
         f"{af_clause} "
         f"Return ONLY valid JSON with these exact keys:\n"

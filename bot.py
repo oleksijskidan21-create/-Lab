@@ -2480,6 +2480,15 @@ def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple[Resp
         or str(body.get("initData") or body.get("init_data") or body.get("tgWebAppData") or "").strip()
     )
 
+    if not init_data:
+        raw_hash = (
+            request.headers.get("X-Telegram-Hash", "").strip()
+            or str(body.get("urlHash") or "").strip()
+        )
+        if raw_hash:
+            frag_params = dict(parse_qsl(raw_hash.lstrip("#"), keep_blank_values=True))
+            init_data = (frag_params.get("tgWebAppData") or "").strip()
+
     if init_data:
         parsed_res = verify_and_parse_init_data(init_data, BOT_TOKEN)
         if parsed_res and parsed_res.get("verified") and parsed_res.get("user"):
@@ -2824,7 +2833,19 @@ def handle_start(message: types.Message) -> None:
         "ru": f"Добро пожаловать в <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишите название блюда или вставьте ссылку на видео/рецепт.",
         "uk": f"Вітаємо у <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишіть назву страви або вставте посилання на відео/рецепт.",
     }[lang]
-    bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+    inline_kb = types.InlineKeyboardMarkup()
+    inline_kb.row(
+        types.InlineKeyboardButton(
+            "📱 Відкрити ЇжLab App" if lang == "uk" else ("📱 Открыть ЇжLab App" if lang == "ru" else "📱 Open ЇжLab App"),
+            web_app=types.WebAppInfo(url=build_user_webapp_url(user["telegram_id"])),
+        )
+    )
+    bot.send_message(message.chat.id, text, reply_markup=inline_kb)
+    bot.send_message(
+        message.chat.id,
+        "👇 Меню швидкого доступу:" if lang == "uk" else ("👇 Меню быстрого доступа:" if lang == "ru" else "👇 Quick menu:"),
+        reply_markup=main_menu_keyboard(lang, user["telegram_id"]),
+    )
 
 
 @bot.message_handler(commands=["grant_prem"])
@@ -6192,9 +6213,16 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
     let refreshSeq = 0;
 
+    let authRetryCount = 0;
+
     async function refreshAccount() {
       const reqSeq = ++refreshSeq;
       const reqCtx = getAuthContext();
+      if (!reqCtx.initData && authRetryCount < 5) {
+        authRetryCount += 1;
+        setTimeout(refreshAccount, 250);
+        return;
+      }
       try {
         const data = await callApi("/api/user/profile", "GET", null);
         if (reqSeq !== refreshSeq) return;
@@ -6206,6 +6234,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
           return;
         }
         if (data && data.ok && data.user) {
+          authRetryCount = 0;
           renderProfile(data.user, data.city_stores, data.recipes, data.collections, data.quota);
           const chosenRec = data.active_recipe || (data.recipes && data.recipes[0]) || null;
           if (chosenRec) {
@@ -6219,9 +6248,17 @@ MINI_APP_HTML = """<!DOCTYPE html>
           }
           if (data.airfryers) renderAirfryersList(data.airfryers);
         } else {
-          setTxt("status-text", (data && data.error) || "Error");
+          const errMsg = (data && data.error) || "Відкрийте Mini App через кнопку в чаті Telegram";
+          setTxt("status-text", errMsg);
+          setTxt("active-recipe-container", errMsg);
+          setTxt("collections-feed", errMsg);
+          setTxt("airfryers-feed", errMsg);
         }
-      } catch (e) {}
+      } catch (e) {
+        const netErr = "Помилка з'єднання із сервером. Оновіть сторінку.";
+        setTxt("status-text", netErr);
+        setTxt("active-recipe-container", netErr);
+      }
     }
 
     async function createCollectionInApp() {

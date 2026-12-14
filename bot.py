@@ -988,8 +988,11 @@ def format_premium_required_msg(lang: str, feature_name: str = "") -> str:
 # Витяг контенту з посилань + Генерація реальних рецептів через Gemini API
 # ==============================================================================
 def extract_first_url(text: str) -> str:
-    match = re.search(r"https?://[^\s<>\"'()]+", text or "")
-    return match.group(0).rstrip(".,;:!?").strip() if match else ""
+    match = re.search(r"https?://[^\s<>\"'()]+", text or "", flags=re.I)
+    if not match:
+        return ""
+    raw_u = match.group(0).rstrip(".,;:!?").strip()
+    return re.sub(r"^https?://", lambda m: m.group(0).lower(), raw_u, flags=re.I)
 
 
 _LOGIN_WALL_PHRASES = (
@@ -1220,19 +1223,12 @@ def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
 
     attempts: List[Tuple[str, str, str]] = [
         ("html", www_url, _CRAWLER_UAS[0]),
-        ("html", www_url, _CRAWLER_UAS[1]),
         ("html", mbasic_url, _BROWSER_UA),
         ("html", f"https://www.facebook.com/plugins/post.php?href={quote(www_url, safe='')}", _BROWSER_UA),
-        ("jina", www_url, _BROWSER_UA),
     ]
 
     def _one_fb(kind: str, ep: str, ua: str) -> List[str]:
         found_items: List[str] = []
-        if kind == "jina":
-            jtxt = _fetch_via_jina_reader(ep, timeout_sec=5.0)
-            if jtxt:
-                found_items.append(f"Facebook reader text: {jtxt}")
-            return found_items
         try:
             r = _get_http_session().get(
                 ep,
@@ -1241,7 +1237,7 @@ def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
                 },
-                timeout=4.0,
+                timeout=(2.0, 2.8),
                 allow_redirects=True,
             )
             if not r.ok or not r.text:
@@ -1265,7 +1261,7 @@ def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
     try:
         futures = [pool.submit(_one_fb, kind, ep, ua) for kind, ep, ua in attempts]
         try:
-            for fut in as_completed(futures, timeout=5.2):
+            for fut in as_completed(futures, timeout=3.2):
                 try:
                     items = fut.result()
                 except Exception:
@@ -1351,22 +1347,16 @@ def fetch_url_recipe_context(url: str) -> str:
         _fetch_facebook_context(resolved_url, collected)
         return "\n".join(collected)[:9500]
 
-    # 4. Threads (Meta) — паралельно з лімітом 4.5 с
+    # 4. Threads (Meta) — миттєвий паралельний витяг (ліміт 3.2 с)
     elif "threads.net" in host or "threads.com" in host:
         clean_th_url = resolved_url.split("?", 1)[0].rstrip("/")
         th_variants = [
-            ("html", clean_th_url, _CRAWLER_UAS[0]),
-            ("html", f"{clean_th_url}/embed", _CRAWLER_UAS[0]),
-            ("jina", clean_th_url, _BROWSER_UA),
+            (clean_th_url, _CRAWLER_UAS[0]),
+            (f"{clean_th_url}/embed", _CRAWLER_UAS[0]),
         ]
 
-        def _one_th(kind: str, ep: str, ua: str) -> List[str]:
+        def _one_th(ep: str, ua: str) -> List[str]:
             out: List[str] = []
-            if kind == "jina":
-                jt = _fetch_via_jina_reader(ep, timeout_sec=4.2)
-                if jt:
-                    out.append(f"Threads reader text: {jt}")
-                return out
             try:
                 r_th = _get_http_session().get(
                     ep,
@@ -1375,14 +1365,12 @@ def fetch_url_recipe_context(url: str) -> str:
                         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                         "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
                     },
-                    timeout=3.8,
+                    timeout=(2.0, 2.8),
                     allow_redirects=True,
                 )
                 if not r_th.ok or not r_th.text:
                     return out
                 raw_th = r_th.text[:250000]
-                if _is_login_or_block_text(raw_th[:4000]):
-                    return out
                 for m_clean in _extract_meta_tags_from_html(raw_th):
                     out.append(f"Threads meta: {m_clean}")
                 json_texts = _extract_embedded_text_snippets(raw_th, min_len=25, limit=6)
@@ -1390,7 +1378,7 @@ def fetch_url_recipe_context(url: str) -> str:
                     out.append("Threads post text: " + " | ".join(json_texts)[:3500])
                 if "/embed" in ep:
                     th_txt = _extract_visible_text(raw_th, max_chars=3000)
-                    if th_txt and len(th_txt) > 35:
+                    if th_txt and len(th_txt) > 35 and not _is_login_or_block_text(th_txt[:300]):
                         out.append(f"Threads embed text: {th_txt}")
             except Exception:
                 pass
@@ -1398,13 +1386,13 @@ def fetch_url_recipe_context(url: str) -> str:
 
         pool = ThreadPoolExecutor(max_workers=len(th_variants))
         try:
-            futs = [pool.submit(_one_th, k, e, u) for k, e, u in th_variants]
+            futs = [pool.submit(_one_th, e, u) for e, u in th_variants]
             try:
-                for fut in as_completed(futs, timeout=4.5):
+                for fut in as_completed(futs, timeout=3.2):
                     for entry in fut.result() or []:
                         if entry not in collected:
                             collected.append(entry)
-                    if len("\n".join(collected)) > 250:
+                    if len("\n".join(collected)) > 160:
                         break
             except Exception:
                 pass
@@ -1412,28 +1400,22 @@ def fetch_url_recipe_context(url: str) -> str:
             pool.shutdown(wait=False, cancel_futures=True)
         return "\n".join(collected)[:9500]
 
-    # 5. Instagram (пости, Reels, каруселі) — паралельно з лімітом 4.5 с + r.jina.ai
+    # 5. Instagram (пости, Reels, каруселі) — миттєвий паралельний витяг meta + embed (ліміт 3.2 с)
     elif "instagram.com" in host or "instagr.am" in host:
         clean_ig_url = resolved_url.split("?", 1)[0].rstrip("/") + "/"
         ig_variants = [
             ("html", clean_ig_url, _CRAWLER_UAS[0]),
-            ("oembed", f"https://api.instagram.com/oembed/?url={quote(clean_ig_url, safe='')}", _CRAWLER_UAS[0]),
             ("html", f"{clean_ig_url}embed/captioned/", _CRAWLER_UAS[0]),
-            ("jina", clean_ig_url, _BROWSER_UA),
+            ("oembed", f"https://api.instagram.com/oembed/?url={quote(clean_ig_url, safe='')}", _CRAWLER_UAS[0]),
         ]
 
         def _one_ig(kind: str, ep: str, ua: str) -> List[str]:
             out: List[str] = []
-            if kind == "jina":
-                jt = _fetch_via_jina_reader(ep, timeout_sec=4.2)
-                if jt:
-                    out.append(f"Instagram reader text: {jt}")
-                return out
             try:
                 r_ig = _get_http_session().get(
                     ep,
                     headers={"User-Agent": ua, "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7"},
-                    timeout=3.8,
+                    timeout=(2.0, 2.8),
                     allow_redirects=True,
                 )
                 if not r_ig.ok or not r_ig.text:
@@ -1453,10 +1435,11 @@ def fetch_url_recipe_context(url: str) -> str:
                         pass
                     return out
                 raw_ig = r_ig.text[:250000]
-                if _is_login_or_block_text(raw_ig[:3000]):
-                    return out
                 for m_clean in _extract_meta_tags_from_html(raw_ig):
                     out.append(f"Instagram meta: {m_clean}")
+                emb_snips = _extract_embedded_text_snippets(raw_ig, min_len=25, limit=5)
+                if emb_snips:
+                    out.append("Instagram text: " + " | ".join(emb_snips)[:3000])
                 ig_txt = _extract_visible_text(raw_ig, max_chars=3000)
                 if ig_txt and len(ig_txt) > 30 and not _is_login_or_block_text(ig_txt[:300]):
                     out.append(f"Instagram embed text: {ig_txt}")
@@ -1468,11 +1451,11 @@ def fetch_url_recipe_context(url: str) -> str:
         try:
             futs = [pool.submit(_one_ig, k, e, u) for k, e, u in ig_variants]
             try:
-                for fut in as_completed(futs, timeout=4.5):
+                for fut in as_completed(futs, timeout=3.2):
                     for entry in fut.result() or []:
                         if entry not in collected:
                             collected.append(entry)
-                    if len("\n".join(collected)) > 250:
+                    if len("\n".join(collected)) > 160:
                         break
             except Exception:
                 pass
@@ -1624,7 +1607,7 @@ def _lookup_url_via_gemini_search(url: str) -> str:
                     "tools": [{"google_search": {}}],
                     "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600},
                 },
-                timeout=5.5,
+                timeout=(2.0, 4.0),
             )
             if not resp.ok:
                 continue
@@ -2090,7 +2073,7 @@ def generate_recipe_structured(
                         **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
                     },
                 }
-                resp = _get_http_session().post(endpoint, json=payload, timeout=11)
+                resp = _get_http_session().post(endpoint, json=payload, timeout=(2.5, 8.5))
                 if not resp.ok:
                     last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
                     if resp.status_code == 429 and GROQ_API_KEY:
@@ -3222,7 +3205,8 @@ def format_premium_text(user: Dict[str, Any]) -> str:
             f"💎 <b>ЇжLab Premium — Full Culinary Assistant</b> 🚀\n\n"
             f"{status_line}"
             f"<b>What you get with Premium:</b>\n"
-            f"• ♾️ <b>Unlimited generations:</b> extract recipes from Facebook, Instagram, Threads, Pinterest, TikTok, YouTube, websites, photos of paper notes, or text prompts with zero weekly caps\n"
+            f"• ♾️ <b>Unlimited generations:</b> extract recipes from Facebook, Instagram, Threads, Pinterest, TikTok, YouTube, websites, or text prompts with zero weekly caps\n"
+            f"• 📸 <b>Photo-to-Recipe (Premium):</b> scan photos of dishes, social media screenshots, and handwritten or printed paper recipe notes\n"
             f"• 🔥 <b>Detailed macros & scaling:</b> exact calories, protein, fats, and carbs per 100 g and per serving\n"
             f"• 🍟 <b>Smart Air Fryer mode:</b> custom profiles with exact temperature (°C) and cooking time for your air fryer model\n"
             f"• 📁 <b>Unlimited collections:</b> organize your recipes into custom folders synced across the bot and Mini App\n"
@@ -3237,7 +3221,8 @@ def format_premium_text(user: Dict[str, Any]) -> str:
             f"💎 <b>ЇжLab Премиум — максимум возможностей</b> 🚀\n\n"
             f"{status_line}"
             f"<b>Преимущества подписки:</b>\n"
-            f"• ♾️ <b>Безлимитная генерация рецептов:</b> разбор ссылок из Facebook, Instagram, Threads, Pinterest, TikTok, YouTube, любых сайтов, фото рецепта с листка бумаги и текстовых запросов без недельных лимитов\n"
+            f"• ♾️ <b>Безлимитная генерация рецептов:</b> разбор ссылок из Facebook, Instagram, Threads, Pinterest, TikTok, YouTube, любых сайтов и текстовых запросов без недельных лимитов\n"
+            f"• 📸 <b>Рецепт по фото (Премиум):</b> распознавание фото блюд, скриншотов из соцсетей и рукописных/печатных рецептов с листка бумаги\n"
             f"• 🔥 <b>Точный расчёт КБЖУ:</b> калории, белки, жиры и углеводы на 100 г и на порцию под ваши цели\n"
             f"• 🍟 <b>Умная адаптация под аэрогриль:</b> индивидуальные профили техники с точной температурой (°C) и временем готовки\n"
             f"• 📁 <b>Безлимитные коллекции:</b> создавайте сколько угодно папок для рецептов с полной синхронизацией в Mini App\n"
@@ -3251,7 +3236,8 @@ def format_premium_text(user: Dict[str, Any]) -> str:
         f"💎 <b>ЇжLab Преміум — максимум можливостей</b> 🚀\n\n"
         f"{status_line}"
         f"<b>Переваги підписки:</b>\n"
-        f"• ♾️ <b>Безлімітна генерація рецептів:</b> розбір посилань із Facebook, Instagram, Threads, Pinterest, TikTok, YouTube, будь-яких сайтів, фото рецепта з аркуша паперу та текстових запитів без тижневих лімітів\n"
+        f"• ♾️ <b>Безлімітна генерація рецептів:</b> розбір посилань із Facebook, Instagram, Threads, Pinterest, TikTok, YouTube, будь-яких сайтів та текстових запитів без тижневих лімітів\n"
+        f"• 📸 <b>Рецепт по фото (Преміум):</b> розпізнавання фото страв, скріншотів із соцмереж та рукописних/друкованих рецептів з аркуша паперу\n"
         f"• 🔥 <b>Точний розрахунок КБЖВ:</b> калорії, білки, жири та вуглеводи на 100 г і на порцію під ваші цілі\n"
         f"• 🍟 <b>Розумна адаптація під аерогриль:</b> індивідуальні профілі техніки з точною температурою (°C) та часом готування\n"
         f"• 📁 <b>Безлімітні колекції:</b> створюйте скільки завгодно папок для рецептів із повною синхронізацією в Mini App\n"
@@ -3414,6 +3400,38 @@ def handle_start(message: types.Message) -> None:
         "👇 Меню швидкого доступу:" if lang == "uk" else ("👇 Меню быстрого доступа:" if lang == "ru" else "👇 Quick menu:"),
         reply_markup=main_menu_keyboard(lang, user["telegram_id"]),
     )
+
+
+@bot.message_handler(commands=["menu"])
+def handle_menu_command(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
+    lang = user["lang"]
+    txt = {
+        "en": "📋 Main menu restored below:",
+        "ru": "📋 Главное меню ниже:",
+        "uk": "📋 Головне меню повернуто нижче:",
+    }[lang]
+    bot.send_message(message.chat.id, txt, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+
+
+@bot.message_handler(commands=["favorites"])
+def handle_favorites_command(message: types.Message) -> None:
+    handle_favorites_menu(message)
+
+
+@bot.message_handler(commands=["collections"])
+def handle_collections_command(message: types.Message) -> None:
+    handle_collections_menu(message)
+
+
+@bot.message_handler(commands=["premium"])
+def handle_premium_command(message: types.Message) -> None:
+    handle_premium_menu(message)
+
+
+@bot.message_handler(commands=["help"])
+def handle_help_command(message: types.Message) -> None:
+    handle_help_menu(message)
 
 
 @bot.message_handler(commands=["grant_prem"])
@@ -4365,6 +4383,15 @@ def _process_image_bytes_for_recipe(
     caption_text: str,
 ) -> None:
     lang = user["lang"]
+    if not user_has_premium(user):
+        feat = {"uk": "Рецепт по фото", "ru": "Рецепт по фото", "en": "Photo-to-Recipe"}[lang]
+        bot.send_message(
+            chat_id,
+            format_premium_required_msg(lang, feat),
+            reply_markup=premium_keyboard(lang),
+        )
+        return
+
     allowed, quota_info = consume_weekly_generation(user)
     if not allowed:
         bot.send_message(
@@ -4380,7 +4407,7 @@ def _process_image_bytes_for_recipe(
         "ru": f"⏳ Читаю рецепт с фото/листка и считаю КБЖУ...\n\n💡 <b>Знаете ли вы?</b>\n<i>{fact}</i>",
         "uk": f"⏳ Читаю рецепт з фото/аркуша та рахую КБЖВ...\n\n💡 <b>Чи знали ви?</b>\n<i>{fact}</i>",
     }[lang]
-    bot.send_message(chat_id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+    wait_sent = bot.send_message(chat_id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
 
     try:
         recipe = analyze_image_recipe_structured(
@@ -4390,32 +4417,42 @@ def _process_image_bytes_for_recipe(
             lang=lang,
             active_af=get_active_airfryer(user["telegram_id"]),
         )
-    except Exception as exc:
-        if not quota_info.get("is_premium"):
-            update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
-        bot.send_message(chat_id, format_generation_error(exc, lang))
-        return
+        recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
+        set_active_recipe_for_user(user["telegram_id"], recipe_uid)
 
-    recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
-    set_active_recipe_for_user(user["telegram_id"], recipe_uid)
+        msg_body = format_recipe_message_html(recipe, lang)
+        quota_note = format_quota_reminder_html(quota_info, lang, exhausted=False)
+        if quota_note:
+            msg_body += f"\n\n{quota_note}"
+        if len(msg_body) > 4000:
+            msg_body = msg_body[:3990] + "..."
 
-    msg_body = format_recipe_message_html(recipe, lang)
-    quota_note = format_quota_reminder_html(quota_info, lang, exhausted=False)
-    if quota_note:
-        msg_body += f"\n\n{quota_note}"
+        try:
+            bot.delete_message(chat_id, wait_sent.message_id)
+        except Exception:
+            pass
 
-    bot.send_message(
-        chat_id,
-        msg_body,
-        reply_markup=recipe_actions_keyboard(
+        kb = recipe_actions_keyboard(
             recipe_uid,
             recipe.get("source_url", ""),
             lang,
-            is_premium=user_has_premium(user),
+            is_premium=True,
             is_favorite=False,
-        ),
-        disable_web_page_preview=True,
-    )
+        )
+        try:
+            bot.send_message(chat_id, msg_body, reply_markup=kb, disable_web_page_preview=True)
+        except Exception:
+            plain_body = re.sub(r"<[^>]+>", "", msg_body)
+            bot.send_message(chat_id, plain_body[:4000], reply_markup=kb, parse_mode=None, disable_web_page_preview=True)
+    except Exception as exc:
+        try:
+            bot.delete_message(chat_id, wait_sent.message_id)
+        except Exception:
+            pass
+        if not quota_info.get("is_premium"):
+            update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
+        bot.send_message(chat_id, format_generation_error(exc, lang), reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+        return
 
 
 @bot.message_handler(content_types=["photo"])
@@ -4619,7 +4656,7 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         print(f"[RECIPE_ERR] {time.monotonic() - t_gen_start:.2f}s uid={user['telegram_id']} err={exc}")
         if not quota_info.get("is_premium"):
             update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
-        bot.send_message(message.chat.id, format_generation_error(exc, lang))
+        bot.send_message(message.chat.id, format_generation_error(exc, lang), reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
         return
 
 
@@ -7451,6 +7488,10 @@ def api_generate_recipe():
     image_mime = str(body.get("image_mime") or "image/jpeg").strip()
     if not prompt and not image_b64:
         return jsonify({"ok": False, "error": "Enter a dish, URL, or attach an image"}), 400
+    if image_b64 and not user_has_premium(user):
+        feat = {"uk": "Рецепт по фото", "ru": "Рецепт по фото", "en": "Photo-to-Recipe"}.get(user["lang"], "Photo-to-Recipe")
+        clean_prem_err = re.sub(r"<[^>]+>", "", format_premium_required_msg(user["lang"], feat))
+        return jsonify({"ok": False, "error": clean_prem_err, "premium_required": True}), 403
 
     allowed, quota_info = consume_weekly_generation(user)
     if not allowed:
@@ -7945,6 +7986,15 @@ def run_bot_polling() -> None:
                 web_app=types.WebAppInfo(url=WEBAPP_FULL_URL),
             )
         )
+        bot.set_my_commands([
+            types.BotCommand("start", "Запустити бота"),
+            types.BotCommand("menu", "Показати кнопки меню"),
+            types.BotCommand("favorites", "Улюблені рецепти"),
+            types.BotCommand("collections", "Колекції"),
+            types.BotCommand("premium", "ЇжLab Преміум"),
+            types.BotCommand("timer", "Таймер готування"),
+            types.BotCommand("help", "Допомога"),
+        ])
     except Exception:
         pass
     print("Starting Telegram Bot polling...")

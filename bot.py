@@ -1211,6 +1211,37 @@ def _fetch_via_jina_reader(target_url: str, timeout_sec: float = 5.0) -> str:
         return ""
 
 
+def _fetch_via_microlink(target_url: str, timeout_sec: Tuple[float, float] = (2.0, 3.5)) -> List[str]:
+    """Зовнішній екстрактор метаданих api.microlink.io для обходу IP-блоків соцмереж."""
+    out: List[str] = []
+    if not target_url:
+        return out
+    try:
+        r = _get_http_session().get(
+            f"https://api.microlink.io/?url={quote(target_url, safe='')}",
+            headers={"User-Agent": _BROWSER_UA, "Accept": "application/json"},
+            timeout=timeout_sec,
+        )
+        if not r.ok:
+            return out
+        j = r.json()
+        data = j.get("data") or {}
+        if not isinstance(data, dict):
+            return out
+        title = str(data.get("title") or "").strip()
+        desc = str(data.get("description") or "").strip()
+        author = str(data.get("author") or "").strip()
+        if title and not _is_login_or_block_text(title):
+            out.append(f"Microlink title: {title[:400]}")
+        if desc and not _is_login_or_block_text(desc):
+            out.append(f"Microlink description: {desc[:3000]}")
+        if author and not _is_login_or_block_text(author):
+            out.append(f"Microlink author: {author[:200]}")
+    except Exception:
+        pass
+    return out
+
+
 def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
     clean_fb = _resolve_facebook_share_url(url.split("#", 1)[0].strip())
     if clean_fb != url and f"Resolved Facebook URL: {clean_fb}" not in collected:
@@ -1225,10 +1256,19 @@ def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
         ("html", www_url, _CRAWLER_UAS[0]),
         ("html", mbasic_url, _BROWSER_UA),
         ("html", f"https://www.facebook.com/plugins/post.php?href={quote(www_url, safe='')}", _BROWSER_UA),
+        ("microlink", clean_fb, _BROWSER_UA),
+        ("jina", clean_fb, _BROWSER_UA),
     ]
 
     def _one_fb(kind: str, ep: str, ua: str) -> List[str]:
         found_items: List[str] = []
+        if kind == "microlink":
+            return _fetch_via_microlink(ep, timeout_sec=(2.0, 3.5))
+        if kind == "jina":
+            jt = _fetch_via_jina_reader(ep, timeout_sec=4.0)
+            if jt:
+                found_items.append(f"Facebook reader text: {jt}")
+            return found_items
         try:
             r = _get_http_session().get(
                 ep,
@@ -1261,7 +1301,7 @@ def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
     try:
         futures = [pool.submit(_one_fb, kind, ep, ua) for kind, ep, ua in attempts]
         try:
-            for fut in as_completed(futures, timeout=2.8):
+            for fut in as_completed(futures, timeout=4.5):
                 try:
                     items = fut.result()
                 except Exception:
@@ -1400,49 +1440,46 @@ def fetch_url_recipe_context(url: str) -> str:
             pool.shutdown(wait=False, cancel_futures=True)
         return "\n".join(collected)[:9500]
 
-    # 5. Instagram (пости, Reels, каруселі) — миттєвий паралельний витяг meta + embed (ліміт 3.2 с)
+    # 5. Instagram (пости, Reels, каруселі) — обхід через embed/captioned, дзеркала kkinstagram/ddinstagram та microlink
     elif "instagram.com" in host or "instagr.am" in host:
         clean_ig_url = resolved_url.split("?", 1)[0].rstrip("/") + "/"
-        ig_variants = [
+        sc_m = re.search(r"/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", clean_ig_url)
+        ig_variants: List[Tuple[str, str, str]] = [
             ("html", clean_ig_url, _CRAWLER_UAS[0]),
-            ("html", f"{clean_ig_url}embed/captioned/", _CRAWLER_UAS[0]),
-            ("oembed", f"https://api.instagram.com/oembed/?url={quote(clean_ig_url, safe='')}", _CRAWLER_UAS[0]),
+            ("embed", f"{clean_ig_url}embed/captioned/", _BROWSER_UA),
+            ("microlink", clean_ig_url, _BROWSER_UA),
         ]
+        if sc_m:
+            sc = sc_m.group(1)
+            ig_variants.append(("html", f"https://www.kkinstagram.com/reel/{sc}/", _CRAWLER_UAS[2]))
+            ig_variants.append(("html", f"https://www.ddinstagram.com/reel/{sc}/", _CRAWLER_UAS[2]))
 
         def _one_ig(kind: str, ep: str, ua: str) -> List[str]:
             out: List[str] = []
+            if kind == "microlink":
+                return _fetch_via_microlink(ep, timeout_sec=(2.0, 3.5))
             try:
                 r_ig = _get_http_session().get(
                     ep,
                     headers={"User-Agent": ua, "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7"},
-                    timeout=(1.5, 2.5),
+                    timeout=(1.8, 3.0),
                     allow_redirects=True,
                 )
                 if not r_ig.ok or not r_ig.text:
                     return out
-                if kind == "oembed":
-                    try:
-                        jg = r_ig.json()
-                        if jg.get("title"):
-                            out.append(f"Instagram title: {jg['title']}")
-                        if jg.get("author_name"):
-                            out.append(f"Instagram author: {jg['author_name']}")
-                        if jg.get("html"):
-                            cap_txt = _extract_visible_text(jg["html"], max_chars=2500)
-                            if cap_txt and len(cap_txt) > 15:
-                                out.append(f"Instagram caption: {cap_txt}")
-                    except Exception:
-                        pass
-                    return out
                 raw_ig = r_ig.text[:250000]
+                if kind == "embed":
+                    cap_m = re.search(r'<div[^>]*class=["\'][^"\']*Caption[^"\']*["\'][^>]*>(.*?)</div>', raw_ig, flags=re.I | re.S)
+                    if cap_m:
+                        cap_clean = html_lib.unescape(re.sub(r"<[^>]+>", " ", cap_m.group(1)))
+                        cap_clean = re.sub(r"\s+", " ", cap_clean).strip()
+                        if len(cap_clean) > 20 and not _is_login_or_block_text(cap_clean[:300]):
+                            out.append(f"Instagram caption: {cap_clean[:3500]}")
                 for m_clean in _extract_meta_tags_from_html(raw_ig):
                     out.append(f"Instagram meta: {m_clean}")
                 emb_snips = _extract_embedded_text_snippets(raw_ig, min_len=25, limit=5)
                 if emb_snips:
                     out.append("Instagram text: " + " | ".join(emb_snips)[:3000])
-                ig_txt = _extract_visible_text(raw_ig, max_chars=3000)
-                if ig_txt and len(ig_txt) > 30 and not _is_login_or_block_text(ig_txt[:300]):
-                    out.append(f"Instagram embed text: {ig_txt}")
             except Exception:
                 pass
             return out
@@ -1451,11 +1488,11 @@ def fetch_url_recipe_context(url: str) -> str:
         try:
             futs = [pool.submit(_one_ig, k, e, u) for k, e, u in ig_variants]
             try:
-                for fut in as_completed(futs, timeout=2.8):
+                for fut in as_completed(futs, timeout=4.2):
                     for entry in fut.result() or []:
                         if entry not in collected:
                             collected.append(entry)
-                    if len("\n".join(collected)) > 160:
+                    if len("\n".join(collected)) > 180:
                         break
             except Exception:
                 pass

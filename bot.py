@@ -1237,7 +1237,7 @@ def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
                 },
-                timeout=(2.0, 2.8),
+                timeout=(1.5, 2.5),
                 allow_redirects=True,
             )
             if not r.ok or not r.text:
@@ -1261,7 +1261,7 @@ def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
     try:
         futures = [pool.submit(_one_fb, kind, ep, ua) for kind, ep, ua in attempts]
         try:
-            for fut in as_completed(futures, timeout=3.2):
+            for fut in as_completed(futures, timeout=2.8):
                 try:
                     items = fut.result()
                 except Exception:
@@ -1365,7 +1365,7 @@ def fetch_url_recipe_context(url: str) -> str:
                         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                         "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
                     },
-                    timeout=(2.0, 2.8),
+                    timeout=(1.5, 2.5),
                     allow_redirects=True,
                 )
                 if not r_th.ok or not r_th.text:
@@ -1388,7 +1388,7 @@ def fetch_url_recipe_context(url: str) -> str:
         try:
             futs = [pool.submit(_one_th, e, u) for e, u in th_variants]
             try:
-                for fut in as_completed(futs, timeout=3.2):
+                for fut in as_completed(futs, timeout=2.8):
                     for entry in fut.result() or []:
                         if entry not in collected:
                             collected.append(entry)
@@ -1415,7 +1415,7 @@ def fetch_url_recipe_context(url: str) -> str:
                 r_ig = _get_http_session().get(
                     ep,
                     headers={"User-Agent": ua, "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7"},
-                    timeout=(2.0, 2.8),
+                    timeout=(1.5, 2.5),
                     allow_redirects=True,
                 )
                 if not r_ig.ok or not r_ig.text:
@@ -1451,7 +1451,7 @@ def fetch_url_recipe_context(url: str) -> str:
         try:
             futs = [pool.submit(_one_ig, k, e, u) for k, e, u in ig_variants]
             try:
-                for fut in as_completed(futs, timeout=3.2):
+                for fut in as_completed(futs, timeout=2.8):
                     for entry in fut.result() or []:
                         if entry not in collected:
                             collected.append(entry)
@@ -2003,7 +2003,9 @@ def generate_recipe_structured(
             ln for ln in url_context.splitlines()
             if ln.strip() and not ln.startswith(("Source URL:", "Original URL:", "Resolved Facebook URL:"))
         ]
-        if not content_lines:
+        src_host_chk = (urlparse(source_url).netloc or "").lower()
+        is_social_host = any(sn in src_host_chk for sn in ("facebook.com", "fb.com", "fb.watch", "fb.me", "instagram.com", "instagr.am", "threads.net", "threads.com", "tiktok.com"))
+        if not content_lines and not is_social_host:
             search_extra = _lookup_url_via_gemini_search(source_url)
             if search_extra:
                 url_context = f"{url_context}\n{search_extra}".strip()
@@ -2049,12 +2051,12 @@ def generate_recipe_structured(
 
     env_model = (os.getenv("GEMINI_MODEL") or "").strip()
     models_to_try = [env_model] if env_model else []
-    for fallback_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+    for fallback_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-2.0-flash"):
         if fallback_m not in models_to_try:
             models_to_try.append(fallback_m)
 
     last_error = "Gemini API request failed"
-    ai_deadline = time.monotonic() + 20.0
+    ai_deadline = time.monotonic() + 35.0
 
     if GEMINI_API_KEY:
         for model_name in models_to_try:
@@ -2076,8 +2078,6 @@ def generate_recipe_structured(
                 resp = _get_http_session().post(endpoint, json=payload, timeout=(2.5, 8.5))
                 if not resp.ok:
                     last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
-                    if resp.status_code == 429 and GROQ_API_KEY:
-                        break
                     continue
 
                 data = resp.json()

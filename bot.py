@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlparse
@@ -64,7 +65,21 @@ DEFAULT_CITY = "Запоріжжя"
 DEVELOPER_USERNAME = (os.getenv("DEVELOPER_USERNAME") or "ijlab_support").lstrip("@").strip()
 SUPPORT_EMAIL = (os.getenv("SUPPORT_EMAIL") or "support@ijlab.app").strip()
 
-bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+_HTTP_THREAD_LOCAL = threading.local()
+
+
+def _get_http_session() -> requests.Session:
+    sess = getattr(_HTTP_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        _HTTP_THREAD_LOCAL.session = sess
+    return sess
+
+
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", num_threads=16)
 app = Flask(__name__)
 
 # Кеш останніх згенерованих рецептів у пам'яті для швидких inline-кнопок
@@ -1037,18 +1052,23 @@ def _resolve_short_url(url: str) -> str:
         "instagr.am", "youtu.be", "redd.it", "fb.me", "share.google",
     )
     if any(sh in host for sh in short_hosts):
+        sess = _get_http_session()
         for ua in (_BROWSER_UA, _CRAWLER_UAS[0]):
             try:
-                r = requests.get(
+                r = sess.get(
                     url,
                     headers={"User-Agent": ua, "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8"},
-                    timeout=6,
+                    timeout=3.5,
                     allow_redirects=True,
+                    stream=True,
                 )
-                if r.url and r.url != url:
-                    resolved = _unwrap_redirect_url(r.url)
+                final_u = r.url
+                r.close()
+                if final_u and final_u != url:
+                    resolved = _unwrap_redirect_url(final_u)
                     if "login" not in resolved.lower():
                         return resolved
+                    break
             except Exception:
                 continue
     return url
@@ -1139,49 +1159,58 @@ def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
         (www_url, _CRAWLER_UAS[0]),
         (www_url, _CRAWLER_UAS[1]),
         (mbasic_url, _BROWSER_UA),
-        (mbasic_url, _CRAWLER_UAS[0]),
         (f"https://www.facebook.com/plugins/post.php?href={quote(www_url, safe='')}", _BROWSER_UA),
-        (f"https://www.facebook.com/plugins/video.php?href={quote(www_url, safe='')}", _BROWSER_UA),
     ]
 
-    got_useful = False
-    for ep, ua in attempts:
+    def _one_fb(ep: str, ua: str) -> List[str]:
+        found_items: List[str] = []
         try:
-            r = requests.get(
+            r = _get_http_session().get(
                 ep,
                 headers={
                     "User-Agent": ua,
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
                 },
-                timeout=7,
+                timeout=4.0,
                 allow_redirects=True,
             )
             if not r.ok or not r.text:
-                continue
-            raw = r.text[:300000]
-            metas = _extract_meta_tags_from_html(raw)
-            for m in metas:
-                entry = f"Facebook meta: {m}"
-                if entry not in collected:
-                    collected.append(entry)
-                    got_useful = True
-
+                return found_items
+            raw = r.text[:250000]
+            for m in _extract_meta_tags_from_html(raw):
+                found_items.append(f"Facebook meta: {m}")
             snippets = _extract_embedded_text_snippets(raw, min_len=25, limit=6)
             if snippets:
-                collected.append("Facebook post text: " + " | ".join(snippets)[:3500])
-                got_useful = True
-
+                found_items.append("Facebook post text: " + " | ".join(snippets)[:3500])
             if "mbasic.facebook.com" in ep or "/plugins/" in ep:
                 vis = _extract_visible_text(raw, max_chars=3500)
                 if vis and len(vis) > 40 and not _is_login_or_block_text(vis[:300]):
-                    collected.append(f"Facebook page text: {vis}")
-                    got_useful = True
-
-            if got_useful and len("\n".join(collected)) > 250:
-                break
+                    found_items.append(f"Facebook page text: {vis}")
         except Exception:
-            continue
+            pass
+        return found_items
+
+    got_useful = False
+    pool = ThreadPoolExecutor(max_workers=len(attempts))
+    try:
+        futures = [pool.submit(_one_fb, ep, ua) for ep, ua in attempts]
+        try:
+            for fut in as_completed(futures, timeout=4.5):
+                try:
+                    items = fut.result()
+                except Exception:
+                    continue
+                for entry in items:
+                    if entry not in collected:
+                        collected.append(entry)
+                        got_useful = True
+                if got_useful and len("\n".join(collected)) > 250:
+                    break
+        except Exception:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return got_useful
 
 
@@ -1248,9 +1277,10 @@ def fetch_url_recipe_context(url: str) -> str:
         except Exception:
             pass
 
-    # 3. Facebook (пости, Reels, відео, сторінки, mbasic, plugins, crawler UAs)
-    elif "facebook.com" in host or "fb.com" in host or "fb.watch" in host:
+    # 3. Facebook (паралельний mobile/crawler/plugins витяг без зайвого повтору в п.9)
+    elif "facebook.com" in host or "fb.com" in host or "fb.watch" in host or "fb.me" in host:
         _fetch_facebook_context(resolved_url, collected)
+        return "\n".join(collected)[:9500]
 
     # 4. Threads (Meta)
     elif "threads.net" in host or "threads.com" in host:
@@ -1407,52 +1437,69 @@ def fetch_url_recipe_context(url: str) -> str:
         except Exception:
             pass
 
-    # 9. Універсальний витяг HTML (сайти, Pinterest, блоги, медіа) + crawler fallback
-    uas_to_try = [_BROWSER_UA, _CRAWLER_UAS[0], _CRAWLER_UAS[1]]
-    if "pinterest." in host:
-        uas_to_try = [_BROWSER_UA, _CRAWLER_UAS[0]]
+    # 9. Універсальний витяг HTML (сайти, Pinterest, блоги, медіа) + швидкий crawler fallback
+    if len("\n".join(collected)) > 260:
+        return "\n".join(collected)[:9500]
 
-    for ua in uas_to_try:
+    def _parse_html_into_collected(page_html: str) -> None:
+        for m_clean in _extract_meta_tags_from_html(page_html):
+            entry = f"Meta: {m_clean}"
+            if entry not in collected:
+                collected.append(entry)
+        for ld_block in _extract_json_ld_recipes(page_html):
+            entry = f"Structured Recipe JSON-LD: {ld_block}"
+            if entry not in collected:
+                collected.append(entry)
+                break
+        emb_snippets = _extract_embedded_text_snippets(page_html, min_len=25, limit=6)
+        if emb_snippets:
+            entry = "Embedded page snippets: " + " | ".join(emb_snippets)[:3000]
+            if entry not in collected:
+                collected.append(entry)
+        body_txt = _extract_visible_text(page_html, max_chars=4000)
+        if body_txt and len(body_txt) > 60 and not _is_login_or_block_text(body_txt[:350]):
+            entry = f"Page text excerpt: {body_txt}"
+            if entry not in collected:
+                collected.append(entry)
+
+    def _fetch_html(ua: str, to_sec: float = 4.5) -> str:
         try:
-            resp = requests.get(
+            resp = _get_http_session().get(
                 resolved_url,
                 headers={
                     "User-Agent": ua,
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
                 },
-                timeout=7,
+                timeout=to_sec,
                 allow_redirects=True,
             )
-            if not resp.ok or not resp.text:
-                continue
-
-            page_html = resp.text[:250000]
-            metas = _extract_meta_tags_from_html(page_html)
-            for m_clean in metas:
-                entry = f"Meta: {m_clean}"
-                if entry not in collected:
-                    collected.append(entry)
-
-            for ld_block in _extract_json_ld_recipes(page_html):
-                entry = f"Structured Recipe JSON-LD: {ld_block}"
-                if entry not in collected:
-                    collected.append(entry)
-                    break
-
-            emb_snippets = _extract_embedded_text_snippets(page_html, min_len=25, limit=6)
-            if emb_snippets:
-                collected.append("Embedded page snippets: " + " | ".join(emb_snippets)[:3000])
-
-            body_txt = _extract_visible_text(page_html, max_chars=4000)
-            if body_txt and len(body_txt) > 60 and not _is_login_or_block_text(body_txt[:350]):
-                collected.append(f"Page text excerpt: {body_txt}")
-
-            # Якщо вже зібрали достатньо змістовного тексту — зупиняємося
-            if len("\n".join(collected)) > 450:
-                break
+            if resp.ok and resp.text:
+                return resp.text[:250000]
         except Exception:
-            continue
+            pass
+        return ""
+
+    first_html = _fetch_html(_BROWSER_UA, to_sec=4.5)
+    if first_html:
+        _parse_html_into_collected(first_html)
+
+    if len("\n".join(collected)) <= 320 and "instagram.com" not in host and "threads." not in host:
+        fallback_uas = [_CRAWLER_UAS[0]] if "pinterest." in host else [_CRAWLER_UAS[0], _CRAWLER_UAS[1]]
+        pool = ThreadPoolExecutor(max_workers=len(fallback_uas))
+        try:
+            futures = [pool.submit(_fetch_html, ua, 4.0) for ua in fallback_uas]
+            try:
+                for fut in as_completed(futures, timeout=4.2):
+                    html_chunk = fut.result()
+                    if html_chunk:
+                        _parse_html_into_collected(html_chunk)
+                        if len("\n".join(collected)) > 450:
+                            break
+            except Exception:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     return "\n".join(collected)[:9500]
 
@@ -1469,24 +1516,25 @@ def _lookup_url_via_gemini_search(url: str) -> str:
     for model_name in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
         try:
             endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-            resp = requests.post(
+            resp = _get_http_session().post(
                 endpoint,
                 json={
                     "contents": [{"parts": [{"text": search_prompt}]}],
                     "tools": [{"google_search": {}}],
-                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1024},
+                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 768},
                 },
-                timeout=12,
+                timeout=6.5,
             )
             if not resp.ok:
                 continue
             cands = resp.json().get("candidates") or []
             if not cands:
-                continue
+                return ""
             parts = (cands[0].get("content") or {}).get("parts") or []
             txt = " ".join(str(p.get("text") or "") for p in parts).strip()
             if txt and "NO_PUBLIC_INFO" not in txt.upper():
                 return f"Web search lookup for URL: {txt[:3000]}"
+            return ""
         except Exception:
             continue
     return ""
@@ -1922,11 +1970,11 @@ def generate_recipe_structured(
                 "generationConfig": {
                     "responseMimeType": "application/json",
                     "temperature": 0.35,
-                    "maxOutputTokens": 4096,
+                    "maxOutputTokens": 2400,
                     **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
                 },
             }
-            resp = requests.post(endpoint, json=payload, timeout=30)
+            resp = _get_http_session().post(endpoint, json=payload, timeout=16)
             if not resp.ok:
                 last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
                 continue
@@ -1979,7 +2027,7 @@ def generate_recipe_structured(
                                 "maxOutputTokens": 4096,
                             },
                         }
-                        resp = requests.post(endpoint, json=payload, timeout=30)
+                        resp = _get_http_session().post(endpoint, json=payload, timeout=16)
                         if not resp.ok:
                             last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
                             continue
@@ -2104,11 +2152,11 @@ def analyze_image_recipe_structured(
                 "generationConfig": {
                     "responseMimeType": "application/json",
                     "temperature": 0.3,
-                    "maxOutputTokens": 4096,
+                    "maxOutputTokens": 2400,
                     **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
                 },
             }
-            resp = requests.post(endpoint, json=payload, timeout=35)
+            resp = _get_http_session().post(endpoint, json=payload, timeout=20)
             if not resp.ok:
                 last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
                 continue

@@ -1822,9 +1822,9 @@ def _call_groq_chat(
     if not GROQ_API_KEY:
         raise RuntimeError("MISSING_GROQ_API_KEY")
 
-    deprecated_groq = {"llama-3.1-8b-instant", "llama3-8b-8192", "llama3-70b-8192", "mixtral-8x7b-32768", "gemma2-9b-it"}
+    deprecated_groq = {"llama3-8b-8192", "llama3-70b-8192", "mixtral-8x7b-32768", "gemma2-9b-it"}
     models_to_try = [GROQ_MODEL] if (GROQ_MODEL and GROQ_MODEL not in deprecated_groq) else []
-    for fb in ("llama-3.3-70b-versatile", "meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3-32b"):
+    for fb in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b", "meta-llama/llama-4-scout-17b-16e-instruct"):
         if fb not in models_to_try:
             models_to_try.append(fb)
 
@@ -2056,7 +2056,7 @@ def generate_recipe_structured(
             models_to_try.append(fallback_m)
 
     last_error = "Gemini API request failed"
-    ai_deadline = time.monotonic() + 35.0
+    ai_deadline = time.monotonic() + 55.0
 
     if GEMINI_API_KEY:
         for model_name in models_to_try:
@@ -2071,11 +2071,11 @@ def generate_recipe_structured(
                     "generationConfig": {
                         "responseMimeType": "application/json",
                         "temperature": 0.35,
-                        "maxOutputTokens": 2200,
+                        "maxOutputTokens": 3200,
                         **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
                     },
                 }
-                resp = _get_http_session().post(endpoint, json=payload, timeout=(2.5, 8.5))
+                resp = _get_http_session().post(endpoint, json=payload, timeout=(4.0, 28.0))
                 if not resp.ok:
                     last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
                     continue

@@ -4521,6 +4521,7 @@ def handle_document_image_recipe_request(message: types.Message) -> None:
 
 @bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
 def handle_pending_input_or_recipe(message: types.Message) -> None:
+    print(f"[TG_MSG] uid={getattr(message.from_user, 'id', 0)} text={(message.text or '')[:60]!r}")
     user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     pending = user.get("pending_action")
     text_val = (message.text or "").strip()
@@ -8014,8 +8015,9 @@ def run_bot_polling() -> None:
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
         print("WARNING: BOT_TOKEN is not set. Telegram polling skipped.")
         return
+    time.sleep(2.0)
     try:
-        bot.remove_webhook()
+        bot.remove_webhook(drop_pending_updates=False)
         bot.set_chat_menu_button(
             menu_button=types.MenuButtonWebApp(
                 type="web_app",
@@ -8032,10 +8034,15 @@ def run_bot_polling() -> None:
             types.BotCommand("timer", "Таймер готування"),
             types.BotCommand("help", "Допомога"),
         ])
-    except Exception:
-        pass
-    print("Starting Telegram Bot polling...")
-    bot.infinity_polling(timeout=20, long_polling_timeout=20, skip_pending=True)
+    except Exception as setup_exc:
+        print(f"[POLL_SETUP_WARN] {setup_exc}")
+    while True:
+        try:
+            print("Starting Telegram Bot polling...")
+            bot.infinity_polling(timeout=20, long_polling_timeout=20, skip_pending=False)
+        except Exception as poll_exc:
+            print(f"[POLL_ERR] {poll_exc} — restarting in 3s...")
+            time.sleep(3.0)
 
 
 init_db()

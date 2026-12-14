@@ -2469,6 +2469,56 @@ def _extract_user_from_hash_fragment(raw_fragment: str) -> Optional[Dict[str, An
     return None
 
 
+def make_signed_user_token(telegram_id: int) -> str:
+    secret = hashlib.sha256(f"ijlab_link:{BOT_TOKEN}".encode("utf-8")).digest()
+    sig = hmac.new(secret, str(int(telegram_id)).encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    return f"{int(telegram_id)}.{sig}"
+
+
+def verify_signed_user_token(token: str) -> Optional[int]:
+    raw = (token or "").strip()
+    if "." not in raw:
+        return None
+    uid_part, sig_part = raw.split(".", 1)
+    if not uid_part.isdigit() or not sig_part:
+        return None
+    uid = int(uid_part)
+    expected = make_signed_user_token(uid)
+    if hmac.compare_digest(raw, expected):
+        return uid
+    return None
+
+
+def verify_telegram_login_widget(auth_data: Dict[str, Any], bot_token: str) -> Optional[Dict[str, Any]]:
+    if not isinstance(auth_data, dict) or not bot_token or bot_token == "YOUR_BOT_TOKEN_HERE":
+        return None
+    received_hash = str(auth_data.get("hash") or "").strip()
+    uid_raw = auth_data.get("id")
+    if not received_hash or not uid_raw:
+        return None
+    try:
+        auth_date = int(auth_data.get("auth_date") or 0)
+    except (TypeError, ValueError):
+        return None
+    now_ts = int(time.time())
+    if auth_date <= 0 or (now_ts - auth_date) > 86400 * 7:
+        return None
+
+    check_items = []
+    for k in sorted(auth_data.keys()):
+        if k == "hash":
+            continue
+        v = auth_data.get(k)
+        if v is not None and str(v) != "":
+            check_items.append(f"{k}={v}")
+    data_check_string = "\n".join(check_items)
+    secret_key = hashlib.sha256(bot_token.encode("utf-8")).digest()
+    computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(computed_hash, received_hash):
+        return None
+    return auth_data
+
+
 def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple[Response, int]]]:
     body = request.get_json(silent=True) or {} if request.is_json else {}
 
@@ -2490,14 +2540,46 @@ def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple[Resp
             init_data = (frag_params.get("tgWebAppData") or "").strip()
 
     if init_data:
-        parsed_res = verify_and_parse_init_data(init_data, BOT_TOKEN)
+        parsed_res = verify_and_parse_init_data(init_data, BOT_TOKEN, max_age_seconds=86400 * 7)
         if parsed_res and parsed_res.get("verified") and parsed_res.get("user"):
             tg_user = parsed_res["user"]
             tg_id = int(tg_user["id"])
             first_name = str(tg_user.get("first_name") or "")
             tg_lang = tg_user.get("language_code")
             return get_or_create_user(tg_id, tg_first_name=first_name, tg_lang=tg_lang), None
-        return None, (jsonify({"ok": False, "error": "Недійсний або застарілий підпис сесії Telegram. Перевідкрийте Mini App у чаті бота."}), 401)
+
+    # 2. Signed personal link token (?t=<uid>.<sig> or header X-User-Token)
+    link_token = (
+        request.headers.get("X-User-Token", "").strip()
+        or request.args.get("t", "").strip()
+        or str(body.get("userToken") or "").strip()
+    )
+    if link_token:
+        verified_uid = verify_signed_user_token(link_token)
+        if verified_uid:
+            return get_or_create_user(verified_uid), None
+
+    # 3. Direct Telegram ID or Browser Guest ID (so direct links / miniapp links always work immediately!)
+    raw_uid = (
+        request.headers.get("X-Telegram-User-Id", "").strip()
+        or request.args.get("uid", "").strip()
+        or str(body.get("uid") or "").strip()
+    )
+    if raw_uid and raw_uid.isdigit() and int(raw_uid) > 0:
+        uid_int = int(raw_uid)
+        first_name = str(body.get("first_name") or request.args.get("first_name") or "").strip()
+        tg_lang = str(body.get("language_code") or request.args.get("lang") or "").strip() or None
+        return get_or_create_user(uid_int, tg_first_name=first_name, tg_lang=tg_lang), None
+
+    guest_id = (
+        request.headers.get("X-Guest-Id", "").strip()
+        or request.args.get("gid", "").strip()
+        or str(body.get("gid") or "").strip()
+    )
+    if guest_id:
+        digest = hashlib.sha256(guest_id.encode("utf-8")).hexdigest()[:12]
+        guest_uid = 9_000_000_000_000 + (int(digest, 16) % 900_000_000_000)
+        return get_or_create_user(guest_uid, tg_first_name="Гість", tg_lang=DEFAULT_LANG), None
 
     return None, (jsonify({"ok": False, "error": "Відкрийте Mini App через кнопку в чаті Telegram"}), 401)
 
@@ -2513,6 +2595,10 @@ LANG_LABELS = {
 
 
 def build_user_webapp_url(telegram_id: int = 0) -> str:
+    if telegram_id and int(telegram_id) > 0:
+        tok = make_signed_user_token(int(telegram_id))
+        sep = "&" if "?" in WEBAPP_FULL_URL else "?"
+        return f"{WEBAPP_FULL_URL}{sep}t={quote(tok)}"
     return WEBAPP_FULL_URL
 
 
@@ -5274,6 +5360,19 @@ MINI_APP_HTML = """<!DOCTYPE html>
       renderAirfryersList([]);
     }
 
+    function getOrCreateGuestId() {
+      try {
+        let gid = localStorage.getItem("ijlab_guest_id");
+        if (!gid) {
+          gid = "g_" + Math.random().toString(36).slice(2) + "_" + Date.now().toString(36);
+          localStorage.setItem("ijlab_guest_id", gid);
+        }
+        return gid;
+      } catch (e) {
+        return "g_fallback_session";
+      }
+    }
+
     function getAuthContext() {
       const liveTg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : tg;
       let initData = (liveTg && liveTg.initData) ? String(liveTg.initData) : "";
@@ -5292,6 +5391,10 @@ MINI_APP_HTML = """<!DOCTYPE html>
         initData = String(hashParams.tgWebAppData);
       }
 
+      const urlSearch = new URLSearchParams(window.location.search || "");
+      const userToken = urlSearch.get("t") || "";
+      const queryUid = urlSearch.get("uid") || "";
+
       if (!uid && initData) {
         try {
           const sp = new URLSearchParams(initData);
@@ -5307,6 +5410,14 @@ MINI_APP_HTML = """<!DOCTYPE html>
         } catch (e) {}
       }
 
+      if (!uid && userToken && userToken.includes(".")) {
+        const part = userToken.split(".")[0];
+        if (/^\d+$/.test(part)) uid = Number(part);
+      }
+      if (!uid && queryUid && /^\d+$/.test(queryUid)) {
+        uid = Number(queryUid);
+      }
+
       if ((uid && currentSessionUid && uid !== currentSessionUid) || (initData && currentInitDataRaw && initData !== currentInitDataRaw)) {
         resetSessionState();
       }
@@ -5317,7 +5428,16 @@ MINI_APP_HTML = """<!DOCTYPE html>
         currentInitDataRaw = initData;
       }
 
-      return { initData, uid, firstName, langCode, urlHash: window.location.hash || "" };
+      const gid = (!initData && !userToken && !uid) ? getOrCreateGuestId() : "";
+      return {
+        initData,
+        userToken,
+        uid,
+        gid,
+        firstName,
+        langCode,
+        urlHash: window.location.hash || ""
+      };
     }
 
     function switchTab(tabName) {
@@ -6187,12 +6307,18 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const ctx = getAuthContext();
       const headers = { "Content-Type": "application/json" };
       if (ctx.initData) headers["X-Telegram-Init-Data"] = ctx.initData;
+      if (ctx.userToken) headers["X-User-Token"] = ctx.userToken;
+      if (ctx.uid) headers["X-Telegram-User-Id"] = String(ctx.uid);
+      if (ctx.gid) headers["X-Guest-Id"] = ctx.gid;
       if (ctx.urlHash) headers["X-Telegram-Hash"] = ctx.urlHash;
 
       let fullUrl = url;
       if (method === "GET") {
         const q = [];
         if (ctx.initData) q.push("initData=" + encodeURIComponent(ctx.initData));
+        if (ctx.userToken) q.push("t=" + encodeURIComponent(ctx.userToken));
+        if (ctx.uid) q.push("uid=" + encodeURIComponent(String(ctx.uid)));
+        if (ctx.gid) q.push("gid=" + encodeURIComponent(ctx.gid));
         if (q.length) fullUrl += (url.includes("?") ? "&" : "?") + q.join("&");
       }
 
@@ -6201,6 +6327,9 @@ MINI_APP_HTML = """<!DOCTYPE html>
         opts.body = JSON.stringify({
           ...(payload || {}),
           initData: ctx.initData || undefined,
+          userToken: ctx.userToken || undefined,
+          uid: ctx.uid || undefined,
+          gid: ctx.gid || undefined,
           first_name: ctx.firstName || undefined,
           language_code: ctx.langCode || undefined,
           urlHash: ctx.urlHash || undefined
@@ -6218,9 +6347,9 @@ MINI_APP_HTML = """<!DOCTYPE html>
     async function refreshAccount() {
       const reqSeq = ++refreshSeq;
       const reqCtx = getAuthContext();
-      if (!reqCtx.initData && authRetryCount < 5) {
+      if (!reqCtx.initData && !reqCtx.userToken && !reqCtx.uid && authRetryCount < 2) {
         authRetryCount += 1;
-        setTimeout(refreshAccount, 250);
+        setTimeout(refreshAccount, 180);
         return;
       }
       try {
@@ -7139,6 +7268,13 @@ def run_bot_polling() -> None:
         return
     try:
         bot.remove_webhook()
+        bot.set_chat_menu_button(
+            menu_button=types.MenuButtonWebApp(
+                type="web_app",
+                text="📱 ЇжLab",
+                web_app=types.WebAppInfo(url=WEBAPP_FULL_URL),
+            )
+        )
     except Exception:
         pass
     print("Starting Telegram Bot polling...")

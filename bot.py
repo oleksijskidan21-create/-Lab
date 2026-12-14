@@ -1148,22 +1148,82 @@ def _extract_visible_text(page_html: str, max_chars: int = 4000) -> str:
     return cleaned[:max_chars]
 
 
+def _resolve_facebook_share_url(url: str) -> str:
+    """Розкриває facebook.com/share/r/... або /share/p/... через редирект або параметр next=."""
+    try:
+        r = _get_http_session().get(
+            url,
+            headers={"User-Agent": _CRAWLER_UAS[0], "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8"},
+            timeout=3.5,
+            allow_redirects=False,
+            stream=True,
+        )
+        loc = r.headers.get("Location", "")
+        r.close()
+        if loc:
+            if loc.startswith("/"):
+                loc = "https://www.facebook.com" + loc
+            lp = urlparse(loc)
+            if "/login" in (lp.path or "").lower():
+                nxt = parse_qs(lp.query).get("next")
+                if nxt:
+                    cand = unquote(nxt[0]).strip()
+                    if cand.startswith("/"):
+                        cand = "https://www.facebook.com" + cand
+                    if "facebook.com" in cand and "/login" not in cand:
+                        return cand.split("#", 1)[0]
+            elif "facebook.com" in (lp.netloc or "").lower() and "/login" not in (lp.path or "").lower():
+                return loc.split("#", 1)[0]
+    except Exception:
+        pass
+    return url
+
+
+def _fetch_via_jina_reader(target_url: str, timeout_sec: float = 5.0) -> str:
+    """Публічний reader-екстрактор r.jina.ai для складних JS/соцмережевих сторінок."""
+    if not target_url:
+        return ""
+    try:
+        r = _get_http_session().get(
+            f"https://r.jina.ai/{target_url}",
+            headers={"User-Agent": _BROWSER_UA, "Accept": "text/plain"},
+            timeout=timeout_sec,
+        )
+        if not r.ok or not r.text:
+            return ""
+        txt = re.sub(r"\s+", " ", r.text).strip()
+        if len(txt) < 60 or _is_login_or_block_text(txt[:500]):
+            return ""
+        return txt[:4000]
+    except Exception:
+        return ""
+
+
 def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
-    clean_fb = url.split("#", 1)[0].strip()
+    clean_fb = _resolve_facebook_share_url(url.split("#", 1)[0].strip())
+    if clean_fb != url and f"Resolved Facebook URL: {clean_fb}" not in collected:
+        collected.append(f"Resolved Facebook URL: {clean_fb}")
+
     parsed = urlparse(clean_fb)
     path_q = parsed.path + (f"?{parsed.query}" if parsed.query else "")
     mbasic_url = f"https://mbasic.facebook.com{path_q}"
     www_url = f"https://www.facebook.com{path_q}"
 
-    attempts: List[Tuple[str, str]] = [
-        (www_url, _CRAWLER_UAS[0]),
-        (www_url, _CRAWLER_UAS[1]),
-        (mbasic_url, _BROWSER_UA),
-        (f"https://www.facebook.com/plugins/post.php?href={quote(www_url, safe='')}", _BROWSER_UA),
+    attempts: List[Tuple[str, str, str]] = [
+        ("html", www_url, _CRAWLER_UAS[0]),
+        ("html", www_url, _CRAWLER_UAS[1]),
+        ("html", mbasic_url, _BROWSER_UA),
+        ("html", f"https://www.facebook.com/plugins/post.php?href={quote(www_url, safe='')}", _BROWSER_UA),
+        ("jina", www_url, _BROWSER_UA),
     ]
 
-    def _one_fb(ep: str, ua: str) -> List[str]:
+    def _one_fb(kind: str, ep: str, ua: str) -> List[str]:
         found_items: List[str] = []
+        if kind == "jina":
+            jtxt = _fetch_via_jina_reader(ep, timeout_sec=5.0)
+            if jtxt:
+                found_items.append(f"Facebook reader text: {jtxt}")
+            return found_items
         try:
             r = _get_http_session().get(
                 ep,
@@ -1194,9 +1254,9 @@ def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
     got_useful = False
     pool = ThreadPoolExecutor(max_workers=len(attempts))
     try:
-        futures = [pool.submit(_one_fb, ep, ua) for ep, ua in attempts]
+        futures = [pool.submit(_one_fb, kind, ep, ua) for kind, ep, ua in attempts]
         try:
-            for fut in as_completed(futures, timeout=4.5):
+            for fut in as_completed(futures, timeout=5.2):
                 try:
                     items = fut.result()
                 except Exception:
@@ -1914,10 +1974,20 @@ def generate_recipe_structured(
 
     source_url = extract_first_url(prompt_text)
     url_context = fetch_url_recipe_context(source_url) if source_url else ""
-    if source_url and len(url_context.splitlines()) <= 2:
-        search_extra = _lookup_url_via_gemini_search(source_url)
-        if search_extra:
-            url_context = f"{url_context}\n{search_extra}".strip()
+    if source_url:
+        content_lines = [
+            ln for ln in url_context.splitlines()
+            if ln.strip() and not ln.startswith(("Source URL:", "Original URL:", "Resolved Facebook URL:"))
+        ]
+        if not content_lines:
+            search_extra = _lookup_url_via_gemini_search(source_url)
+            if search_extra:
+                url_context = f"{url_context}\n{search_extra}".strip()
+                content_lines.append(search_extra)
+        if not content_lines:
+            src_host = (urlparse(source_url).netloc or "").lower()
+            if any(sn in src_host for sn in ("facebook.com", "fb.com", "fb.watch", "fb.me", "instagram.com", "threads.net", "threads.com")):
+                raise RuntimeError("PRIVATE_SOCIAL_LINK")
 
     lang_name = {"uk": "Ukrainian", "ru": "Russian", "en": "English"}.get(lang, "Ukrainian")
     af_clause = (
@@ -2617,7 +2687,7 @@ def decorate_step_with_emoji_and_bold(step_text: str, for_html: bool = True) -> 
 
 
 def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
-    title = recipe.get("title", "Рецепт")
+    title = html_lib.escape(str(recipe.get("title", "Рецепт")))
     servings = recipe.get("servings", 2)
     ings = recipe.get("ingredients", [])
     steps = recipe.get("steps", [])
@@ -2672,6 +2742,24 @@ def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
 
 def format_generation_error(err: Exception, lang: str) -> str:
     msg = str(err)
+    if "PRIVATE_SOCIAL_LINK" in msg:
+        return {
+            "en": (
+                "🔒 <b>This post/video is private or requires login.</b>\n"
+                "Facebook/Instagram blocked automated reading of the caption.\n\n"
+                "📸 Send a <b>screenshot or photo</b> of the recipe, or paste the dish name / ingredients in chat — and I'll generate the full recipe & macros right away!"
+            ),
+            "ru": (
+                "🔒 <b>Публикация закрыта или требует входа в аккаунт.</b>\n"
+                "Соцсеть ограничила автоматическое чтение описания.\n\n"
+                "📸 Отправьте <b>скриншот или фото</b> рецепта, либо вставьте текст/название блюда — и я сразу сделаю рецепт и расчёт КБЖУ!"
+            ),
+            "uk": (
+                "🔒 <b>Публікація закрита або потребує входу в акаунт.</b>\n"
+                "Соцмережа обмежила автоматичне читання опису без авторизації.\n\n"
+                "📸 Надішліть <b>скріншот або фото</b> рецепту, або просто скопіюйте сюди текст/назву страви — і я миттєво сформую рецепт і КБЖВ!"
+            ),
+        }[lang]
     if "MISSING_GEMINI_API_KEY" in msg:
         return {
             "en": "⚠️ Neither <b>GEMINI_API_KEY</b> nor <b>GROQ_API_KEY</b> is set in Railway Variables. Add at least one key in Railway → Variables and redeploy.",
@@ -4434,32 +4522,44 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
 
     try:
         recipe = generate_recipe_structured(text_val, lang=lang, active_af=get_active_airfryer(user["telegram_id"]))
-    except Exception as exc:
-        if not quota_info.get("is_premium"):
-            update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
-        bot.send_message(message.chat.id, format_generation_error(exc, lang))
-        return
+        recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
+        set_active_recipe_for_user(user["telegram_id"], recipe_uid)
 
-    recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
-    set_active_recipe_for_user(user["telegram_id"], recipe_uid)
+        msg_body = format_recipe_message_html(recipe, lang)
+        quota_note = format_quota_reminder_html(quota_info, lang, exhausted=False)
+        if quota_note:
+            msg_body += f"\n\n{quota_note}"
+        if len(msg_body) > 4000:
+            msg_body = msg_body[:3990] + "..."
 
-    msg_body = format_recipe_message_html(recipe, lang)
-    quota_note = format_quota_reminder_html(quota_info, lang, exhausted=False)
-    if quota_note:
-        msg_body += f"\n\n{quota_note}"
-
-    bot.send_message(
-        message.chat.id,
-        msg_body,
-        reply_markup=recipe_actions_keyboard(
+        kb = recipe_actions_keyboard(
             recipe_uid,
             recipe.get("source_url", ""),
             lang,
             is_premium=user_has_premium(user),
             is_favorite=False,
-        ),
-        disable_web_page_preview=True,
-    )
+        )
+        try:
+            bot.send_message(
+                message.chat.id,
+                msg_body,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            plain_body = re.sub(r"<[^>]+>", "", msg_body)
+            bot.send_message(
+                message.chat.id,
+                plain_body[:4000],
+                reply_markup=kb,
+                parse_mode=None,
+                disable_web_page_preview=True,
+            )
+    except Exception as exc:
+        if not quota_info.get("is_premium"):
+            update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
+        bot.send_message(message.chat.id, format_generation_error(exc, lang))
+        return
 
 
 # ==============================================================================

@@ -179,8 +179,12 @@ def parse_premium_duration_seconds(spec: str) -> Optional[int]:
 # ==============================================================================
 def get_conn() -> sqlite3.Connection:
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=15000")
+    except Exception:
+        pass
     return conn
 
 
@@ -425,6 +429,11 @@ def _apply_premium_restore_ids_in_conn(conn: sqlite3.Connection, now: int) -> No
 
 def init_db() -> None:
     with get_conn() as conn:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except Exception:
+            pass
         user_cols = _get_table_columns(conn, "users")
         if user_cols and "telegram_id" not in user_cols:
             legacy_name = f"users_legacy_{int(time.time())}"
@@ -1342,102 +1351,134 @@ def fetch_url_recipe_context(url: str) -> str:
         _fetch_facebook_context(resolved_url, collected)
         return "\n".join(collected)[:9500]
 
-    # 4. Threads (Meta)
+    # 4. Threads (Meta) — паралельно з лімітом 4.5 с
     elif "threads.net" in host or "threads.com" in host:
         clean_th_url = resolved_url.split("?", 1)[0].rstrip("/")
         th_variants = [
-            (clean_th_url, _CRAWLER_UAS[0]),
-            (clean_th_url, _CRAWLER_UAS[1]),
-            (f"{clean_th_url}/embed", _CRAWLER_UAS[0]),
+            ("html", clean_th_url, _CRAWLER_UAS[0]),
+            ("html", f"{clean_th_url}/embed", _CRAWLER_UAS[0]),
+            ("jina", clean_th_url, _BROWSER_UA),
         ]
-        for th_ep, th_ua in th_variants:
+
+        def _one_th(kind: str, ep: str, ua: str) -> List[str]:
+            out: List[str] = []
+            if kind == "jina":
+                jt = _fetch_via_jina_reader(ep, timeout_sec=4.2)
+                if jt:
+                    out.append(f"Threads reader text: {jt}")
+                return out
             try:
-                r_th = requests.get(
-                    th_ep,
+                r_th = _get_http_session().get(
+                    ep,
                     headers={
-                        "User-Agent": th_ua,
+                        "User-Agent": ua,
                         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                         "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
                     },
-                    timeout=7,
+                    timeout=3.8,
                     allow_redirects=True,
                 )
                 if not r_th.ok or not r_th.text:
-                    continue
+                    return out
                 raw_th = r_th.text[:250000]
                 if _is_login_or_block_text(raw_th[:4000]):
-                    continue
-
-                got_th_data = False
+                    return out
                 for m_clean in _extract_meta_tags_from_html(raw_th):
-                    entry = f"Threads meta: {m_clean}"
-                    if entry not in collected:
-                        collected.append(entry)
-                        got_th_data = True
-
+                    out.append(f"Threads meta: {m_clean}")
                 json_texts = _extract_embedded_text_snippets(raw_th, min_len=25, limit=6)
                 if json_texts:
-                    collected.append("Threads post text: " + " | ".join(json_texts)[:3500])
-                    got_th_data = True
-
-                if "/embed" in th_ep:
+                    out.append("Threads post text: " + " | ".join(json_texts)[:3500])
+                if "/embed" in ep:
                     th_txt = _extract_visible_text(raw_th, max_chars=3000)
                     if th_txt and len(th_txt) > 35:
-                        collected.append(f"Threads embed text: {th_txt}")
-                        got_th_data = True
-
-                if got_th_data:
-                    break
+                        out.append(f"Threads embed text: {th_txt}")
             except Exception:
-                continue
+                pass
+            return out
 
-    # 5. Instagram (пости, Reels, каруселі)
+        pool = ThreadPoolExecutor(max_workers=len(th_variants))
+        try:
+            futs = [pool.submit(_one_th, k, e, u) for k, e, u in th_variants]
+            try:
+                for fut in as_completed(futs, timeout=4.5):
+                    for entry in fut.result() or []:
+                        if entry not in collected:
+                            collected.append(entry)
+                    if len("\n".join(collected)) > 250:
+                        break
+            except Exception:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return "\n".join(collected)[:9500]
+
+    # 5. Instagram (пости, Reels, каруселі) — паралельно з лімітом 4.5 с + r.jina.ai
     elif "instagram.com" in host or "instagr.am" in host:
         clean_ig_url = resolved_url.split("?", 1)[0].rstrip("/") + "/"
-        for ig_ep, ig_ua in (
-            (clean_ig_url, _CRAWLER_UAS[0]),
-            (clean_ig_url, _CRAWLER_UAS[1]),
-            (f"https://api.instagram.com/oembed/?url={quote(clean_ig_url, safe='')}", _CRAWLER_UAS[0]),
-            (f"{clean_ig_url}embed/captioned/", _CRAWLER_UAS[0]),
-            (f"{clean_ig_url}embed/", _CRAWLER_UAS[0]),
-        ):
+        ig_variants = [
+            ("html", clean_ig_url, _CRAWLER_UAS[0]),
+            ("oembed", f"https://api.instagram.com/oembed/?url={quote(clean_ig_url, safe='')}", _CRAWLER_UAS[0]),
+            ("html", f"{clean_ig_url}embed/captioned/", _CRAWLER_UAS[0]),
+            ("jina", clean_ig_url, _BROWSER_UA),
+        ]
+
+        def _one_ig(kind: str, ep: str, ua: str) -> List[str]:
+            out: List[str] = []
+            if kind == "jina":
+                jt = _fetch_via_jina_reader(ep, timeout_sec=4.2)
+                if jt:
+                    out.append(f"Instagram reader text: {jt}")
+                return out
             try:
-                r_ig = requests.get(
-                    ig_ep,
-                    headers={"User-Agent": ig_ua, "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7"},
-                    timeout=6,
+                r_ig = _get_http_session().get(
+                    ep,
+                    headers={"User-Agent": ua, "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7"},
+                    timeout=3.8,
                     allow_redirects=True,
                 )
                 if not r_ig.ok or not r_ig.text:
-                    continue
-                raw_ig = r_ig.text
-                if "/oembed" in ig_ep:
+                    return out
+                if kind == "oembed":
                     try:
                         jg = r_ig.json()
                         if jg.get("title"):
-                            collected.append(f"Instagram title: {jg['title']}")
+                            out.append(f"Instagram title: {jg['title']}")
                         if jg.get("author_name"):
-                            collected.append(f"Instagram author: {jg['author_name']}")
+                            out.append(f"Instagram author: {jg['author_name']}")
                         if jg.get("html"):
                             cap_txt = _extract_visible_text(jg["html"], max_chars=2500)
                             if cap_txt and len(cap_txt) > 15:
-                                collected.append(f"Instagram caption: {cap_txt}")
+                                out.append(f"Instagram caption: {cap_txt}")
                     except Exception:
                         pass
-                else:
-                    if _is_login_or_block_text(raw_ig[:3000]):
-                        continue
-                    for m_clean in _extract_meta_tags_from_html(raw_ig):
-                        entry = f"Instagram meta: {m_clean}"
+                    return out
+                raw_ig = r_ig.text[:250000]
+                if _is_login_or_block_text(raw_ig[:3000]):
+                    return out
+                for m_clean in _extract_meta_tags_from_html(raw_ig):
+                    out.append(f"Instagram meta: {m_clean}")
+                ig_txt = _extract_visible_text(raw_ig, max_chars=3000)
+                if ig_txt and len(ig_txt) > 30 and not _is_login_or_block_text(ig_txt[:300]):
+                    out.append(f"Instagram embed text: {ig_txt}")
+            except Exception:
+                pass
+            return out
+
+        pool = ThreadPoolExecutor(max_workers=len(ig_variants))
+        try:
+            futs = [pool.submit(_one_ig, k, e, u) for k, e, u in ig_variants]
+            try:
+                for fut in as_completed(futs, timeout=4.5):
+                    for entry in fut.result() or []:
                         if entry not in collected:
                             collected.append(entry)
-                    ig_txt = _extract_visible_text(raw_ig, max_chars=3000)
-                    if ig_txt and len(ig_txt) > 30 and not _is_login_or_block_text(ig_txt[:300]):
-                        collected.append(f"Instagram embed text: {ig_txt}")
-                    if len("\n".join(collected)) > 200:
+                    if len("\n".join(collected)) > 250:
                         break
             except Exception:
-                continue
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return "\n".join(collected)[:9500]
 
     # 6. X / Twitter
     elif "x.com" in host or "twitter.com" in host:
@@ -1573,7 +1614,7 @@ def _lookup_url_via_gemini_search(url: str) -> str:
         f"Return a concise plain-text summary of what dish or recipe is shown at this link. "
         f"If nothing public is indexed for this exact link, reply strictly with NO_PUBLIC_INFO."
     )
-    for model_name in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+    for model_name in ("gemini-2.5-flash",):
         try:
             endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
             resp = _get_http_session().post(
@@ -1581,9 +1622,9 @@ def _lookup_url_via_gemini_search(url: str) -> str:
                 json={
                     "contents": [{"parts": [{"text": search_prompt}]}],
                     "tools": [{"google_search": {}}],
-                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 768},
+                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600},
                 },
-                timeout=6.5,
+                timeout=5.5,
             )
             if not resp.ok:
                 continue
@@ -1984,7 +2025,8 @@ def generate_recipe_structured(
             if search_extra:
                 url_context = f"{url_context}\n{search_extra}".strip()
                 content_lines.append(search_extra)
-        if not content_lines:
+        extra_user_txt = re.sub(r"https?://\S+", "", prompt_text).strip()
+        if not content_lines and len(extra_user_txt) < 4:
             src_host = (urlparse(source_url).netloc or "").lower()
             if any(sn in src_host for sn in ("facebook.com", "fb.com", "fb.watch", "fb.me", "instagram.com", "threads.net", "threads.com")):
                 raise RuntimeError("PRIVATE_SOCIAL_LINK")
@@ -2024,46 +2066,54 @@ def generate_recipe_structured(
 
     env_model = (os.getenv("GEMINI_MODEL") or "").strip()
     models_to_try = [env_model] if env_model else []
-    for fallback_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
+    for fallback_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
         if fallback_m not in models_to_try:
             models_to_try.append(fallback_m)
 
     last_error = "Gemini API request failed"
+    ai_deadline = time.monotonic() + 20.0
 
-    for model_name in models_to_try:
-        try:
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-            payload = {
-                "contents": [
-                    {"parts": [{"text": f"{sys_prompt}\n\n{user_content}"}]}
-                ],
-                "generationConfig": {
-                    "responseMimeType": "application/json",
-                    "temperature": 0.35,
-                    "maxOutputTokens": 2400,
-                    **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
-                },
-            }
-            resp = _get_http_session().post(endpoint, json=payload, timeout=16)
-            if not resp.ok:
-                last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
-                continue
+    if GEMINI_API_KEY:
+        for model_name in models_to_try:
+            if time.monotonic() > ai_deadline:
+                break
+            try:
+                endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+                payload = {
+                    "contents": [
+                        {"parts": [{"text": f"{sys_prompt}\n\n{user_content}"}]}
+                    ],
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "temperature": 0.35,
+                        "maxOutputTokens": 2200,
+                        **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
+                    },
+                }
+                resp = _get_http_session().post(endpoint, json=payload, timeout=11)
+                if not resp.ok:
+                    last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
+                    if resp.status_code == 429 and GROQ_API_KEY:
+                        break
+                    continue
 
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                last_error = "Empty candidates from Gemini"
-                continue
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    last_error = "Empty candidates from Gemini"
+                    continue
 
-            raw_text = candidates[0]["content"]["parts"][0]["text"]
-            parsed = _parse_ai_json(raw_text)
-            norm = _normalize_recipe_dict(parsed, source_url=source_url)
-            if not norm:
-                last_error = "Incomplete recipe JSON"
-                continue
-            return norm
-        except Exception as exc:
-            last_error = str(exc)
+                raw_text = candidates[0]["content"]["parts"][0]["text"]
+                parsed = _parse_ai_json(raw_text)
+                norm = _normalize_recipe_dict(parsed, source_url=source_url)
+                if not norm:
+                    last_error = "Incomplete recipe JSON"
+                    continue
+                return norm
+            except Exception as exc:
+                last_error = str(exc)
+                if GROQ_API_KEY:
+                    break
 
     if "404" in last_error:
         try:
@@ -4518,7 +4568,8 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         "ru": f"⏳ Генерирую рецепт и расчёт КБЖУ...\n\n💡 <b>Знаете ли вы?</b>\n<i>{fact}</i>",
         "uk": f"⏳ Генерую рецепт та розрахунок КБЖВ...\n\n💡 <b>Чи знали ви?</b>\n<i>{fact}</i>",
     }[lang]
-    bot.send_message(message.chat.id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+    wait_sent = bot.send_message(message.chat.id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+    t_gen_start = time.monotonic()
 
     try:
         recipe = generate_recipe_structured(text_val, lang=lang, active_af=get_active_airfryer(user["telegram_id"]))
@@ -4540,6 +4591,11 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
             is_favorite=False,
         )
         try:
+            bot.delete_message(message.chat.id, wait_sent.message_id)
+        except Exception:
+            pass
+        print(f"[RECIPE] Generated in {time.monotonic() - t_gen_start:.2f}s for uid={user['telegram_id']}")
+        try:
             bot.send_message(
                 message.chat.id,
                 msg_body,
@@ -4556,6 +4612,11 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
                 disable_web_page_preview=True,
             )
     except Exception as exc:
+        try:
+            bot.delete_message(message.chat.id, wait_sent.message_id)
+        except Exception:
+            pass
+        print(f"[RECIPE_ERR] {time.monotonic() - t_gen_start:.2f}s uid={user['telegram_id']} err={exc}")
         if not quota_info.get("is_premium"):
             update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
         bot.send_message(message.chat.id, format_generation_error(exc, lang))

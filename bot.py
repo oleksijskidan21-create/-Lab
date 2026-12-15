@@ -1347,8 +1347,9 @@ def _fetch_via_supadata(target_url: str) -> List[str]:
             pass
 
         # 2. Якщо опису немає або він короткий — дістаємо транскрипт/озвучку з самого відео
+        is_text_post = any(seg in clean_u.lower() for seg in ("/share/p/", "/posts/", "/photos/", "/photo"))
         desc_len = sum(len(x) for x in out if "description:" in x or "title:" in x)
-        if desc_len < 80:
+        if desc_len < 80 and not is_text_post:
             try:
                 rt = _get_http_session().get(
                     "https://api.supadata.ai/v1/transcript",
@@ -1436,8 +1437,9 @@ def _fetch_via_microlink(target_url: str, timeout_sec: Tuple[float, float] = (2.
 
 
 def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
-    clean_fb = _resolve_facebook_share_url(url.split("#", 1)[0].strip())
-    if clean_fb != url and f"Resolved Facebook URL: {clean_fb}" not in collected:
+    orig_fb = url.split("#", 1)[0].strip()
+    clean_fb = _resolve_facebook_share_url(orig_fb)
+    if clean_fb != orig_fb and f"Resolved Facebook URL: {clean_fb}" not in collected:
         collected.append(f"Resolved Facebook URL: {clean_fb}")
 
     parsed = urlparse(clean_fb)
@@ -1446,11 +1448,12 @@ def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
     www_url = f"https://www.facebook.com{path_q}"
 
     attempts: List[Tuple[str, str, str]] = [
+        ("html", orig_fb, _CRAWLER_UAS[0]),
+        ("html", orig_fb, _CRAWLER_UAS[1]),
         ("html", www_url, _CRAWLER_UAS[0]),
         ("html", mbasic_url, _BROWSER_UA),
         ("html", f"https://www.facebook.com/plugins/post.php?href={quote(www_url, safe='')}", _BROWSER_UA),
         ("microlink", clean_fb, _BROWSER_UA),
-        ("jina", clean_fb, _BROWSER_UA),
     ]
 
     def _one_fb(kind: str, ep: str, ua: str) -> List[str]:
@@ -3887,6 +3890,38 @@ def handle_stats_command(message: types.Message) -> None:
                 chunk = f"{chunk}\n{ln}" if chunk else ln
         if chunk:
             bot.send_message(message.chat.id, chunk, disable_web_page_preview=True)
+
+
+@bot.message_handler(commands=["del_user"])
+def handle_del_user_command(message: types.Message) -> None:
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.send_message(message.chat.id, "Використання: <code>/del_user 9344499226602</code>")
+        return
+    target_uid = int(parts[1])
+    with get_conn() as conn:
+        conn.execute("DELETE FROM users WHERE telegram_id = ?", (target_uid,))
+        conn.commit()
+    bot.send_message(message.chat.id, f"🗑 Користувача <code>{target_uid}</code> видалено з бази.")
+
+
+@bot.message_handler(commands=["clean_test_users"])
+def handle_clean_test_users_command(message: types.Message) -> None:
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            DELETE FROM users
+            WHERE telegram_id >= 9000000000000
+              AND telegram_id NOT IN (SELECT DISTINCT telegram_id FROM recipes)
+            """
+        )
+        deleted = cur.rowcount
+        conn.commit()
+    bot.send_message(message.chat.id, f"🧹 Видалено тестових веб-профілів без рецептів: <b>{deleted}</b>.")
 
 
 @bot.message_handler(func=lambda m: m.text in (

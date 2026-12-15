@@ -3,6 +3,8 @@ import hashlib
 import hmac
 import html as html_lib
 import json
+import shutil
+import subprocess
 import os
 import random
 import re
@@ -1317,7 +1319,7 @@ def _fetch_via_supadata(target_url: str) -> List[str]:
     host = (urlparse(clean_u).netloc or "").lower()
     is_media = any(sn in host for sn in (
         "instagram.com", "instagr.am", "facebook.com", "fb.watch", "fb.com",
-        "tiktok.com", "youtube.com", "youtu.be", "x.com", "twitter.com",
+        "tiktok.com", "youtube.com", "youtu.be", "x.com", "twitter.com", "pinterest.com", "pin.it",
     ))
     headers = {"x-api-key": SUPADATA_API_KEY}
 
@@ -1514,6 +1516,91 @@ def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     return got_useful
+
+
+def _extract_mp4_from_html(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    unescaped = raw_html.replace("\\/", "/").replace("&amp;", "&")
+    pin_mp4s = re.findall(r'https://v\d*\.pinimg\.com/videos/[^\s"\'<>\\]+\.mp4', unescaped)
+    if pin_mp4s:
+        for pref in ("720p", "480p", "360p"):
+            for u in pin_mp4s:
+                if pref in u:
+                    return u
+        return pin_mp4s[0]
+    for pat in (
+        r'<meta[^>]+property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\']([^"\']+\.mp4[^"\']*)["\']',
+        r'"contentUrl"\s*:\s*"(https://[^"]+\.mp4[^"]*)"',
+        r'"video_url"\s*:\s*"(https://[^"]+\.mp4[^"]*)"',
+    ):
+        m = re.search(pat, unescaped, flags=re.I)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _download_video_bytes(video_url: str, max_bytes: int = 16 * 1024 * 1024) -> Optional[bytes]:
+    if not video_url:
+        return None
+    try:
+        r = _get_http_session().get(
+            video_url,
+            headers={"User-Agent": _BROWSER_UA},
+            stream=True,
+            timeout=(3.0, 12.0),
+        )
+        if not r.ok:
+            return None
+        cl = r.headers.get("Content-Length")
+        if cl and int(cl) > max_bytes:
+            return None
+        buf = bytearray()
+        for chunk in r.iter_content(chunk_size=131072):
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                return None
+        return bytes(buf) if len(buf) > 4096 else None
+    except Exception:
+        return None
+
+
+def _extract_direct_video_url_fallback(source_url: str) -> str:
+    if not source_url:
+        return ""
+    host = (urlparse(source_url).netloc or "").lower()
+    if "pinterest." in host or "pin.it" in host:
+        try:
+            r = _get_http_session().get(
+                source_url,
+                headers={"User-Agent": _BROWSER_UA, "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8"},
+                timeout=(2.5, 5.0),
+                allow_redirects=True,
+            )
+            if r.ok and r.text:
+                mp4 = _extract_mp4_from_html(r.text[:350000])
+                if mp4:
+                    return mp4
+        except Exception:
+            pass
+    if shutil.which("yt-dlp"):
+        try:
+            proc = subprocess.run(
+                ["yt-dlp", "--no-warnings", "--no-playlist", "-g", "-f", "best[ext=mp4]/best", source_url],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for line in proc.stdout.splitlines():
+                    line = line.strip()
+                    if line.startswith("http") and ".mp4" in line.lower():
+                        return line
+        except Exception:
+            pass
+    return ""
 
 
 def fetch_url_recipe_context(url: str) -> str:
@@ -1775,6 +1862,9 @@ def fetch_url_recipe_context(url: str) -> str:
                     emb_p = _extract_embedded_text_snippets(raw_p, min_len=25, limit=5)
                     if emb_p:
                         out.append("Pinterest text: " + " | ".join(emb_p)[:3000])
+                    mp4_u = _extract_mp4_from_html(raw_p)
+                    if mp4_u:
+                        out.append(f"Video MP4 URL: {mp4_u}")
             except Exception:
                 pass
             return out
@@ -2353,16 +2443,20 @@ def generate_recipe_structured(
 
     url_context = fetch_url_recipe_context(source_url) if source_url else ""
     if source_url:
-        pre_lines = [
-            ln for ln in url_context.splitlines()
-            if ln.strip() and not ln.startswith(("Source URL:", "Original URL:", "Resolved Facebook URL:"))
-        ]
-        if not pre_lines:
+        real_chars = sum(
+            len(ln) for ln in url_context.splitlines()
+            if ln.strip() and not ln.startswith((
+                "Source URL:", "Original URL:", "Resolved Facebook URL:",
+                "Video MP4 URL:", "Pinterest author:", "Author:"
+            ))
+        )
+        if real_chars < 180:
             for pro_fn in (_fetch_via_apify, _fetch_via_supadata, _fetch_via_ytdlp):
                 extra_items = pro_fn(source_url)
                 if extra_items:
                     url_context = (url_context + "\n" + "\n".join(extra_items)).strip()
-                    break
+                    if any(x.startswith("Video transcript:") or len(x) > 160 for x in extra_items):
+                        break
     if source_url:
         content_lines = [
             ln for ln in url_context.splitlines()
@@ -2410,9 +2504,33 @@ def generate_recipe_structured(
         f'}}'
     )
 
+    video_mp4_b64 = ""
+    if source_url and GEMINI_API_KEY:
+        real_text_chars = sum(
+            len(ln) for ln in url_context.splitlines()
+            if ln.strip() and not ln.startswith((
+                "Source URL:", "Original URL:", "Resolved Facebook URL:",
+                "Video MP4 URL:", "Pinterest author:", "Author:"
+            ))
+        )
+        if real_text_chars < 180:
+            mp4_match = re.search(r"^Video MP4 URL:\s*(https://\S+)", url_context, flags=re.M)
+            mp4_url = mp4_match.group(1).strip() if mp4_match else _extract_direct_video_url_fallback(source_url)
+            if mp4_url:
+                v_bytes = _download_video_bytes(mp4_url, max_bytes=16 * 1024 * 1024)
+                if v_bytes:
+                    video_mp4_b64 = base64.b64encode(v_bytes).decode("ascii")
+
+    clean_url_ctx = "\n".join(
+        ln for ln in url_context.splitlines()
+        if not ln.startswith("Video MP4 URL:")
+    ).strip()
+
     user_content = f"User request: {prompt_text}"
-    if url_context:
-        user_content += f"\n\nExtracted page/video context:\n{url_context}"
+    if clean_url_ctx:
+        user_content += f"\n\nExtracted page/video context:\n{clean_url_ctx}"
+    if video_mp4_b64:
+        user_content += "\n\nIMPORTANT: Watch and listen to the attached cooking video carefully (spoken voiceover, on-screen text/captions, and visual ingredients/actions) to extract the complete, accurate recipe!"
 
     env_model = (os.getenv("GEMINI_MODEL") or "").strip()
     models_to_try = [env_model] if env_model else []
@@ -2429,9 +2547,12 @@ def generate_recipe_structured(
                 break
             try:
                 endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+                gem_parts = [{"text": f"{sys_prompt}\n\n{user_content}"}]
+                if video_mp4_b64:
+                    gem_parts.append({"inline_data": {"mime_type": "video/mp4", "data": video_mp4_b64}})
                 payload = {
                     "contents": [
-                        {"parts": [{"text": f"{sys_prompt}\n\n{user_content}"}]}
+                        {"parts": gem_parts}
                     ],
                     "generationConfig": {
                         "responseMimeType": "application/json",

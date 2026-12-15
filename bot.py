@@ -19,7 +19,9 @@ from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlparse
 from flask import Flask, Response, jsonify, request
 import requests
 import telebot
-from telebot import types
+from telebot import apihelper, types
+apihelper.CONNECT_TIMEOUT = 5
+apihelper.READ_TIMEOUT = 15
 
 # ==============================================================================
 # Конфігурація ЇжLab (Railway Env Variables + Bot + Mini App + API)

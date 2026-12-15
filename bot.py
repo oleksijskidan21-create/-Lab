@@ -1308,16 +1308,91 @@ def _fetch_via_apify(target_url: str) -> List[str]:
 
 
 def _fetch_via_supadata(target_url: str) -> List[str]:
-    """Опціональний швидкий парсинг соцмереж/відео через Supadata (SUPADATA_API_KEY)."""
+    """Офіційний парсинг соцмереж/відео через Supadata (/v1/metadata + /v1/transcript) та /v1/web/scrape."""
     out: List[str] = []
     if not SUPADATA_API_KEY or not target_url:
         return out
+
+    clean_u = _normalize_cache_url(target_url) or target_url
+    host = (urlparse(clean_u).netloc or "").lower()
+    is_media = any(sn in host for sn in (
+        "instagram.com", "instagr.am", "facebook.com", "fb.watch", "fb.com",
+        "tiktok.com", "youtube.com", "youtu.be", "x.com", "twitter.com",
+    ))
+    headers = {"x-api-key": SUPADATA_API_KEY}
+
+    if is_media:
+        # 1. Метадані (заголовок + повний опис посту/Reels/відео)
+        try:
+            rm = _get_http_session().get(
+                "https://api.supadata.ai/v1/metadata",
+                params={"url": clean_u},
+                headers=headers,
+                timeout=(2.5, 8.0),
+            )
+            if rm.ok:
+                jm = rm.json() or {}
+                m_title = str(jm.get("title") or "").strip()
+                m_desc = str(jm.get("description") or "").strip()
+                m_author = jm.get("author") or {}
+                if isinstance(m_author, dict):
+                    au_name = str(m_author.get("displayName") or m_author.get("username") or "").strip()
+                    if au_name:
+                        out.append(f"Author: {au_name[:120]}")
+                if m_title and not _is_login_or_block_text(m_title):
+                    out.append(f"Supadata title: {m_title[:400]}")
+                if m_desc and not _is_login_or_block_text(m_desc):
+                    out.append(f"Supadata description: {m_desc[:3500]}")
+        except Exception:
+            pass
+
+        # 2. Якщо опису немає або він короткий — дістаємо транскрипт/озвучку з самого відео
+        desc_len = sum(len(x) for x in out if "description:" in x or "title:" in x)
+        if desc_len < 80:
+            try:
+                rt = _get_http_session().get(
+                    "https://api.supadata.ai/v1/transcript",
+                    params={"url": clean_u, "text": "true", "mode": "auto"},
+                    headers=headers,
+                    timeout=(3.0, 22.0),
+                )
+                if rt.ok:
+                    jt = rt.json() or {}
+                    if jt.get("jobId") and not jt.get("content"):
+                        job_id = str(jt["jobId"])
+                        for _ in range(5):
+                            time.sleep(2.0)
+                            rj = _get_http_session().get(
+                                f"https://api.supadata.ai/v1/transcript/{job_id}",
+                                headers=headers,
+                                timeout=(2.5, 6.0),
+                            )
+                            if rj.ok:
+                                jj = rj.json() or {}
+                                if jj.get("status") == "completed" and jj.get("content"):
+                                    jt = jj
+                                    break
+                                if jj.get("status") == "failed":
+                                    break
+                    tr_content = jt.get("content")
+                    if isinstance(tr_content, list):
+                        tr_text = " ".join(str(seg.get("text") or "") for seg in tr_content if isinstance(seg, dict))
+                    else:
+                        tr_text = str(tr_content or "")
+                    tr_text = re.sub(r"\s+", " ", tr_text).strip()
+                    if tr_text and len(tr_text) > 20:
+                        out.append(f"Video transcript: {tr_text[:3500]}")
+            except Exception:
+                pass
+        return out
+
+    # Для звичайних сайтів / блогів
     try:
         r = _get_http_session().get(
             "https://api.supadata.ai/v1/web/scrape",
             params={"url": target_url},
-            headers={"x-api-key": SUPADATA_API_KEY},
-            timeout=(2.0, 6.0),
+            headers=headers,
+            timeout=(2.5, 7.0),
         )
         if r.ok:
             j = r.json() or {}

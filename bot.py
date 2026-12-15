@@ -7012,8 +7012,9 @@ MINI_APP_HTML = """<!DOCTYPE html>
         const amt = scaleAmountString(ing.amount || "", ratio);
         groups[ck].lines.push(`◻️ ${decorateIngJs(ing.name || "")}${amt ? " — " + amt : ""}`);
       });
-      const text = `🛍 ${activeRecipe.title} (${displayServings} ${t("portionsCountLbl")})\n\n` +
-        catOrder.filter(ck => groups[ck]).map(ck => `${groups[ck].title}:\n${groups[ck].lines.join("\n")}`).join("\n\n");
+      const nl = String.fromCharCode(10);
+      const text = `🛍 ${activeRecipe.title} (${displayServings} ${t("portionsCountLbl")})` + nl + nl +
+        catOrder.filter(ck => groups[ck]).map(ck => `${groups[ck].title}:` + nl + groups[ck].lines.join(nl)).join(nl + nl);
       try {
         await navigator.clipboard.writeText(text);
         const btn = document.getElementById("btn-shop-copy");

@@ -2564,6 +2564,7 @@ def generate_recipe_structured(
             progress_cb("ai")
         except Exception:
             pass
+    print(f"[TIMING] ctx_len={len(clean_url_ctx)} video={bool(video_mp4_b64)} url={bool(source_url)}")
     ai_deadline = time.monotonic() + 26.0
 
     if GEMINI_API_KEY:
@@ -9304,16 +9305,32 @@ def _bot_timers_loop() -> None:
         time.sleep(5)
 
 
+_WEBHOOK_SECRET = hashlib.sha256((BOT_TOKEN or "ijlab").encode("utf-8")).hexdigest()[:24]
+
+
+@app.route("/health", methods=["GET"])
+def api_health():
+    return jsonify({"ok": True}), 200
+
+
+@app.route(f"/tg_webhook/{_WEBHOOK_SECRET}", methods=["POST"])
+def telegram_webhook_handler():
+    raw_json = request.get_data(as_text=True)
+    if not raw_json:
+        return "empty", 400
+    try:
+        upd = types.Update.de_json(raw_json)
+        if upd:
+            threading.Thread(target=bot.process_new_updates, args=([upd],), daemon=True).start()
+    except Exception as wh_exc:
+        print(f"[WEBHOOK_ERR] {wh_exc}")
+    return "OK", 200
+
+
 def run_bot_polling() -> None:
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
         print("WARNING: BOT_TOKEN is not set. Telegram polling skipped.")
         return
-    time.sleep(1.0)
-    try:
-        bot.remove_webhook(drop_pending_updates=False)
-    except Exception:
-        pass
-
     def _bg_setup() -> None:
         try:
             bot.set_chat_menu_button(
@@ -9340,6 +9357,26 @@ def run_bot_polling() -> None:
             pass
 
     threading.Thread(target=_bg_setup, daemon=True).start()
+
+    if WEBAPP_BASE_URL.startswith("https://"):
+        time.sleep(1.5)
+        wh_url = f"{WEBAPP_BASE_URL}/tg_webhook/{_WEBHOOK_SECRET}"
+        try:
+            bot.set_webhook(
+                url=wh_url,
+                drop_pending_updates=False,
+                allowed_updates=["message", "callback_query", "pre_checkout_query"],
+            )
+            print(f"[WEBHOOK] Active at {WEBAPP_BASE_URL}/tg_webhook/***")
+            return
+        except Exception as wh_set_exc:
+            print(f"[WEBHOOK_SETUP_WARN] {wh_set_exc} — falling back to polling")
+
+    time.sleep(1.0)
+    try:
+        bot.remove_webhook(drop_pending_updates=False)
+    except Exception:
+        pass
     while True:
         try:
             print("Starting Telegram Bot polling...")

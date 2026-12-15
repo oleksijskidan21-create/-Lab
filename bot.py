@@ -437,6 +437,11 @@ def _apply_premium_restore_ids_in_conn(conn: sqlite3.Connection, now: int) -> No
 def init_db() -> None:
     with get_conn() as conn:
         try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+        except Exception:
+            pass
+        try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
         except Exception:
@@ -1330,7 +1335,7 @@ def _fetch_via_supadata(target_url: str) -> List[str]:
                 "https://api.supadata.ai/v1/metadata",
                 params={"url": clean_u},
                 headers=headers,
-                timeout=(2.5, 8.0),
+                timeout=(2.0, 4.5),
             )
             if rm.ok:
                 jm = rm.json() or {}
@@ -1357,18 +1362,18 @@ def _fetch_via_supadata(target_url: str) -> List[str]:
                     "https://api.supadata.ai/v1/transcript",
                     params={"url": clean_u, "text": "true", "mode": "auto"},
                     headers=headers,
-                    timeout=(3.0, 22.0),
+                    timeout=(2.5, 9.0),
                 )
                 if rt.ok:
                     jt = rt.json() or {}
                     if jt.get("jobId") and not jt.get("content"):
                         job_id = str(jt["jobId"])
-                        for _ in range(5):
-                            time.sleep(2.0)
+                        for _ in range(2):
+                            time.sleep(1.5)
                             rj = _get_http_session().get(
                                 f"https://api.supadata.ai/v1/transcript/{job_id}",
                                 headers=headers,
-                                timeout=(2.5, 6.0),
+                                timeout=(2.0, 4.0),
                             )
                             if rj.ok:
                                 jj = rj.json() or {}
@@ -1395,7 +1400,7 @@ def _fetch_via_supadata(target_url: str) -> List[str]:
             "https://api.supadata.ai/v1/web/scrape",
             params={"url": target_url},
             headers=headers,
-            timeout=(2.5, 7.0),
+            timeout=(2.0, 4.5),
         )
         if r.ok:
             j = r.json() or {}
@@ -1540,7 +1545,7 @@ def _extract_mp4_from_html(raw_html: str) -> str:
     return ""
 
 
-def _download_video_bytes(video_url: str, max_bytes: int = 16 * 1024 * 1024) -> Optional[bytes]:
+def _download_video_bytes(video_url: str, max_bytes: int = 12 * 1024 * 1024) -> Optional[bytes]:
     if not video_url:
         return None
     try:
@@ -1548,7 +1553,7 @@ def _download_video_bytes(video_url: str, max_bytes: int = 16 * 1024 * 1024) -> 
             video_url,
             headers={"User-Agent": _BROWSER_UA},
             stream=True,
-            timeout=(3.0, 12.0),
+            timeout=(2.5, 7.0),
         )
         if not r.ok:
             return None
@@ -1636,7 +1641,7 @@ def fetch_url_recipe_context(url: str) -> str:
                 vid = parsed_u.path.split("/shorts/", 1)[1].split("/", 1)[0]
                 if vid:
                     yt_target = f"https://www.youtube.com/watch?v={vid}"
-            ry = requests.get(yt_target, headers={"User-Agent": _BROWSER_UA, "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8"}, timeout=7)
+            ry = _get_http_session().get(yt_target, headers={"User-Agent": _BROWSER_UA, "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8"}, timeout=7)
             if ry.ok and ry.text:
                 raw_yt = ry.text[:350000]
                 sd_m = re.search(r'"shortDescription"\s*:\s*"((?:\\.|[^"\\]){15,5000})"', raw_yt)
@@ -1894,7 +1899,7 @@ def fetch_url_recipe_context(url: str) -> str:
     elif "x.com" in host or "twitter.com" in host:
         try:
             fx_url = re.sub(r"https?://(?:www\.)?(?:x|twitter)\.com", "https://api.fxtwitter.com", resolved_url.split("?", 1)[0])
-            rfx = requests.get(fx_url, headers={"User-Agent": _BROWSER_UA}, timeout=6)
+            rfx = _get_http_session().get(fx_url, headers={"User-Agent": _BROWSER_UA}, timeout=6)
             if rfx.ok:
                 j = rfx.json()
                 tw = j.get("tweet") or {}
@@ -1922,7 +1927,7 @@ def fetch_url_recipe_context(url: str) -> str:
     elif "t.me" in host or "telegram.me" in host:
         clean_tg = resolved_url.split("?", 1)[0].rstrip("/")
         try:
-            rtg = requests.get(f"{clean_tg}?embed=1", headers={"User-Agent": _BROWSER_UA}, timeout=6)
+            rtg = _get_http_session().get(f"{clean_tg}?embed=1", headers={"User-Agent": _BROWSER_UA}, timeout=6)
             if rtg.ok and rtg.text:
                 msg_m = re.search(r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', rtg.text, flags=re.I | re.S)
                 if msg_m:
@@ -1936,7 +1941,7 @@ def fetch_url_recipe_context(url: str) -> str:
     elif "reddit.com" in host:
         clean_rd = resolved_url.split("?", 1)[0].rstrip("/")
         try:
-            rrd = requests.get(f"{clean_rd}.json", headers={"User-Agent": "IjLabRecipeBot/1.0"}, timeout=6)
+            rrd = _get_http_session().get(f"{clean_rd}.json", headers={"User-Agent": "IjLabRecipeBot/1.0"}, timeout=6)
             if rrd.ok:
                 j = rrd.json()
                 if isinstance(j, list) and j:
@@ -2450,7 +2455,8 @@ def generate_recipe_structured(
                 "Video MP4 URL:", "Pinterest author:", "Author:"
             ))
         )
-        if real_chars < 180:
+        has_direct_mp4 = "Video MP4 URL:" in url_context
+        if real_chars < 180 and not has_direct_mp4:
             for pro_fn in (_fetch_via_apify, _fetch_via_supadata, _fetch_via_ytdlp):
                 extra_items = pro_fn(source_url)
                 if extra_items:
@@ -2517,7 +2523,7 @@ def generate_recipe_structured(
             mp4_match = re.search(r"^Video MP4 URL:\s*(https://\S+)", url_context, flags=re.M)
             mp4_url = mp4_match.group(1).strip() if mp4_match else _extract_direct_video_url_fallback(source_url)
             if mp4_url:
-                v_bytes = _download_video_bytes(mp4_url, max_bytes=16 * 1024 * 1024)
+                v_bytes = _download_video_bytes(mp4_url, max_bytes=12 * 1024 * 1024)
                 if v_bytes:
                     video_mp4_b64 = base64.b64encode(v_bytes).decode("ascii")
 
@@ -2539,7 +2545,7 @@ def generate_recipe_structured(
             models_to_try.append(fallback_m)
 
     last_error = "Gemini API request failed"
-    ai_deadline = time.monotonic() + 55.0
+    ai_deadline = time.monotonic() + 35.0
 
     if GEMINI_API_KEY:
         for model_name in models_to_try:
@@ -2561,7 +2567,7 @@ def generate_recipe_structured(
                         **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
                     },
                 }
-                resp = _get_http_session().post(endpoint, json=payload, timeout=(4.0, 28.0))
+                resp = _get_http_session().post(endpoint, json=payload, timeout=(3.0, 20.0 if video_mp4_b64 else 15.0))
                 if not resp.ok:
                     last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
                     continue
@@ -8061,7 +8067,20 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
     let authRetryCount = 0;
 
-    async function refreshAccount() {
+    let _refreshPromise = null;
+    let _lastRefreshTs = 0;
+    async function refreshAccount(force = false) {
+      const now = Date.now();
+      if (_refreshPromise) return _refreshPromise;
+      if (!force && lastUser && (now - _lastRefreshTs) < 2500) return;
+      _refreshPromise = _refreshAccountImpl().finally(() => {
+        _lastRefreshTs = Date.now();
+        _refreshPromise = null;
+      });
+      return _refreshPromise;
+    }
+
+    async function _refreshAccountImpl() {
       const reqSeq = ++refreshSeq;
       const reqCtx = getAuthContext();
       if (!reqCtx.initData && !reqCtx.userToken && !reqCtx.uid && authRetryCount < 2) {
@@ -8439,21 +8458,21 @@ MINI_APP_HTML = """<!DOCTYPE html>
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         getAuthContext();
-        refreshAccount();
+        refreshAccount(false);
       }
     });
     window.addEventListener("focus", () => {
       getAuthContext();
-      refreshAccount();
+      refreshAccount(false);
     });
     window.addEventListener("pageshow", () => {
       getAuthContext();
-      refreshAccount();
+      refreshAccount(false);
     });
 
     loadCustomEmojiPack();
-    refreshAccount();
-    setTimeout(refreshAccount, 600);
+    refreshAccount(true);
+    setTimeout(() => { if (!lastUser) refreshAccount(true); }, 1400);
   </script>
 </body>
 </html>
@@ -8582,11 +8601,13 @@ def get_nutrition_emoji_pack_map(pack_name: str = "NutritionFood") -> Dict[str, 
 @app.route("/api/emoji_pack", methods=["GET"])
 def api_emoji_pack():
     pack_map = get_nutrition_emoji_pack_map("NutritionFood")
-    return jsonify({
+    resp = jsonify({
         "ok": True,
         "pack": "NutritionFood",
         "map": {hk: f"/api/emoji_icon/{hk}" for hk in pack_map},
     })
+    resp.headers["Cache-Control"] = "public, max-age=3600"
+    return resp
 
 
 @app.route("/api/emoji_icon/<hex_key>", methods=["GET"])
@@ -9199,34 +9220,45 @@ def run_bot_polling() -> None:
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
         print("WARNING: BOT_TOKEN is not set. Telegram polling skipped.")
         return
-    time.sleep(2.0)
+    time.sleep(1.0)
     try:
         bot.remove_webhook(drop_pending_updates=False)
-        bot.set_chat_menu_button(
-            menu_button=types.MenuButtonWebApp(
-                type="web_app",
-                text="📱 ЇжLab",
-                web_app=types.WebAppInfo(url=WEBAPP_FULL_URL),
+    except Exception:
+        pass
+
+    def _bg_setup() -> None:
+        try:
+            bot.set_chat_menu_button(
+                menu_button=types.MenuButtonWebApp(
+                    type="web_app",
+                    text="📱 ЇжLab",
+                    web_app=types.WebAppInfo(url=WEBAPP_FULL_URL),
+                )
             )
-        )
-        bot.set_my_commands([
-            types.BotCommand("start", "Запустити бота"),
-            types.BotCommand("menu", "Показати кнопки меню"),
-            types.BotCommand("favorites", "Улюблені рецепти"),
-            types.BotCommand("collections", "Колекції"),
-            types.BotCommand("premium", "ЇжLab Преміум"),
-            types.BotCommand("timer", "Таймер готування"),
-            types.BotCommand("help", "Допомога"),
-        ])
-    except Exception as setup_exc:
-        print(f"[POLL_SETUP_WARN] {setup_exc}")
+            bot.set_my_commands([
+                types.BotCommand("start", "Запустити бота"),
+                types.BotCommand("menu", "Показати кнопки меню"),
+                types.BotCommand("favorites", "Улюблені рецепти"),
+                types.BotCommand("collections", "Колекції"),
+                types.BotCommand("premium", "ЇжLab Преміум"),
+                types.BotCommand("timer", "Таймер готування"),
+                types.BotCommand("help", "Допомога"),
+            ])
+        except Exception as setup_exc:
+            print(f"[POLL_SETUP_WARN] {setup_exc}")
+        try:
+            get_nutrition_emoji_pack_map("NutritionFood")
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg_setup, daemon=True).start()
     while True:
         try:
             print("Starting Telegram Bot polling...")
-            bot.infinity_polling(timeout=20, long_polling_timeout=20, skip_pending=False)
+            bot.infinity_polling(timeout=10, long_polling_timeout=10, skip_pending=False)
         except Exception as poll_exc:
-            print(f"[POLL_ERR] {poll_exc} — restarting in 3s...")
-            time.sleep(3.0)
+            print(f"[POLL_ERR] {poll_exc} — restarting in 2s...")
+            time.sleep(2.0)
 
 
 init_db()
@@ -9237,4 +9269,4 @@ if __name__ == "__main__":
     t = threading.Thread(target=run_bot_polling, daemon=True)
     t.start()
     port = int(os.getenv("PORT", "8080"))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)

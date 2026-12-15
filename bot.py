@@ -2927,17 +2927,6 @@ def handle_start(message: types.Message) -> None:
         )
     )
     bot.send_message(message.chat.id, text, reply_markup=inline_kb)
-    try:
-        bot.set_chat_menu_button(
-            chat_id=message.chat.id,
-            menu_button=types.MenuButtonWebApp(
-                type="web_app",
-                text="📱 ЇжLab",
-                web_app=types.WebAppInfo(url=build_user_webapp_url(user["telegram_id"])),
-            ),
-        )
-    except Exception:
-        pass
     bot.send_message(
         message.chat.id,
         "👇 Меню швидкого доступу:" if lang == "uk" else ("👇 Меню быстрого доступа:" if lang == "ru" else "👇 Quick menu:"),
@@ -5384,42 +5373,15 @@ MINI_APP_HTML = """<!DOCTYPE html>
       }
     }
 
-    function _extractUidFromInitDataStr(rawInit) {
-      if (!rawInit) return 0;
-      try {
-        const sp = new URLSearchParams(rawInit);
-        const uRaw = sp.get("user");
-        if (uRaw) {
-          const uObj = JSON.parse(uRaw);
-          if (uObj && uObj.id && Number(uObj.id) > 0) return Number(uObj.id);
-        }
-      } catch (e) {}
-      return 0;
-    }
-
-    function _extractUidFromTokenStr(tok) {
-      if (!tok || !tok.includes(".")) return 0;
-      const part = tok.split(".")[0];
-      return /^\d+$/.test(part) ? Number(part) : 0;
-    }
-
-    function _savePersistentAuth(uid, userToken, initData) {
-      try {
-        if (uid && uid > 0) localStorage.setItem("ijlab_tg_uid", String(uid));
-        if (userToken && userToken.includes(".")) localStorage.setItem("ijlab_user_token", String(userToken));
-        if (initData) sessionStorage.setItem("ijlab_init_data", String(initData));
-      } catch (e) {}
-    }
-
     function getAuthContext() {
       const liveTg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : tg;
       let initData = (liveTg && liveTg.initData) ? String(liveTg.initData) : "";
-      let tgUid = 0;
+      let uid = 0;
       let firstName = "";
       let langCode = "";
 
       if (liveTg && liveTg.initDataUnsafe && liveTg.initDataUnsafe.user && liveTg.initDataUnsafe.user.id) {
-        tgUid = Number(liveTg.initDataUnsafe.user.id);
+        uid = Number(liveTg.initDataUnsafe.user.id);
         firstName = String(liveTg.initDataUnsafe.user.first_name || "");
         langCode = String(liveTg.initDataUnsafe.user.language_code || "");
       }
@@ -5428,21 +5390,19 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (!initData && hashParams.tgWebAppData) {
         initData = String(hashParams.tgWebAppData);
       }
-      if (!initData) {
-        try {
-          const cachedInit = sessionStorage.getItem("ijlab_init_data") || "";
-          if (cachedInit) initData = cachedInit;
-        } catch (e) {}
-      }
 
-      if (!tgUid && initData) {
-        tgUid = _extractUidFromInitDataStr(initData);
+      const urlSearch = new URLSearchParams(window.location.search || "");
+      const userToken = urlSearch.get("t") || "";
+      const queryUid = urlSearch.get("uid") || "";
+
+      if (!uid && initData) {
         try {
           const sp = new URLSearchParams(initData);
           const uRaw = sp.get("user");
           if (uRaw) {
             const uObj = JSON.parse(uRaw);
-            if (uObj) {
+            if (uObj && uObj.id) {
+              uid = Number(uObj.id);
               firstName = firstName || String(uObj.first_name || "");
               langCode = langCode || String(uObj.language_code || "");
             }
@@ -5450,67 +5410,23 @@ MINI_APP_HTML = """<!DOCTYPE html>
         } catch (e) {}
       }
 
-      const urlSearch = new URLSearchParams(window.location.search || "");
-      let userToken = (urlSearch.get("t") || hashParams.t || "").trim();
-      const queryUid = (urlSearch.get("uid") || hashParams.uid || "").trim();
-      const startParam = (
-        (liveTg && liveTg.initDataUnsafe && liveTg.initDataUnsafe.start_param)
-        || urlSearch.get("tgWebAppStartParam")
-        || hashParams.tgWebAppStartParam
-        || ""
-      ).trim();
-
-      if (!userToken && startParam && startParam.startsWith("u_")) {
-        const rawTok = startParam.slice(2).replace("_", ".");
-        if (_extractUidFromTokenStr(rawTok) > 0) {
-          userToken = rawTok;
-        }
+      if (!uid && userToken && userToken.includes(".")) {
+        const part = userToken.split(".")[0];
+        if (/^\d+$/.test(part)) uid = Number(part);
       }
-
-      let storedToken = "";
-      let storedUid = 0;
-      try {
-        storedToken = (localStorage.getItem("ijlab_user_token") || "").trim();
-        const rawStoredUid = (localStorage.getItem("ijlab_tg_uid") || "").trim();
-        if (/^\d+$/.test(rawStoredUid)) storedUid = Number(rawStoredUid);
-      } catch (e) {}
-
-      let uid = 0;
-      if (tgUid > 0) {
-        uid = tgUid;
-        if (userToken && _extractUidFromTokenStr(userToken) !== tgUid) {
-          userToken = "";
-        }
-        if (storedToken && _extractUidFromTokenStr(storedToken) !== tgUid) {
-          storedToken = "";
-          try { localStorage.removeItem("ijlab_user_token"); } catch (e) {}
-        }
-      } else if (userToken && _extractUidFromTokenStr(userToken) > 0) {
-        uid = _extractUidFromTokenStr(userToken);
-      } else if (queryUid && /^\d+$/.test(queryUid) && Number(queryUid) > 0) {
+      if (!uid && queryUid && /^\d+$/.test(queryUid)) {
         uid = Number(queryUid);
-      } else if (storedToken && _extractUidFromTokenStr(storedToken) > 0) {
-        userToken = storedToken;
-        uid = _extractUidFromTokenStr(storedToken);
-      } else if (storedUid > 0) {
-        uid = storedUid;
-      }
-
-      if (!userToken && storedToken && (!uid || _extractUidFromTokenStr(storedToken) === uid)) {
-        userToken = storedToken;
       }
 
       if ((uid && currentSessionUid && uid !== currentSessionUid) || (initData && currentInitDataRaw && initData !== currentInitDataRaw)) {
         resetSessionState();
       }
-      if (uid > 0) {
+      if (uid) {
         currentSessionUid = uid;
       }
       if (initData) {
         currentInitDataRaw = initData;
       }
-
-      _savePersistentAuth(uid, userToken, initData);
 
       const gid = (!initData && !userToken && !uid) ? getOrCreateGuestId() : "";
       return {
@@ -6448,18 +6364,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
         }
         if (data && data.ok && data.user) {
           authRetryCount = 0;
-          if (data.signed_token) {
-            _savePersistentAuth(Number(data.user.telegram_id || 0), String(data.signed_token), "");
-            try {
-              const curUrl = new URL(window.location.href);
-              if (curUrl.searchParams.has("t")) {
-                curUrl.searchParams.delete("t");
-                window.history.replaceState({}, "", curUrl.toString());
-              }
-            } catch (e) {}
-          } else if (data.user.telegram_id) {
-            _savePersistentAuth(Number(data.user.telegram_id), "", "");
-          }
           renderProfile(data.user, data.city_stores, data.recipes, data.collections, data.quota);
           const chosenRec = data.active_recipe || (data.recipes && data.recipes[0]) || null;
           if (chosenRec) {
@@ -7151,8 +7055,6 @@ def api_user_profile():
     return jsonify({
         "ok": True,
         "user": _user_payload(user),
-        "signed_token": make_signed_user_token(user["telegram_id"]),
-        "personal_webapp_url": build_user_webapp_url(user["telegram_id"]),
         "quota": quota_obj,
         "city_stores": build_city_stores(user["city"], lang=user["lang"]),
         "active_recipe": get_active_recipe_for_user(user["telegram_id"]),

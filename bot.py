@@ -2226,10 +2226,16 @@ def _normalize_recipe_dict(parsed: Dict[str, Any], source_url: str = "") -> Opti
     norm_ings = []
     for item in parsed.get("ingredients", []):
         if isinstance(item, dict) and item.get("name"):
-            norm_ings.append({
+            emo_val = str(item.get("emoji") or "").strip()
+            if emo_val and not re.match(r"^[\U0001F300-\U0001FAFF\u2600-\u27BF]", emo_val):
+                emo_val = ""
+            ing_obj = {
                 "name": str(item.get("name", "")).strip(),
                 "amount": str(item.get("amount", "")).strip(),
-            })
+            }
+            if emo_val:
+                ing_obj["emoji"] = emo_val[:4]
+            norm_ings.append(ing_obj)
         elif isinstance(item, str) and item.strip():
             norm_ings.append({"name": item.strip(), "amount": ""})
     if not norm_ings:
@@ -2394,7 +2400,7 @@ def generate_recipe_structured(
         f'{{\n'
         f'  "title": "Exact dish name in {lang_name}",\n'
         f'  "servings": 2,\n'
-        f'  "ingredients": [{{"name": "Ingredient name", "amount": "weight or volume"}}],\n'
+        f'  "ingredients": [{{"name": "Ingredient name", "amount": "weight or volume", "emoji": "1 best food/drink emoji"}}],\n'
         f'  "steps": ["Detailed standard cooking step 1 with fitting culinary emojis", "Detailed standard cooking step 2"],\n'
         f'  "airfryer_steps": ["Detailed air fryer step 1 with °C, minutes & emojis", "Detailed air fryer step 2"],\n'
         f'  "nutrition_per_serving": {{"kcal": 350, "weight_g": 280, "p": 28.0, "f": 14.0, "c": 22.0}},\n'
@@ -2620,7 +2626,7 @@ def analyze_image_recipe_structured(
         f'{{\n'
         f'  "title": "Dish name in {lang_name}",\n'
         f'  "servings": 2,\n'
-        f'  "ingredients": [{{"name": "Ingredient name", "amount": "weight or volume"}}],\n'
+        f'  "ingredients": [{{"name": "Ingredient name", "amount": "weight or volume", "emoji": "1 best food/drink emoji"}}],\n'
         f'  "steps": ["Detailed standard cooking step 1 with fitting culinary emojis", "Detailed standard cooking step 2"],\n'
         f'  "airfryer_steps": ["Detailed air fryer step 1 with °C, minutes & emojis", "Detailed air fryer step 2"],\n'
         f'  "nutrition_per_serving": {{"kcal": 350, "weight_g": 280, "p": 28.0, "f": 14.0, "c": 22.0}},\n'
@@ -3036,7 +3042,7 @@ def update_recipe_airfryer_steps(recipe_uid: str, af_steps: List[str], af_tip: s
             conn.commit()
 
 
-def decorate_ingredient_with_emoji(name: str) -> str:
+def decorate_ingredient_with_emoji(name: str, ai_emoji: str = "") -> str:
     clean = str(name or "").strip()
     if not clean:
         return clean
@@ -3047,7 +3053,7 @@ def decorate_ingredient_with_emoji(name: str) -> str:
         # Eggs first (before "яйця курячі" hits chicken)
         (r"яйц|яєц|яїц|жовт|желт|яєчн.*біл|яичн.*бел|egg", "🥚"),
         # Poultry, Meat & Offal
-        (r"куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|голен|chicken|turkey|індич|индейк|качк|утк|duck", "🍗"),
+        (r"куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|голен|перепіл|перепел|голуб|фазан|цесарк|гуск|гусь|птиц|chicken|turkey|quail|pheasant|goose|індич|индейк|качк|утк|duck", "🍗"),
         (r"бекон|сало|грудинк|подчерев|bacon|pancetta", "🥓"),
         (r"реберц|ребра|рульк|шашлик|ribs", "🍖"),
         (r"яловичин|говядин|телятин|свинин|баранин|кролик|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|желудоч|язик|язык|ковбас|колбас|сосиск|шинка|ветчин|салямі|салями|стейк|beef|pork|lamb|veal|meat|steak|ham|sausage", "🥩"),
@@ -3122,8 +3128,10 @@ def decorate_ingredient_with_emoji(name: str) -> str:
         # Liquids & Drinks
         (r"бульйон|бульон|broth|stock", "🥣"),
         (r"вод|water", "💧"),
-        (r"вино|коньяк|ром|лікер|ликер|wine|rum|brandy", "🍷"),
-        (r"пиво|beer", "🍺"),
+        (r"шампанськ|ігрист|игрист|просекко|champagne|prosecco|sparkling", "🥂"),
+        (r"горілк|водк|віскі|виски|текіл|текил|джин|бренді|бренди|вермут|апероль|лікер|ликер|самогон|бурбон|vodka|whiskey|whisky|tequila|gin|vermouth|bourbon|liqueur", "🥃"),
+        (r"вино|коньяк|ром|портвейн|мадера|херес|wine|rum|brandy", "🍷"),
+        (r"пиво|сидр|\bель\b|beer|cider|\bale\b", "🍺"),
         (r"кава|кофе|еспресо|coffee|espresso", "☕"),
         (r"чай|матча|tea|matcha", "🍵"),
         (r"сік|сок|фреш|juice", "🧃"),
@@ -3131,6 +3139,9 @@ def decorate_ingredient_with_emoji(name: str) -> str:
     for pat, emo in rules:
         if re.search(pat, low):
             return f"{emo} {clean}"
+    ai_em = str(ai_emoji or "").strip()
+    if ai_em and re.match(r"^[\U0001F300-\U0001FAFF\u2600-\u27BF]", ai_em):
+        return f"{ai_em} {clean}"
     return f"🍽️ {clean}"
 
 
@@ -3153,7 +3164,7 @@ def categorize_ingredient(name: str, lang: str = "uk") -> Tuple[str, str]:
         if not re.search(r"кокосов.*молок|соєв.*молок|мигдал.*молок", low):
             key = "dairy"
             return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
-    if re.search(r"куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|яловичин|говядин|телятин|свинин|баранин|кролик|індич|индейк|качк|утк|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|бекон|сало|ковбас|колбас|сосиск|шинка|ветчин|реберц|ребра|риб|рыб|лосос|сьомг|семг|тунец|тунц|форел|скумбр|оселед|хек|кревет|кальмар|міді|миди|устриц|краб|chicken|beef|pork|turkey|duck|meat|bacon|fish|salmon|tuna|shrimp|squid|ham|sausage", low):
+    if re.search(r"куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|перепіл|перепел|голуб|фазан|цесарк|гуск|гусь|яловичин|говядин|телятин|свинин|баранин|кролик|індич|индейк|качк|утк|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|бекон|сало|ковбас|колбас|сосиск|шинка|ветчин|реберц|ребра|риб|рыб|лосос|сьомг|семг|тунец|тунц|форел|скумбр|оселед|хек|кревет|кальмар|міді|миди|устриц|краб|chicken|beef|pork|turkey|duck|meat|bacon|fish|salmon|tuna|shrimp|squid|ham|sausage", low):
         key = "meat"
         return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
     if re.search(r"яблук|яблок|груш|банан|апельсин|мандарин|лимон|лайм|персик|абрикос|слив|вишн|черешн|полуниц|клубник|малин|чорниц|черник|лохин|ожин|виноград|родзинк|изюм|ананас|манго|кокос|ківі|кавун|дин|горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|фундук|кеш'ю|фісташ|кунжут|насін|семеч|apple|pear|banana|orange|lemon|lime|berry|grape|pineapple|mango|coconut|kiwi|nut|almond|walnut|sesame", low):
@@ -3214,9 +3225,9 @@ def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
     n100 = recipe.get("nutrition_per_100g", {})
 
     ing_lines = "\n".join(
-        f"• {html_lib.escape(decorate_ingredient_with_emoji(i.get('name', '')))} — {html_lib.escape(str(i.get('amount', '')))}"
+        f"• {html_lib.escape(decorate_ingredient_with_emoji(i.get('name', ''), i.get('emoji', '')))} — {html_lib.escape(str(i.get('amount', '')))}"
         if i.get("amount")
-        else f"• {html_lib.escape(decorate_ingredient_with_emoji(i.get('name', '')))}"
+        else f"• {html_lib.escape(decorate_ingredient_with_emoji(i.get('name', ''), i.get('emoji', '')))}"
         for i in ings
     )
     step_lines = "\n".join(
@@ -4824,7 +4835,7 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
         grouped: Dict[str, Tuple[str, List[str]]] = {}
         for ing in ings:
             name = ing.get("name", "")
-            disp_name = decorate_ingredient_with_emoji(name)
+            disp_name = decorate_ingredient_with_emoji(name, ing.get("emoji", ""))
             amount = ing.get("amount", "")
             amt_part = f" — {amount}" if amount else ""
             cat_key, cat_title = categorize_ingredient(name, lang=lang)
@@ -4853,11 +4864,9 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
             header = f"🛍 <b>Список покупок — {html_lib.escape(recipe['title'])} ({recipe['servings']} порц.):</b>\n📍 Місто: <b>{html_lib.escape(city)}</b>\n\n"
             footer = f"\n\n🔎 <b>Де купити у м. {html_lib.escape(city)}:</b>\n• {general_links}"
 
-        kb_shop = None
-        if WEBAPP_URL:
-            kb_shop = types.InlineKeyboardMarkup()
-            open_txt = {"en": "📱 Interactive Checklist in App", "ru": "📱 Интерактивный чек-лист", "uk": "📱 Інтерактивний чек-лист"}[lang]
-            kb_shop.row(types.InlineKeyboardButton(open_txt, web_app=types.WebAppInfo(url=WEBAPP_URL)))
+        kb_shop = types.InlineKeyboardMarkup()
+        open_txt = {"en": "📱 Interactive Checklist in App", "ru": "📱 Интерактивный чек-лист", "uk": "📱 Інтерактивний чек-лист"}[lang]
+        kb_shop.row(types.InlineKeyboardButton(open_txt, web_app=types.WebAppInfo(url=build_user_webapp_url(user["telegram_id"]))))
 
         bot.answer_callback_query(call.id)
         bot.send_message(
@@ -6915,7 +6924,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
           && !/кокосов.*молок|соєв.*молок|мигдал.*молок/.test(low)) {
         return pick("dairy");
       }
-      if (/куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|яловичин|говядин|телятин|свинин|баранин|кролик|індич|индейк|качк|утк|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|бекон|сало|ковбас|колбас|сосиск|шинка|ветчин|реберц|ребра|риб|рыб|лосос|сьомг|семг|тунец|тунц|форел|скумбр|оселед|хек|кревет|кальмар|міді|миди|устриц|краб|chicken|beef|pork|turkey|duck|meat|bacon|fish|salmon|tuna|shrimp|squid|ham|sausage/.test(low)) {
+      if (/куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|перепіл|перепел|голуб|фазан|цесарк|гуск|гусь|яловичин|говядин|телятин|свинин|баранин|кролик|індич|индейк|качк|утк|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|бекон|сало|ковбас|колбас|сосиск|шинка|ветчин|реберц|ребра|риб|рыб|лосос|сьомг|семг|тунец|тунц|форел|скумбр|оселед|хек|кревет|кальмар|міді|миди|устриц|краб|chicken|beef|pork|turkey|duck|meat|bacon|fish|salmon|tuna|shrimp|squid|ham|sausage/.test(low)) {
         return pick("meat");
       }
       if (/яблук|яблок|груш|банан|апельсин|мандарин|лимон|лайм|персик|абрикос|слив|вишн|черешн|полуниц|клубник|малин|чорниц|черник|лохин|ожин|виноград|родзинк|изюм|ананас|манго|кокос|ківі|кавун|дин|горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|фундук|кеш'ю|фісташ|кунжут|насін|семеч|apple|pear|banana|orange|lemon|lime|berry|grape|pineapple|mango|coconut|kiwi|nut|almond|walnut|sesame/.test(low)
@@ -6958,7 +6967,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         groups[catKey].items.push({
           idx: keyId,
           done: isDone,
-          dispName: decorateIngJs(ing.name || ""),
+          dispName: decorateIngJs(ing.name || "", ing.emoji || ""),
           amt: scaleAmountString(ing.amount || "", ratio)
         });
       });
@@ -7010,7 +7019,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         const [ck, ct] = categorizeIngJs(ing.name || "");
         if (!groups[ck]) groups[ck] = { title: ct, lines: [] };
         const amt = scaleAmountString(ing.amount || "", ratio);
-        groups[ck].lines.push(`◻️ ${decorateIngJs(ing.name || "")}${amt ? " — " + amt : ""}`);
+        groups[ck].lines.push(`◻️ ${decorateIngJs(ing.name || "", ing.emoji || "")}${amt ? " — " + amt : ""}`);
       });
       const nl = String.fromCharCode(10);
       const text = `🛍 ${activeRecipe.title} (${displayServings} ${t("portionsCountLbl")})` + nl + nl +
@@ -7080,14 +7089,14 @@ MINI_APP_HTML = """<!DOCTYPE html>
       }
     }
 
-    function decorateIngJs(rawName) {
+    function decorateIngJs(rawName, aiEmoji = "") {
       const clean = String(rawName || "").trim();
       if (!clean) return "";
       if (/^[\\u{1F300}-\\u{1FAFF}\\u2600-\\u27BF]/u.test(clean)) return clean;
       const low = clean.toLowerCase();
       const rules = [
         [/яйц|яєц|яїц|жовт|желт|яєчн.*біл|яичн.*бел|egg/, "🥚"],
-        [/куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|голен|chicken|turkey|індич|индейк|качк|утк|duck/, "🍗"],
+        [/куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|голен|перепіл|перепел|голуб|фазан|цесарк|гуск|гусь|птиц|chicken|turkey|quail|pheasant|goose|індич|индейк|качк|утк|duck/, "🍗"],
         [/бекон|сало|грудинк|подчерев|bacon|pancetta/, "🥓"],
         [/реберц|ребра|рульк|шашлик|ribs/, "🍖"],
         [/яловичин|говядин|телятин|свинин|баранин|кролик|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|желудоч|язик|язык|ковбас|колбас|сосиск|шинка|ветчин|салямі|салями|стейк|beef|pork|lamb|veal|meat|steak|ham|sausage/, "🥩"],
@@ -7153,8 +7162,10 @@ MINI_APP_HTML = """<!DOCTYPE html>
         [/сіль|соль|перець|перец|спец|приправ|паприк|карі|карри|куркум|коріандр|зіра|кумин|мускат|кориц|гвоздик|лавровий|орігано|орегано|прованськ|хмелі|salt|pepper|spice|paprika|curry|turmeric|cinnamon|oregano/, "🧂"],
         [/бульйон|бульон|broth|stock/, "🥣"],
         [/вод|water/, "💧"],
-        [/вино|коньяк|ром|лікер|ликер|wine|rum|brandy/, "🍷"],
-        [/пиво|beer/, "🍺"],
+        [/шампанськ|ігрист|игрист|просекко|champagne|prosecco|sparkling/, "🥂"],
+        [/горілк|водк|віскі|виски|текіл|текил|джин|бренді|бренди|вермут|апероль|лікер|ликер|самогон|бурбон|vodka|whiskey|whisky|tequila|gin|vermouth|bourbon|liqueur/, "🥃"],
+        [/вино|коньяк|ром|портвейн|мадера|херес|wine|rum|brandy/, "🍷"],
+        [/пиво|сидр|\bель\b|beer|cider|\bale\b/, "🍺"],
         [/кава|кофе|еспресо|coffee|espresso/, "☕"],
         [/чай|матча|tea|matcha/, "🍵"],
         [/сік|сок|фреш|juice/, "🧃"]
@@ -7162,6 +7173,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
       for (const [pat, emo] of rules) {
         if (pat.test(low)) return `${emo} ${clean}`;
       }
+      const aiEm = String(aiEmoji || "").trim();
+      if (aiEm && /^[\\u{1F300}-\\u{1FAFF}\\u2600-\\u27BF]/u.test(aiEm)) return `${aiEm} ${clean}`;
       return `🍽️ ${clean}`;
     }
 
@@ -7241,7 +7254,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const ings = rec.ingredients || [];
       const ingRowsHtml = ings.map(i => `
         <div class="ing-row-item">
-          <span>${esc(decorateIngJs(i.name))}</span>
+          <span>${esc(decorateIngJs(i.name, i.emoji || ""))}</span>
           <span class="ing-amt-val">${esc(scaleAmountString(i.amount || "", ratio))}</span>
         </div>
       `).join("");

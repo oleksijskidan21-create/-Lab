@@ -34,6 +34,11 @@ GEMINI_API_KEY = (
 ).strip()
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
 GROQ_MODEL = (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip()
+OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
+OPENAI_MODEL = (os.getenv("OPENAI_MODEL") or "gpt-4o-mini").strip()
+PROXY_URL = (os.getenv("PROXY_URL") or os.getenv("RESIDENTIAL_PROXY_URL") or "").strip()
+APIFY_TOKEN = (os.getenv("APIFY_TOKEN") or "").strip()
+SUPADATA_API_KEY = (os.getenv("SUPADATA_API_KEY") or "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_PATH = os.getenv("DB_PATH", "/data/ijlab.db" if os.path.exists("/data") else "ijlab.db")
 
@@ -1230,6 +1235,100 @@ def _fetch_via_jina_reader(target_url: str, timeout_sec: float = 5.0) -> str:
         return ""
 
 
+def _get_proxy_dict() -> Optional[Dict[str, str]]:
+    if not PROXY_URL:
+        return None
+    return {"http": PROXY_URL, "https": PROXY_URL}
+
+
+def _fetch_via_ytdlp(target_url: str) -> List[str]:
+    """Опціональний витяг метаданих і опису через yt-dlp (якщо встановлено в requirements.txt)."""
+    out: List[str] = []
+    try:
+        import yt_dlp  # type: ignore
+        ydl_opts: Dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "extract_flat": False,
+            "socket_timeout": 5,
+        }
+        if PROXY_URL:
+            ydl_opts["proxy"] = PROXY_URL
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(target_url, download=False)
+            if isinstance(info, dict):
+                if info.get("title"):
+                    out.append(f"Video title: {str(info['title'])[:400]}")
+                if info.get("description"):
+                    out.append(f"Video description: {str(info['description'])[:3500]}")
+                if info.get("uploader"):
+                    out.append(f"Author: {str(info['uploader'])[:150]}")
+    except Exception:
+        pass
+    return out
+
+
+def _fetch_via_apify(target_url: str) -> List[str]:
+    """Опціональний продакшн-парсинг Instagram/Facebook/TikTok через Apify (APIFY_TOKEN)."""
+    out: List[str] = []
+    if not APIFY_TOKEN or not target_url:
+        return out
+    low = target_url.lower()
+    actor = ""
+    payload: Dict[str, Any] = {}
+    if "instagram.com" in low:
+        actor = "apify~instagram-scraper"
+        payload = {"directUrls": [target_url], "resultsType": "posts", "resultsLimit": 1}
+    elif "facebook.com" in low or "fb.watch" in low:
+        actor = "apify~facebook-posts-scraper"
+        payload = {"startUrls": [{"url": target_url}], "resultsLimit": 1}
+    elif "tiktok.com" in low:
+        actor = "clockworks~tiktok-scraper"
+        payload = {"postURLs": [target_url], "resultsPerPage": 1}
+    if not actor:
+        return out
+    try:
+        r = _get_http_session().post(
+            f"https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items?token={APIFY_TOKEN}",
+            json=payload,
+            timeout=(3.0, 12.0),
+        )
+        if r.ok:
+            items = r.json()
+            if isinstance(items, list) and items:
+                it = items[0] if isinstance(items[0], dict) else {}
+                for k in ("caption", "text", "title", "description", "postText"):
+                    val = str(it.get(k) or "").strip()
+                    if val and len(val) > 15:
+                        out.append(f"Apify {k}: {val[:3500]}")
+    except Exception:
+        pass
+    return out
+
+
+def _fetch_via_supadata(target_url: str) -> List[str]:
+    """Опціональний швидкий парсинг соцмереж/відео через Supadata (SUPADATA_API_KEY)."""
+    out: List[str] = []
+    if not SUPADATA_API_KEY or not target_url:
+        return out
+    try:
+        r = _get_http_session().get(
+            "https://api.supadata.ai/v1/web/scrape",
+            params={"url": target_url},
+            headers={"x-api-key": SUPADATA_API_KEY},
+            timeout=(2.0, 6.0),
+        )
+        if r.ok:
+            j = r.json() or {}
+            content = str(j.get("content") or j.get("description") or "").strip()
+            if content and len(content) > 20 and not _is_login_or_block_text(content[:400]):
+                out.append(f"Supadata text: {content[:3500]}")
+    except Exception:
+        pass
+    return out
+
+
 def _fetch_via_microlink(target_url: str, timeout_sec: Tuple[float, float] = (2.0, 3.5)) -> List[str]:
     """Зовнішній екстрактор метаданих api.microlink.io для обходу IP-блоків соцмереж."""
     out: List[str] = []
@@ -1298,6 +1397,7 @@ def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
                 },
                 timeout=(1.5, 2.5),
                 allow_redirects=True,
+                proxies=_get_proxy_dict(),
             )
             if not r.ok or not r.text:
                 return found_items
@@ -1521,6 +1621,7 @@ def fetch_url_recipe_context(url: str) -> str:
                     headers={"User-Agent": ua, "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7"},
                     timeout=(1.8, 3.0),
                     allow_redirects=True,
+                    proxies=_get_proxy_dict(),
                 )
                 if not r_ig.ok or not r_ig.text:
                     return out
@@ -2091,7 +2192,24 @@ def generate_recipe_structured(
         raise RuntimeError("MISSING_GEMINI_API_KEY")
 
     source_url = extract_first_url(prompt_text)
+    extra_user_txt_pre = re.sub(r"https?://\S+", "", prompt_text).strip()
+    if source_url and not extra_user_txt_pre and not active_af:
+        cached_rec = get_cached_url_recipe(source_url, lang)
+        if cached_rec:
+            return cached_rec
+
     url_context = fetch_url_recipe_context(source_url) if source_url else ""
+    if source_url:
+        pre_lines = [
+            ln for ln in url_context.splitlines()
+            if ln.strip() and not ln.startswith(("Source URL:", "Original URL:", "Resolved Facebook URL:"))
+        ]
+        if not pre_lines:
+            for pro_fn in (_fetch_via_apify, _fetch_via_supadata, _fetch_via_ytdlp):
+                extra_items = pro_fn(source_url)
+                if extra_items:
+                    url_context = (url_context + "\n" + "\n".join(extra_items)).strip()
+                    break
     if source_url:
         content_lines = [
             ln for ln in url_context.splitlines()
@@ -2189,6 +2307,8 @@ def generate_recipe_structured(
                 t_low = str(norm.get("title") or "").lower()
                 if any(w in t_low for w in ("закрит", "недоступ", "private", "unavailable", "закрыт")):
                     raise RuntimeError("PRIVATE_SOCIAL_LINK")
+                if source_url and not active_af:
+                    save_cached_url_recipe(source_url, lang, norm)
                 return norm
             except RuntimeError as r_exc:
                 if "PRIVATE_SOCIAL_LINK" in str(r_exc):
@@ -2260,10 +2380,47 @@ def generate_recipe_structured(
             parsed_groq = _parse_ai_json(raw_groq)
             norm_groq = _normalize_recipe_dict(parsed_groq, source_url=source_url)
             if norm_groq:
+                t_low_g = str(norm_groq.get("title") or "").lower()
+                if any(w in t_low_g for w in ("закрит", "недоступ", "private", "unavailable", "закрыт")):
+                    raise RuntimeError("PRIVATE_SOCIAL_LINK")
+                if source_url and not active_af:
+                    save_cached_url_recipe(source_url, lang, norm_groq)
                 return norm_groq
             last_error = f"{last_error} | Groq: incomplete JSON"
+        except RuntimeError as r_exc:
+            if "PRIVATE_SOCIAL_LINK" in str(r_exc):
+                raise
+            last_error = f"{last_error} | Groq: {r_exc}"
         except Exception as g_exc:
             last_error = f"{last_error} | Groq: {g_exc}"
+
+    if OPENAI_API_KEY:
+        try:
+            roai = _get_http_session().post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"},
+                json={
+                    "model": OPENAI_MODEL,
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_content},
+                    ],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.35,
+                },
+                timeout=(3.0, 20.0),
+            )
+            if roai.ok:
+                raw_oai = roai.json()["choices"][0]["message"]["content"]
+                norm_oai = _normalize_recipe_dict(_parse_ai_json(raw_oai), source_url=source_url)
+                if norm_oai:
+                    if source_url and not active_af:
+                        save_cached_url_recipe(source_url, lang, norm_oai)
+                    return norm_oai
+            else:
+                last_error = f"{last_error} | OpenAI HTTP {roai.status_code}"
+        except Exception as oai_exc:
+            last_error = f"{last_error} | OpenAI: {oai_exc}"
 
     raise RuntimeError(f"AI_ERROR: {last_error}")
 
@@ -8065,6 +8222,74 @@ def healthcheck():
 # ==============================================================================
 # Запуск Flask + Telegram Polling
 # ==============================================================================
+
+def _init_url_recipe_cache_table() -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS url_recipe_cache (
+                cache_key TEXT PRIMARY KEY,
+                recipe_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.commit()
+
+
+def _normalize_cache_url(url: str) -> str:
+    if not url:
+        return ""
+    u = url.strip()
+    try:
+        p = urlparse(u)
+        host = (p.netloc or "").lower()
+        # Для Instagram/TikTok/Facebook прибираємо трекінгові параметри типу hvrq, gwpx, igsh, fbclid
+        if any(sn in host for sn in ("instagram.com", "facebook.com", "tiktok.com")):
+            return f"{p.scheme.lower()}://{host}{p.path.rstrip('/')}"
+    except Exception:
+        pass
+    return u.split("#", 1)[0].rstrip("/")
+
+
+def get_cached_url_recipe(source_url: str, lang: str) -> Optional[Dict[str, Any]]:
+    norm_u = _normalize_cache_url(source_url)
+    if not norm_u:
+        return None
+    ckey = hashlib.sha256(f"{norm_u}|{lang}".encode("utf-8")).hexdigest()
+    now_ts = int(time.time())
+    try:
+        _init_url_recipe_cache_table()
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT recipe_json, created_at FROM url_recipe_cache WHERE cache_key = ?",
+                (ckey,),
+            ).fetchone()
+            if row and (now_ts - int(row["created_at"] or 0)) < 14 * 86400:
+                data = json.loads(row["recipe_json"])
+                if isinstance(data, dict) and data.get("title"):
+                    return data
+    except Exception:
+        pass
+    return None
+
+
+def save_cached_url_recipe(source_url: str, lang: str, recipe: Dict[str, Any]) -> None:
+    norm_u = _normalize_cache_url(source_url)
+    if not norm_u or not recipe:
+        return
+    ckey = hashlib.sha256(f"{norm_u}|{lang}".encode("utf-8")).hexdigest()
+    try:
+        _init_url_recipe_cache_table()
+        with get_conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO url_recipe_cache (cache_key, recipe_json, created_at) VALUES (?, ?, ?)",
+                (ckey, json.dumps(recipe, ensure_ascii=False), int(time.time())),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
 
 def _init_bot_timers_table() -> None:
     with get_conn() as conn:

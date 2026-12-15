@@ -1736,6 +1736,70 @@ def fetch_url_recipe_context(url: str) -> str:
             pool.shutdown(wait=False, cancel_futures=True)
         return "\n".join(collected)[:9500]
 
+    # 5b. Pinterest (oEmbed + TelegramBot UA + Microlink)
+    elif "pinterest." in host or "pin.it" in host:
+        def _pin_oembed(target_u: str) -> List[str]:
+            out: List[str] = []
+            try:
+                ro = _get_http_session().get(
+                    f"https://www.pinterest.com/oembed.json?url={quote(target_u, safe='')}",
+                    headers={"User-Agent": _CRAWLER_UAS[2]},
+                    timeout=(2.0, 3.5),
+                )
+                if ro.ok:
+                    jo = ro.json() or {}
+                    if jo.get("title"):
+                        out.append(f"Pinterest title: {str(jo['title'])[:400]}")
+                    if jo.get("author_name"):
+                        out.append(f"Pinterest author: {str(jo['author_name'])[:120]}")
+            except Exception:
+                pass
+            return out
+
+        def _pin_html(target_u: str, ua: str) -> List[str]:
+            out: List[str] = []
+            try:
+                rp = _get_http_session().get(
+                    target_u,
+                    headers={"User-Agent": ua, "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7"},
+                    timeout=(2.0, 3.5),
+                    allow_redirects=True,
+                )
+                if rp.ok and rp.text:
+                    raw_p = rp.text[:250000]
+                    for m_clean in _extract_meta_tags_from_html(raw_p):
+                        out.append(f"Pinterest meta: {m_clean}")
+                    for ld_block in _extract_json_ld_recipes(raw_p):
+                        out.append(f"Structured Recipe JSON-LD: {ld_block}")
+                        break
+                    emb_p = _extract_embedded_text_snippets(raw_p, min_len=25, limit=5)
+                    if emb_p:
+                        out.append("Pinterest text: " + " | ".join(emb_p)[:3000])
+            except Exception:
+                pass
+            return out
+
+        pool = ThreadPoolExecutor(max_workers=4)
+        try:
+            futs = [
+                pool.submit(_pin_oembed, resolved_url),
+                pool.submit(_pin_html, resolved_url, _CRAWLER_UAS[2]),
+                pool.submit(_pin_html, resolved_url, _CRAWLER_UAS[0]),
+                pool.submit(_fetch_via_microlink, resolved_url, (2.0, 3.5)),
+            ]
+            try:
+                for fut in as_completed(futs, timeout=4.0):
+                    for entry in fut.result() or []:
+                        if entry not in collected:
+                            collected.append(entry)
+                    if len("\n".join(collected)) > 240:
+                        break
+            except Exception:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return "\n".join(collected)[:9500]
+
     # 6. X / Twitter
     elif "x.com" in host or "twitter.com" in host:
         try:
@@ -2111,6 +2175,7 @@ def _call_groq_chat(
                     {"role": "user", "content": user_content},
                 ],
                 "temperature": temperature,
+                "max_tokens": 3000,
             }
             if json_mode:
                 payload["response_format"] = {"type": "json_object"}
@@ -2141,7 +2206,11 @@ def _call_groq_chat(
 
 
 def _normalize_recipe_dict(parsed: Dict[str, Any], source_url: str = "") -> Optional[Dict[str, Any]]:
-    if not isinstance(parsed, dict) or not parsed.get("title") or not parsed.get("ingredients"):
+    if not isinstance(parsed, dict):
+        return None
+    if not parsed.get("title"):
+        parsed["title"] = parsed.get("dish_name") or parsed.get("name") or parsed.get("recipe_name") or ""
+    if not parsed.get("title") or not parsed.get("ingredients"):
         return None
     parsed["source_url"] = source_url
     try:

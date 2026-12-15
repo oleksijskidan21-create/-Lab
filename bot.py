@@ -3044,49 +3044,130 @@ def decorate_ingredient_with_emoji(name: str) -> str:
         return clean
     low = clean.lower()
     rules = [
-        (r"куриц|курк|філе куряч|филе кури|chicken|грудк|стегн|бедр|крил|крыл", "🍗"),
-        (r"яловичин|говядин|свинин|м'яс|мяс|фарш|бекон|ковбас|колбас|шинка|ветчин|индейк|індич|beef|pork|meat|bacon", "🥩"),
-        (r"лосос|риб|рыб|тунец|тунц|кревет|кальмар|мид|міді|форел|скумбр|fish|salmon|shrimp|tuna", "🐟"),
-        (r"яйц|яєц|egg|жовт|желт|білок|белок", "🥚"),
-        (r"молок|вершк|сливк|сметан|йогурт|кефір|кефир|milk|cream|yogurt", "🥛"),
-        (r"сир|сыр|пармезан|моцарел|чеддер|фета|творог|cheese|parmesan|mozzarella", "🧀"),
-        (r"масло вершк|сливочн.*масл|butter", "🧈"),
-        (r"олія|масло олив|оливков|растительн|соняшник|подсолнеч|oil|olive", "🫒"),
+        # Eggs first (before "яйця курячі" hits chicken)
+        (r"яйц|яєц|яїц|жовт|желт|яєчн.*біл|яичн.*бел|egg", "🥚"),
+        # Poultry, Meat & Offal
+        (r"куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|голен|chicken|turkey|індич|индейк|качк|утк|duck", "🍗"),
+        (r"бекон|сало|грудинк|подчерев|bacon|pancetta", "🥓"),
+        (r"реберц|ребра|рульк|шашлик|ribs", "🍖"),
+        (r"яловичин|говядин|телятин|свинин|баранин|кролик|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|желудоч|язик|язык|ковбас|колбас|сосиск|шинка|ветчин|салямі|салями|стейк|beef|pork|lamb|veal|meat|steak|ham|sausage", "🥩"),
+        # Seafood
+        (r"кревет|раки|лангуст|shrimp|prawn", "🍤"),
+        (r"кальмар|восьминіг|осьминог|squid|octopus", "🦑"),
+        (r"міді|миди|устриц|гребінц|гребеш|mussel|oyster|scallop", "🦪"),
+        (r"краб|crab", "🦀"),
+        (r"лосос|сьомг|семг|риб|рыб|тунец|тунц|форел|скумбр|оселед|сельд|хек|тріск|треск|дорадо|сібас|сибас|судак|філе риб|fish|salmon|tuna|cod|trout", "🐟"),
+        # Eggs & Dairy
+        (r"масло вершк|вершков.*масл|сливочн.*масл|топлене масл|гхі|butter|ghee", "🧈"),
+        (r"сир|сыр|пармезан|моцарел|чеддер|фета|бринз|сулугуні|сулугуни|рікот|рикот|маскарпоне|крем-сир|філадельф|творог|cheese|parmesan|mozzarella|feta|ricotta|cottage", "🧀"),
+        (r"морозив|морожен|ice cream", "🍨"),
+        (r"молок|вершк|сливк|сметан|йогурт|кефір|кефир|ряжанк|простокваш|milk|cream|yogurt|kefir", "🥛"),
+        # Oils & Fats
+        (r"олив|маслин|olive", "🫒"),
+        (r"олія|подсолнеч|соняшник|растительн|кукурудзян.*олі|кокосов.*олі|кунжутн.*олі|oil", "🌻"),
+        # Vegetables, Herbs & Mushrooms
         (r"часник|чеснок|garlic", "🧄"),
-        (r"цибул|лук|onion|шалот", "🧅"),
+        (r"цибул|лук|шалот|порей|onion|shallot|leek", "🧅"),
         (r"помідор|томат|черрі|черри|tomato", "🍅"),
         (r"картопл|картошк|potato", "🥔"),
+        (r"батат|sweet potato", "🍠"),
         (r"моркв|морков|carrot", "🥕"),
-        (r"перец.*болгар|солодк.*перец|сладк.*перец|bell pepper|paprika", "🫑"),
-        (r"перец.*чилі|чили|гостр.*перец|остр.*перец|chili|jalapeno", "🌶️"),
-        (r"огір|огур|cucumber", "🥒"),
-        (r"капуст|брокол|броккол|цвітн.*капуст|цветн.*капуст|broccoli|cabbage", "🥦"),
-        (r"гриб|шампіньйон|шампиньон|глив|вешенк|білі гриб|mushroom", "🍄"),
-        (r"лимон|лайм|lemon|lime", "🍋"),
-        (r"апельсин|мандарин|orange", "🍊"),
-        (r"яблук|яблок|apple", "🍎"),
-        (r"банан|banana", "🍌"),
-        (r"полуниц|клубник|ягод|малин|чорниц|черник|вишн|strawberr|berr", "🍓"),
+        (r"болгар.*перец|перец.*болгар|солодк.*перец|сладк.*перец|паприка свіж|bell pepper", "🫑"),
+        (r"чилі|чили|перец.*чилі|гостр.*перец|остр.*перец|халапень|chili|jalapeno|cayenne", "🌶️"),
+        (r"огір|огур|кабачок|кабачк|цукіні|цуккини|cucumber|zucchini", "🥒"),
+        (r"баклажан|eggplant|aubergine", "🍆"),
+        (r"брокол|броккол|цвітн.*капуст|цветн.*капуст|broccoli|cauliflower", "🥦"),
+        (r"капуст|шпинат|рукол|айсберг|листя салат|листья салат|пекінськ|салатн|латук|щавель|cabbage|spinach|lettuce|arugula|kale", "🥬"),
+        (r"зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|м'ят|мят|розмарин|тим'ян|чебрец|herb|parsley|dill|basil|cilantro|mint", "🌿"),
+        (r"гриб|шампіньйон|шампиньон|печериц|глив|вешенк|білі гриб|лисичк|mushroom", "🍄"),
+        (r"кукурудз|кукуруз|corn", "🌽"),
         (r"авокадо|avocado", "🥑"),
-        (r"зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|шпинат|рукол|салат|herb|parsley|basil|spinach", "🌿"),
-        (r"рис|гречк|вівсян|овсян|круп|кіноа|киноа|rice|oat|quinoa|buckwheat", "🍚"),
-        (r"паста|макарон|спагет|локшин|лапш|pasta|spaghetti|noodle", "🍝"),
-        (r"хліб|хлеб|батон|багет|тост|лаваш|булк|bread|toast|baguette", "🍞"),
-        (r"борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|flour|yeast", "🌾"),
-        (r"цукор|сахар|мед|мёд|сироп|sugar|honey|syrup", "🍯"),
-        (r"шоколад|какао|chocolate|cocoa", "🍫"),
-        (r"горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|насін|семеч|кунжут|nut|almond|walnut|sesame", "🥜"),
-        (r"соєв|соев|соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|sauce|soy|mustard|vinegar", "🥫"),
-        (r"сіль|соль|перець|перец|спец|паприк|карі|карри|орігано|орегано|тим'ян|тимьян|розмарин|salt|pepper|spice", "🧂"),
-        (r"вод|бульйон|бульон|water|broth|stock", "💧"),
-        (r"вино|wine", "🍷"),
-        (r"кава|кофе|coffee", "☕"),
+        (r"квасол|фасол|нут|сочевиц|чечевиц|боб|bean|chickpea|lentil", "🫘"),
+        (r"горох|горош|стручков|pea|edamame", "🫛"),
+        (r"імбир|имбирь|ginger", "🫚"),
+        (r"буряк|свекл|редис|редьк|ріп|реп|beet|radish", "🥗"),
+        # Fruits & Berries
+        (r"лимон|лайм|цедр|lemon|lime", "🍋"),
+        (r"апельсин|мандарин|грейпфрут|orange|mandarin|tangerine", "🍊"),
+        (r"яблук|яблок|apple", "🍎"),
+        (r"груш|pear", "🍐"),
+        (r"персик|абрикос|нектарин|слив|peach|apricot|plum", "🍑"),
+        (r"вишн|черешн|cherry", "🍒"),
+        (r"полуниц|клубник|малин|strawberr|raspberr", "🍓"),
+        (r"чорниц|черник|лохин|голубик|ожин|ежевик|смородин|журавлин|клюкв|blueberr|blackberr|cranberr", "🫐"),
+        (r"виноград|родзинк|изюм|grape|raisin", "🍇"),
+        (r"банан|banana", "🍌"),
+        (r"ананас|pineapple", "🍍"),
+        (r"манго|mango", "🥭"),
+        (r"кокос|coconut", "🥥"),
+        (r"ківі|киви|kiwi", "🥝"),
+        (r"кавун|арбуз|watermelon", "🍉"),
+        (r"дин|melon", "🍈"),
+        # Grains, Pasta & Bakery
+        (r"рис|гречк|вівсян|овсян|пластівц|хлопь|кіноа|киноа|булгур|кускус|пшон|манк|круп|rice|oat|quinoa|buckwheat|bulgur|couscous", "🍚"),
+        (r"паста|макарон|спагет|локшин|лапш|фетучін|пенне|тальятел|удон|рамен|pasta|spaghetti|noodle|macaroni", "🍝"),
+        (r"лаваш|піта|пита|тортиль|тако|корж|flatbread|pita|tortilla", "🫓"),
+        (r"круасан|листков.*тіст|слоен.*тест|croissant|puff pastry", "🥐"),
+        (r"млинц|блин|олад|pancake", "🥞"),
+        (r"хліб|хлеб|батон|багет|тост|булк|чіабат|bread|toast|baguette|bun", "🍞"),
+        (r"борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|сухар|тіст|тест|flour|starch|yeast|baking powder", "🌾"),
+        # Sweets, Nuts & Seeds
+        (r"мед|мёд|сироп|кленов|honey|syrup", "🍯"),
+        (r"цукор|сахар|пудр|ваніл|ванил|маршмел|sugar|vanilla", "🍬"),
+        (r"шоколад|какао|нутел|chocolate|cocoa", "🍫"),
+        (r"горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|кеш'ю|кешью|фісташ|пекан|кунжут|насін|семеч|льон|чіа|чиа|nut|almond|walnut|peanut|cashew|sesame|chia", "🥜"),
+        # Sauces, Condiments & Spices
+        (r"соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|томатн.*паст|песто|соєв|соев|ворчестер|аджик|хрін|хрен|sauce|ketchup|mayo|mustard|vinegar|pesto|soy", "🥫"),
+        (r"сіль|соль|перець|перец|спец|приправ|паприк|карі|карри|куркум|коріандр|зіра|кумин|мускат|кориц|гвоздик|лавровий|орігано|орегано|прованськ|хмелі|salt|pepper|spice|paprika|curry|turmeric|cinnamon|oregano", "🧂"),
+        # Liquids & Drinks
+        (r"бульйон|бульон|broth|stock", "🥣"),
+        (r"вод|water", "💧"),
+        (r"вино|коньяк|ром|лікер|ликер|wine|rum|brandy", "🍷"),
+        (r"пиво|beer", "🍺"),
+        (r"кава|кофе|еспресо|coffee|espresso", "☕"),
+        (r"чай|матча|tea|matcha", "🍵"),
+        (r"сік|сок|фреш|juice", "🧃"),
     ]
     for pat, emo in rules:
         if re.search(pat, low):
             return f"{emo} {clean}"
-    return f"🥗 {clean}"
+    return f"🍽️ {clean}"
 
+
+def categorize_ingredient(name: str, lang: str = "uk") -> Tuple[str, str]:
+    low = str(name or "").lower().strip()
+    cat_titles = {
+        "veg": {"uk": "🥬 Овочі, зелень та гриби", "ru": "🥬 Овощи, зелень и грибы", "en": "🥬 Vegetables, Herbs & Mushrooms"},
+        "fruit": {"uk": "🍎 Фрукти, ягоди та горіхи", "ru": "🍎 Фрукты, ягоды и орехи", "en": "🍎 Fruits, Berries & Nuts"},
+        "meat": {"uk": "🥩 М'ясо, птиця та риба", "ru": "🥩 Мясо, птица и рыба", "en": "🥩 Meat, Poultry & Fish"},
+        "dairy": {"uk": "🥛 Молочні продукти та яйця", "ru": "🥛 Молочные продукты и яйца", "en": "🥛 Dairy & Eggs"},
+        "pantry": {"uk": "🌾 Бакалія, крупи та випічка", "ru": "🌾 Бакалея, крупы и выпечка", "en": "🌾 Pantry, Grains & Bakery"},
+        "spices": {"uk": "🧂 Соуси, олії та спеції", "ru": "🧂 Соусы, масла и специи", "en": "🧂 Sauces, Oils & Spices"},
+        "other": {"uk": "🧃 Напої та інше", "ru": "🧃 Напитки и другое", "en": "🧃 Drinks & Other"},
+    }
+    if re.search(r"болгар.*перец|перец.*болгар|солодк.*перец|сладк.*перец|перец.*чилі|чили|гостр.*перец|остр.*перец|огір|огур|помідор|томат|черрі|черри|картопл|картошк|батат|моркв|морков|цибул|лук|часник|чеснок|капуст|брокол|броккол|баклажан|кабачок|кабачк|цукіні|цуккини|буряк|свекл|редис|зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|шпинат|рукол|салат|гриб|шампіньйон|шампиньон|печериц|глив|кукурудз|кукуруз|авокадо|імбир|имбирь|горох|квасол|фасол|tomato|potato|carrot|onion|garlic|cucumber|pepper|broccoli|cabbage|mushroom|spinach|herb|parsley|dill|avocado|corn|ginger|eggplant|zucchini|beet", low):
+        if not re.search(r"томатн.*паст|кетчуп|соус|олі|масл|сушен|мелен|молотий|молотый|горошком|паприк", low):
+            key = "veg"
+            return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
+    if re.search(r"яйц|яєц|яїц|жовт|желт|молок|вершк|сливк|сметан|йогурт|кефір|кефир|ряжанк|сир|сыр|пармезан|моцарел|чеддер|фета|бринз|сулугуні|рікот|маскарпоне|творог|масло вершк|вершков.*масл|сливочн.*масл|морозив|egg|milk|cream|yogurt|kefir|cheese|butter|ricotta|feta|mozzarella", low):
+        if not re.search(r"кокосов.*молок|соєв.*молок|мигдал.*молок", low):
+            key = "dairy"
+            return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
+    if re.search(r"куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|яловичин|говядин|телятин|свинин|баранин|кролик|індич|индейк|качк|утк|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|бекон|сало|ковбас|колбас|сосиск|шинка|ветчин|реберц|ребра|риб|рыб|лосос|сьомг|семг|тунец|тунц|форел|скумбр|оселед|хек|кревет|кальмар|міді|миди|устриц|краб|chicken|beef|pork|turkey|duck|meat|bacon|fish|salmon|tuna|shrimp|squid|ham|sausage", low):
+        key = "meat"
+        return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
+    if re.search(r"яблук|яблок|груш|банан|апельсин|мандарин|лимон|лайм|персик|абрикос|слив|вишн|черешн|полуниц|клубник|малин|чорниц|черник|лохин|ожин|виноград|родзинк|изюм|ананас|манго|кокос|ківі|кавун|дин|горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|фундук|кеш'ю|фісташ|кунжут|насін|семеч|apple|pear|banana|orange|lemon|lime|berry|grape|pineapple|mango|coconut|kiwi|nut|almond|walnut|sesame", low):
+        if not re.search(r"олі|масл|оцет|уксус|сік|сок", low):
+            key = "fruit"
+            return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
+    if re.search(r"олія|оливков|олив|подсолнеч|соняшник|масл|соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|томатн.*паст|песто|соєв|соев|сіль|соль|перець|перец|спец|приправ|паприк|карі|карри|куркум|коріандр|зіра|кумин|кориц|орігано|орегано|розмарин|тим'ян|лавровий|oil|olive|sauce|ketchup|mayo|mustard|vinegar|salt|pepper|spice|paprika|curry|oregano|cinnamon", low):
+        key = "spices"
+        return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
+    if re.search(r"борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|цукор|сахар|пудр|мед|мёд|сироп|ваніл|шоколад|какао|рис|гречк|вівсян|овсян|кіноа|булгур|кускус|пшон|манк|круп|паста|макарон|спагет|локшин|лапш|хліб|хлеб|батон|багет|тост|лаваш|піта|тортиль|булк|сухар|тіст|тест|нут|сочевиц|flour|sugar|honey|chocolate|cocoa|rice|oat|pasta|spaghetti|noodle|bread|pita|tortilla|yeast", low):
+        key = "pantry"
+        return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
+    key = "other"
+    return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
 
 def decorate_step_with_emoji_and_bold(step_text: str, for_html: bool = True) -> str:
     clean = str(step_text or "").strip()
@@ -4739,14 +4820,23 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
             return
         city = user["city"]
         ings = recipe.get("ingredients", [])
-        item_blocks = []
+        cat_order = ["veg", "fruit", "meat", "dairy", "pantry", "spices", "other"]
+        grouped: Dict[str, Tuple[str, List[str]]] = {}
         for ing in ings:
             name = ing.get("name", "")
             disp_name = decorate_ingredient_with_emoji(name)
             amount = ing.get("amount", "")
-            links_html = format_ingredient_store_links_html(name, city, lang=lang)
             amt_part = f" — {amount}" if amount else ""
-            item_blocks.append(f"◻️ {html_lib.escape(disp_name)}{html_lib.escape(amt_part)}\n{links_html}")
+            cat_key, cat_title = categorize_ingredient(name, lang=lang)
+            if cat_key not in grouped:
+                grouped[cat_key] = (cat_title, [])
+            grouped[cat_key][1].append(f"◻️ {html_lib.escape(disp_name)}{html_lib.escape(amt_part)}")
+
+        section_blocks = []
+        for ck in cat_order:
+            if ck in grouped and grouped[ck][1]:
+                cat_title, lines_list = grouped[ck]
+                section_blocks.append(f"<b>{html_lib.escape(cat_title)}:</b>\n" + "\n".join(lines_list))
 
         city_stores_data = build_city_stores(city, lang=lang)
         general_links = " · ".join(
@@ -4754,22 +4844,28 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
         )
 
         if lang == "en":
-            header = f"🛍 <b>Shopping List — {recipe['title']} ({recipe['servings']} serv.):</b>\n📍 City: <b>{city}</b>\n\n"
-            footer = f"\n\n🔎 <b>Quick store & map search in {city}:</b>\n• {general_links}"
+            header = f"🛍 <b>Shopping List — {html_lib.escape(recipe['title'])} ({recipe['servings']} serv.):</b>\n📍 City: <b>{html_lib.escape(city)}</b>\n\n"
+            footer = f"\n\n🔎 <b>Where to buy in {html_lib.escape(city)}:</b>\n• {general_links}"
         elif lang == "ru":
-            header = f"🛍 <b>Список покупок — {recipe['title']} ({recipe['servings']} порц.):</b>\n📍 Город: <b>{city}</b>\n\n"
-            footer = f"\n\n🔎 <b>Быстрый поиск магазинов и рынков ({city}):</b>\n• {general_links}"
+            header = f"🛍 <b>Список покупок — {html_lib.escape(recipe['title'])} ({recipe['servings']} порц.):</b>\n📍 Город: <b>{html_lib.escape(city)}</b>\n\n"
+            footer = f"\n\n🔎 <b>Где купить в г. {html_lib.escape(city)}:</b>\n• {general_links}"
         else:
-            header = f"🛍 <b>Список покупок — {recipe['title']} ({recipe['servings']} порц.):</b>\n📍 Місто: <b>{city}</b>\n\n"
-            footer = f"\n\n🔎 <b>Швидкий пошук магазинів і ринків ({city}):</b>\n• {general_links}"
+            header = f"🛍 <b>Список покупок — {html_lib.escape(recipe['title'])} ({recipe['servings']} порц.):</b>\n📍 Місто: <b>{html_lib.escape(city)}</b>\n\n"
+            footer = f"\n\n🔎 <b>Де купити у м. {html_lib.escape(city)}:</b>\n• {general_links}"
+
+        kb_shop = None
+        if WEBAPP_URL:
+            kb_shop = types.InlineKeyboardMarkup()
+            open_txt = {"en": "📱 Interactive Checklist in App", "ru": "📱 Интерактивный чек-лист", "uk": "📱 Інтерактивний чек-лист"}[lang]
+            kb_shop.row(types.InlineKeyboardButton(open_txt, web_app=types.WebAppInfo(url=WEBAPP_URL)))
 
         bot.answer_callback_query(call.id)
         bot.send_message(
             call.message.chat.id,
-            header + "\n".join(item_blocks) + footer,
+            header + "\n\n".join(section_blocks) + footer,
             disable_web_page_preview=True,
+            reply_markup=kb_shop,
         )
-
 
 @bot.callback_query_handler(func=lambda c: c.data in ("edit_name", "edit_city", "cancel_edit"))
 def handle_profile_callbacks(call: types.CallbackQuery) -> None:
@@ -5743,6 +5839,84 @@ MINI_APP_HTML = """<!DOCTYPE html>
       border-color: #c85a32;
       color: #a8431f;
     }
+    .shop-head-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .shop-progress-pill {
+      font-size: 12px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #eef7f0;
+      color: #166534;
+      border: 1px solid #cce7d3;
+    }
+    .shop-tools-row {
+      display: flex;
+      gap: 6px;
+    }
+    .shop-mini-btn {
+      border: 1px solid #dfd7cb;
+      background: #fbf8f3;
+      color: #2b3038;
+      border-radius: 10px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .shop-cat-group {
+      margin-bottom: 12px;
+    }
+    .shop-cat-title {
+      font-size: 13px;
+      font-weight: 800;
+      color: #7c4a2d;
+      margin-bottom: 6px;
+      padding-left: 2px;
+    }
+    .shop-check-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 11px;
+      border-radius: 12px;
+      border: 1px solid #ece4d8;
+      background: #fffdfa;
+      margin-bottom: 6px;
+      cursor: pointer;
+      transition: background 0.14s ease, opacity 0.14s ease;
+      user-select: none;
+    }
+    .shop-check-item.done {
+      background: #f3f7f4;
+      border-color: #d6e7da;
+      opacity: 0.65;
+    }
+    .shop-check-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      color: #1c2026;
+    }
+    .shop-check-item.done .shop-check-name {
+      text-decoration: line-through;
+      color: #5b6370;
+    }
+    .shop-check-amt {
+      font-size: 13px;
+      font-weight: 700;
+      color: #5b6370;
+      white-space: nowrap;
+    }
     .fb-textarea {
       width: 100%;
       padding: 11px 12px;
@@ -5816,9 +5990,20 @@ MINI_APP_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="card hidden" id="active-recipe-shopping-box">
-      <div style="font-weight:700; margin-bottom:6px;"><span id="lbl-where-buy">🛒 Де купити продукти</span> (<span id="stores-city-title">—</span>)</div>
-      <div id="stores-hint" class="muted" style="margin-bottom:8px;"></div>
-      <div id="stores-list" class="row"></div>
+      <div class="shop-head-bar">
+        <div style="font-weight:800; font-size:16px;" id="lbl-shop-checklist-title">🛍 Список покупок</div>
+        <div class="shop-tools-row">
+          <span class="shop-progress-pill" id="shop-progress-pill">0 / 0</span>
+          <button class="shop-mini-btn" onclick="copyShoppingList()" id="btn-shop-copy">📋 Копіювати</button>
+          <button class="shop-mini-btn" onclick="resetShoppingChecks()" id="btn-shop-reset">🔄 Скинути</button>
+        </div>
+      </div>
+      <div id="shop-checklist-container" style="margin-bottom:14px;"></div>
+      <div style="border-top:1px solid #eee6da; padding-top:10px;">
+        <div style="font-weight:700; margin-bottom:6px;"><span id="lbl-where-buy">🛒 Де купити продукти</span> (<span id="stores-city-title">—</span>)</div>
+        <div id="stores-hint" class="muted" style="margin-bottom:8px;"></div>
+        <div id="stores-list" class="row"></div>
+      </div>
     </div>
   </div>
 
@@ -6007,6 +6192,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
         startCooking: "Почати готувати",
         portionsCountLbl: "порцій",
         openSource: "🔗 Джерело",
+        shopTitle: "🛍 Список покупок",
+        shopBought: "Куплено: {done} / {total}",
+        shopCopy: "📋 Копіювати",
+        shopCopied: "✅ Скопійовано!",
+        shopReset: "🔄 Скинути",
         whereBuy: "🛒 Де купити продукти",
         storesHintUa: "Продуктові мережі та ринки на карті вашого міста в Україні:",
         storesHintWorld: "Місто за межами України ({city}) — Google Карти з найближчими супермаркетами та ринками:",
@@ -6080,6 +6270,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
         startCooking: "Start cooking",
         portionsCountLbl: "servings",
         openSource: "🔗 Source",
+        shopTitle: "🛍 Shopping List",
+        shopBought: "Bought: {done} / {total}",
+        shopCopy: "📋 Copy",
+        shopCopied: "✅ Copied!",
+        shopReset: "🔄 Reset",
         whereBuy: "🛒 Where to buy groceries",
         storesHintUa: "Grocery chains and markets on your city map in Ukraine:",
         storesHintWorld: "City outside Ukraine ({city}) — Google Maps with nearby supermarkets and markets:",
@@ -6153,6 +6348,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
         startCooking: "Начать готовить",
         portionsCountLbl: "порций",
         openSource: "🔗 Источник",
+        shopTitle: "🛍 Список покупок",
+        shopBought: "Куплено: {done} / {total}",
+        shopCopy: "📋 Копировать",
+        shopCopied: "✅ Скопировано!",
+        shopReset: "🔄 Сбросить",
         whereBuy: "🛒 Где купить продукты",
         storesHintUa: "Продуктовые сети и рынки на карте вашего города в Украине:",
         storesHintWorld: "Город за пределами Украины ({city}) — Google Карты с ближайшими супермаркетами и рынками:",
@@ -6669,6 +6869,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (nextVal !== displayServings) {
         displayServings = nextVal;
         renderSingleActiveRecipe(activeRecipe);
+      const _sc = document.getElementById('active-recipe-shopping-box');
+      if (_sc && !_sc.classList.contains('hidden')) renderShoppingChecklist();
       }
     }
 
@@ -6679,9 +6881,153 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (btn) btn.textContent = t("addedWeekMenu");
     }
 
+    function getShopCheckedMap(recipeUid) {
+      try {
+        return JSON.parse(localStorage.getItem("yizhlab_shop_" + recipeUid) || "{}") || {};
+      } catch (e) {
+        return {};
+      }
+    }
+
+    function saveShopCheckedMap(recipeUid, mapObj) {
+      try {
+        localStorage.setItem("yizhlab_shop_" + recipeUid, JSON.stringify(mapObj));
+      } catch (e) {}
+    }
+
+    function categorizeIngJs(rawName) {
+      const low = String(rawName || "").toLowerCase().trim();
+      const titles = {
+        veg: { uk: "🥬 Овочі, зелень та гриби", ru: "🥬 Овощи, зелень и грибы", en: "🥬 Vegetables, Herbs & Mushrooms" },
+        fruit: { uk: "🍎 Фрукти, ягоди та горіхи", ru: "🍎 Фрукты, ягоды и орехи", en: "🍎 Fruits, Berries & Nuts" },
+        meat: { uk: "🥩 М'ясо, птиця та риба", ru: "🥩 Мясо, птица и рыба", en: "🥩 Meat, Poultry & Fish" },
+        dairy: { uk: "🥛 Молочні продукти та яйця", ru: "🥛 Молочные продукты и яйца", en: "🥛 Dairy & Eggs" },
+        pantry: { uk: "🌾 Бакалія, крупи та випічка", ru: "🌾 Бакалея, крупы и выпечка", en: "🌾 Pantry, Grains & Bakery" },
+        spices: { uk: "🧂 Соуси, олії та спеції", ru: "🧂 Соусы, масла и специи", en: "🧂 Sauces, Oils & Spices" },
+        other: { uk: "🧃 Напої та інше", ru: "🧃 Напитки и другое", en: "🧃 Drinks & Other" }
+      };
+      const pick = (k) => [k, (titles[k] && titles[k][currentLang]) || titles[k].uk];
+      if (/болгар.*перец|перец.*болгар|солодк.*перец|сладк.*перец|перец.*чилі|чили|гостр.*перец|остр.*перец|огір|огур|помідор|томат|черрі|черри|картопл|картошк|батат|моркв|морков|цибул|лук|часник|чеснок|капуст|брокол|броккол|баклажан|кабачок|кабачк|цукіні|цуккини|буряк|свекл|редис|зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|шпинат|рукол|салат|гриб|шампіньйон|шампиньон|печериц|глив|кукурудз|кукуруз|авокадо|імбир|имбирь|горох|квасол|фасол|tomato|potato|carrot|onion|garlic|cucumber|pepper|broccoli|cabbage|mushroom|spinach|herb|parsley|dill|avocado|corn|ginger|eggplant|zucchini|beet/.test(low)
+          && !/томатн.*паст|кетчуп|соус|олі|масл|сушен|мелен|молотий|молотый|горошком|паприк/.test(low)) {
+        return pick("veg");
+      }
+      if (/яйц|яєц|яїц|жовт|желт|молок|вершк|сливк|сметан|йогурт|кефір|кефир|ряжанк|сир|сыр|пармезан|моцарел|чеддер|фета|бринз|сулугуні|рікот|маскарпоне|творог|масло вершк|вершков.*масл|сливочн.*масл|морозив|egg|milk|cream|yogurt|kefir|cheese|butter|ricotta|feta|mozzarella/.test(low)
+          && !/кокосов.*молок|соєв.*молок|мигдал.*молок/.test(low)) {
+        return pick("dairy");
+      }
+      if (/куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|яловичин|говядин|телятин|свинин|баранин|кролик|індич|индейк|качк|утк|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|бекон|сало|ковбас|колбас|сосиск|шинка|ветчин|реберц|ребра|риб|рыб|лосос|сьомг|семг|тунец|тунц|форел|скумбр|оселед|хек|кревет|кальмар|міді|миди|устриц|краб|chicken|beef|pork|turkey|duck|meat|bacon|fish|salmon|tuna|shrimp|squid|ham|sausage/.test(low)) {
+        return pick("meat");
+      }
+      if (/яблук|яблок|груш|банан|апельсин|мандарин|лимон|лайм|персик|абрикос|слив|вишн|черешн|полуниц|клубник|малин|чорниц|черник|лохин|ожин|виноград|родзинк|изюм|ананас|манго|кокос|ківі|кавун|дин|горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|фундук|кеш'ю|фісташ|кунжут|насін|семеч|apple|pear|banana|orange|lemon|lime|berry|grape|pineapple|mango|coconut|kiwi|nut|almond|walnut|sesame/.test(low)
+          && !/олі|масл|оцет|уксус|сік|сок/.test(low)) {
+        return pick("fruit");
+      }
+      if (/олія|оливков|олив|подсолнеч|соняшник|масл|соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|томатн.*паст|песто|соєв|соев|сіль|соль|перець|перец|спец|приправ|паприк|карі|карри|куркум|коріандр|зіра|кумин|кориц|орігано|орегано|розмарин|тим'ян|лавровий|oil|olive|sauce|ketchup|mayo|mustard|vinegar|salt|pepper|spice|paprika|curry|oregano|cinnamon/.test(low)) {
+        return pick("spices");
+      }
+      if (/борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|цукор|сахар|пудр|мед|мёд|сироп|ваніл|шоколад|какао|рис|гречк|вівсян|овсян|кіноа|булгур|кускус|пшон|манк|круп|паста|макарон|спагет|локшин|лапш|хліб|хлеб|батон|багет|тост|лаваш|піта|тортиль|булк|сухар|тіст|тест|нут|сочевиц|flour|sugar|honey|chocolate|cocoa|rice|oat|pasta|spaghetti|noodle|bread|pita|tortilla|yeast/.test(low)) {
+        return pick("pantry");
+      }
+      return pick("other");
+    }
+
+    function renderShoppingChecklist() {
+      const container = document.getElementById("shop-checklist-container");
+      const pill = document.getElementById("shop-progress-pill");
+      if (!container || !activeRecipe) return;
+      setTxt("lbl-shop-checklist-title", t("shopTitle"));
+      setTxt("btn-shop-copy", t("shopCopy"));
+      setTxt("btn-shop-reset", t("shopReset"));
+
+      const ings = activeRecipe.ingredients || [];
+      const baseServings = Math.max(1, Number(activeRecipe.servings || 2));
+      const displayServings = Math.max(1, Number(activeServingsOverride || baseServings));
+      const ratio = displayServings / baseServings;
+      const checkedMap = getShopCheckedMap(activeRecipe.recipe_uid);
+
+      const catOrder = ["veg", "fruit", "meat", "dairy", "pantry", "spices", "other"];
+      const groups = {};
+      let doneCount = 0;
+
+      ings.forEach((ing, idx) => {
+        const keyId = String(idx);
+        const isDone = Boolean(checkedMap[keyId]);
+        if (isDone) doneCount += 1;
+        const [catKey, catTitle] = categorizeIngJs(ing.name || "");
+        if (!groups[catKey]) groups[catKey] = { title: catTitle, items: [] };
+        groups[catKey].items.push({
+          idx: keyId,
+          done: isDone,
+          dispName: decorateIngJs(ing.name || ""),
+          amt: scaleAmountString(ing.amount || "", ratio)
+        });
+      });
+
+      if (pill) {
+        pill.textContent = t("shopBought").replace("{done}", String(doneCount)).replace("{total}", String(ings.length));
+      }
+
+      container.innerHTML = catOrder
+        .filter(ck => groups[ck] && groups[ck].items.length)
+        .map(ck => {
+          const g = groups[ck];
+          const rows = g.items.map(it => `
+            <div class="shop-check-item ${it.done ? "done" : ""}" onclick="toggleShopCheck('${it.idx}')">
+              <div class="shop-check-left">
+                <span>${it.done ? "✅" : "◻️"}</span>
+                <span class="shop-check-name">${esc(it.dispName)}</span>
+              </div>
+              <span class="shop-check-amt">${esc(it.amt)}</span>
+            </div>
+          `).join("");
+          return `<div class="shop-cat-group"><div class="shop-cat-title">${esc(g.title)}</div>${rows}</div>`;
+        }).join("");
+    }
+
+    function toggleShopCheck(idxKey) {
+      if (!activeRecipe) return;
+      const m = getShopCheckedMap(activeRecipe.recipe_uid);
+      m[idxKey] = !m[idxKey];
+      saveShopCheckedMap(activeRecipe.recipe_uid, m);
+      renderShoppingChecklist();
+    }
+
+    function resetShoppingChecks() {
+      if (!activeRecipe) return;
+      saveShopCheckedMap(activeRecipe.recipe_uid, {});
+      renderShoppingChecklist();
+    }
+
+    async function copyShoppingList() {
+      if (!activeRecipe) return;
+      const ings = activeRecipe.ingredients || [];
+      const baseServings = Math.max(1, Number(activeRecipe.servings || 2));
+      const displayServings = Math.max(1, Number(activeServingsOverride || baseServings));
+      const ratio = displayServings / baseServings;
+      const catOrder = ["veg", "fruit", "meat", "dairy", "pantry", "spices", "other"];
+      const groups = {};
+      ings.forEach(ing => {
+        const [ck, ct] = categorizeIngJs(ing.name || "");
+        if (!groups[ck]) groups[ck] = { title: ct, lines: [] };
+        const amt = scaleAmountString(ing.amount || "", ratio);
+        groups[ck].lines.push(`◻️ ${decorateIngJs(ing.name || "")}${amt ? " — " + amt : ""}`);
+      });
+      const text = `🛍 ${activeRecipe.title} (${displayServings} ${t("portionsCountLbl")})\n\n` +
+        catOrder.filter(ck => groups[ck]).map(ck => `${groups[ck].title}:\n${groups[ck].lines.join("\n")}`).join("\n\n");
+      try {
+        await navigator.clipboard.writeText(text);
+        const btn = document.getElementById("btn-shop-copy");
+        if (btn) {
+          btn.textContent = t("shopCopied");
+          setTimeout(() => { btn.textContent = t("shopCopy"); }, 1600);
+        }
+      } catch (e) {}
+    }
+
     function openShoppingForActiveRecipe() {
       const shopCard = document.getElementById("active-recipe-shopping-box");
       if (!shopCard) return;
+      renderShoppingChecklist();
       shopCard.classList.remove("hidden");
       if (lastStores) renderStores(lastStores);
       shopCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -6739,48 +7085,83 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (/^[\\u{1F300}-\\u{1FAFF}\\u2600-\\u27BF]/u.test(clean)) return clean;
       const low = clean.toLowerCase();
       const rules = [
-        [/куриц|курк|філе куряч|филе кури|chicken|грудк|стегн|бедр|крил|крыл/, "🍗"],
-        [/яловичин|говядин|свинин|м'яс|мяс|фарш|бекон|ковбас|колбас|шинка|ветчин|индейк|індич|beef|pork|meat|bacon/, "🥩"],
-        [/лосос|риб|рыб|тунец|тунц|кревет|кальмар|мид|міді|форел|скумбр|fish|salmon|shrimp|tuna/, "🐟"],
-        [/яйц|яєц|egg|жовт|желт|білок|белок/, "🥚"],
-        [/молок|вершк|сливк|сметан|йогурт|кефір|кефир|milk|cream|yogurt/, "🥛"],
-        [/сир|сыр|пармезан|моцарел|чеддер|фета|творог|cheese|parmesan|mozzarella/, "🧀"],
-        [/масло вершк|сливочн.*масл|butter/, "🧈"],
-        [/олія|масло олив|оливков|растительн|соняшник|подсолнеч|oil|olive/, "🫒"],
+        [/яйц|яєц|яїц|жовт|желт|яєчн.*біл|яичн.*бел|egg/, "🥚"],
+        [/куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|голен|chicken|turkey|індич|индейк|качк|утк|duck/, "🍗"],
+        [/бекон|сало|грудинк|подчерев|bacon|pancetta/, "🥓"],
+        [/реберц|ребра|рульк|шашлик|ribs/, "🍖"],
+        [/яловичин|говядин|телятин|свинин|баранин|кролик|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|желудоч|язик|язык|ковбас|колбас|сосиск|шинка|ветчин|салямі|салями|стейк|beef|pork|lamb|veal|meat|steak|ham|sausage/, "🥩"],
+        [/кревет|раки|лангуст|shrimp|prawn/, "🍤"],
+        [/кальмар|восьминіг|осьминог|squid|octopus/, "🦑"],
+        [/міді|миди|устриц|гребінц|гребеш|mussel|oyster|scallop/, "🦪"],
+        [/краб|crab/, "🦀"],
+        [/лосос|сьомг|семг|риб|рыб|тунец|тунц|форел|скумбр|оселед|сельд|хек|тріск|треск|дорадо|сібас|сибас|судак|філе риб|fish|salmon|tuna|cod|trout/, "🐟"],
+        [/масло вершк|вершков.*масл|сливочн.*масл|топлене масл|гхі|butter|ghee/, "🧈"],
+        [/сир|сыр|пармезан|моцарел|чеддер|фета|бринз|сулугуні|сулугуни|рікот|рикот|маскарпоне|крем-сир|філадельф|творог|cheese|parmesan|mozzarella|feta|ricotta|cottage/, "🧀"],
+        [/морозив|морожен|ice cream/, "🍨"],
+        [/молок|вершк|сливк|сметан|йогурт|кефір|кефир|ряжанк|простокваш|milk|cream|yogurt|kefir/, "🥛"],
+        [/олив|маслин|olive/, "🫒"],
+        [/олія|подсолнеч|соняшник|растительн|кукурудзян.*олі|кокосов.*олі|кунжутн.*олі|oil/, "🌻"],
         [/часник|чеснок|garlic/, "🧄"],
-        [/цибул|лук|onion|шалот/, "🧅"],
+        [/цибул|лук|шалот|порей|onion|shallot|leek/, "🧅"],
         [/помідор|томат|черрі|черри|tomato/, "🍅"],
         [/картопл|картошк|potato/, "🥔"],
+        [/батат|sweet potato/, "🍠"],
         [/моркв|морков|carrot/, "🥕"],
-        [/перец.*болгар|солодк.*перец|сладк.*перец|bell pepper|paprika/, "🫑"],
-        [/перец.*чилі|чили|гостр.*перец|остр.*перец|chili|jalapeno/, "🌶️"],
-        [/огір|огур|cucumber/, "🥒"],
-        [/капуст|брокол|броккол|цвітн.*капуст|цветн.*капуст|broccoli|cabbage/, "🥦"],
-        [/гриб|шампіньйон|шампиньон|глив|вешенк|білі гриб|mushroom/, "🍄"],
-        [/лимон|лайм|lemon|lime/, "🍋"],
-        [/апельсин|мандарин|orange/, "🍊"],
-        [/яблук|яблок|apple/, "🍎"],
-        [/банан|banana/, "🍌"],
-        [/полуниц|клубник|ягод|малин|чорниц|черник|вишн|strawberr|berr/, "🍓"],
+        [/болгар.*перец|перец.*болгар|солодк.*перец|сладк.*перец|паприка свіж|bell pepper/, "🫑"],
+        [/чилі|чили|перец.*чилі|гостр.*перец|остр.*перец|халапень|chili|jalapeno|cayenne/, "🌶️"],
+        [/огір|огур|кабачок|кабачк|цукіні|цуккини|cucumber|zucchini/, "🥒"],
+        [/баклажан|eggplant|aubergine/, "🍆"],
+        [/брокол|броккол|цвітн.*капуст|цветн.*капуст|broccoli|cauliflower/, "🥦"],
+        [/капуст|шпинат|рукол|айсберг|листя салат|листья салат|пекінськ|салатн|латук|щавель|cabbage|spinach|lettuce|arugula|kale/, "🥬"],
+        [/зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|м'ят|мят|розмарин|тим'ян|чебрец|herb|parsley|dill|basil|cilantro|mint/, "🌿"],
+        [/гриб|шампіньйон|шампиньон|печериц|глив|вешенк|білі гриб|лисичк|mushroom/, "🍄"],
+        [/кукурудз|кукуруз|corn/, "🌽"],
         [/авокадо|avocado/, "🥑"],
-        [/зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|шпинат|рукол|салат|herb|parsley|basil|spinach/, "🌿"],
-        [/рис|гречк|вівсян|овсян|круп|кіноа|киноа|rice|oat|quinoa|buckwheat/, "🍚"],
-        [/паста|макарон|спагет|локшин|лапш|pasta|spaghetti|noodle/, "🍝"],
-        [/хліб|хлеб|батон|багет|тост|лаваш|булк|bread|toast|baguette/, "🍞"],
-        [/борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|flour|yeast/, "🌾"],
-        [/цукор|сахар|мед|мёд|сироп|sugar|honey|syrup/, "🍯"],
-        [/шоколад|какао|chocolate|cocoa/, "🍫"],
-        [/горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|насін|семеч|кунжут|nut|almond|walnut|sesame/, "🥜"],
-        [/соєв|соев|соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|sauce|soy|mustard|vinegar/, "🥫"],
-        [/сіль|соль|перець|перец|спец|паприк|карі|карри|орігано|орегано|тим'ян|тимьян|розмарин|salt|pepper|spice/, "🧂"],
-        [/вод|бульйон|бульон|water|broth|stock/, "💧"],
-        [/вино|wine/, "🍷"],
-        [/кава|кофе|coffee/, "☕"]
+        [/квасол|фасол|нут|сочевиц|чечевиц|боб|bean|chickpea|lentil/, "🫘"],
+        [/горох|горош|стручков|pea|edamame/, "🫛"],
+        [/імбир|имбирь|ginger/, "🫚"],
+        [/буряк|свекл|редис|редьк|ріп|реп|beet|radish/, "🥗"],
+        [/лимон|лайм|цедр|lemon|lime/, "🍋"],
+        [/апельсин|мандарин|грейпфрут|orange|mandarin|tangerine/, "🍊"],
+        [/яблук|яблок|apple/, "🍎"],
+        [/груш|pear/, "🍐"],
+        [/персик|абрикос|нектарин|слив|peach|apricot|plum/, "🍑"],
+        [/вишн|черешн|cherry/, "🍒"],
+        [/полуниц|клубник|малин|strawberr|raspberr/, "🍓"],
+        [/чорниц|черник|лохин|голубик|ожин|ежевик|смородин|журавлин|клюкв|blueberr|blackberr|cranberr/, "🫐"],
+        [/виноград|родзинк|изюм|grape|raisin/, "🍇"],
+        [/банан|banana/, "🍌"],
+        [/ананас|pineapple/, "🍍"],
+        [/манго|mango/, "🥭"],
+        [/кокос|coconut/, "🥥"],
+        [/ківі|киви|kiwi/, "🥝"],
+        [/кавун|арбуз|watermelon/, "🍉"],
+        [/дин|melon/, "🍈"],
+        [/рис|гречк|вівсян|овсян|пластівц|хлопь|кіноа|киноа|булгур|кускус|пшон|манк|круп|rice|oat|quinoa|buckwheat|bulgur|couscous/, "🍚"],
+        [/паста|макарон|спагет|локшин|лапш|фетучін|пенне|тальятел|удон|рамен|pasta|spaghetti|noodle|macaroni/, "🍝"],
+        [/лаваш|піта|пита|тортиль|тако|корж|flatbread|pita|tortilla/, "🫓"],
+        [/круасан|листков.*тіст|слоен.*тест|croissant|puff pastry/, "🥐"],
+        [/млинц|блин|олад|pancake/, "🥞"],
+        [/хліб|хлеб|батон|багет|тост|булк|чіабат|bread|toast|baguette|bun/, "🍞"],
+        [/борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|сухар|тіст|тест|flour|starch|yeast|baking powder/, "🌾"],
+        [/мед|мёд|сироп|кленов|honey|syrup/, "🍯"],
+        [/цукор|сахар|пудр|ваніл|ванил|маршмел|sugar|vanilla/, "🍬"],
+        [/шоколад|какао|нутел|chocolate|cocoa/, "🍫"],
+        [/горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|кеш'ю|кешью|фісташ|пекан|кунжут|насін|семеч|льон|чіа|чиа|nut|almond|walnut|peanut|cashew|sesame|chia/, "🥜"],
+        [/соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|томатн.*паст|песто|соєв|соев|ворчестер|аджик|хрін|хрен|sauce|ketchup|mayo|mustard|vinegar|pesto|soy/, "🥫"],
+        [/сіль|соль|перець|перец|спец|приправ|паприк|карі|карри|куркум|коріандр|зіра|кумин|мускат|кориц|гвоздик|лавровий|орігано|орегано|прованськ|хмелі|salt|pepper|spice|paprika|curry|turmeric|cinnamon|oregano/, "🧂"],
+        [/бульйон|бульон|broth|stock/, "🥣"],
+        [/вод|water/, "💧"],
+        [/вино|коньяк|ром|лікер|ликер|wine|rum|brandy/, "🍷"],
+        [/пиво|beer/, "🍺"],
+        [/кава|кофе|еспресо|coffee|espresso/, "☕"],
+        [/чай|матча|tea|matcha/, "🍵"],
+        [/сік|сок|фреш|juice/, "🧃"]
       ];
       for (const [pat, emo] of rules) {
         if (pat.test(low)) return `${emo} ${clean}`;
       }
-      return `🥗 ${clean}`;
+      return `🍽️ ${clean}`;
     }
 
     function formatStepHtmlJs(rawStep) {

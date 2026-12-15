@@ -1252,16 +1252,20 @@ def _get_proxy_dict() -> Optional[Dict[str, str]]:
 
 
 def _fetch_via_ytdlp(target_url: str) -> List[str]:
-    """Опціональний витяг метаданих і опису через yt-dlp (якщо встановлено в requirements.txt)."""
+    """Опціональний витяг метаданих і опису через yt-dlp з жорстким таймаутом без ретраїв."""
     out: List[str] = []
     try:
         import yt_dlp  # type: ignore
         ydl_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
+            "no_color": True,
             "skip_download": True,
             "extract_flat": False,
-            "socket_timeout": 5,
+            "socket_timeout": 3,
+            "retries": 0,
+            "extractor_retries": 0,
+            "fragment_retries": 0,
         }
         if PROXY_URL:
             ydl_opts["proxy"] = PROXY_URL
@@ -1333,13 +1337,16 @@ def _fetch_via_supadata(target_url: str) -> List[str]:
 
     if is_media:
         # 1. Метадані (заголовок + повний опис посту/Reels/відео)
+        meta_st = "err"
+        tr_st = "skip"
         try:
             rm = _get_http_session().get(
                 "https://api.supadata.ai/v1/metadata",
                 params={"url": clean_u},
                 headers=headers,
-                timeout=(2.0, 4.5),
+                timeout=(2.0, 4.0),
             )
+            meta_st = str(rm.status_code)
             if rm.ok:
                 jm = rm.json() or {}
                 m_title = str(jm.get("title") or "").strip()
@@ -1353,8 +1360,8 @@ def _fetch_via_supadata(target_url: str) -> List[str]:
                     out.append(f"Supadata title: {m_title[:400]}")
                 if m_desc and not _is_login_or_block_text(m_desc):
                     out.append(f"Supadata description: {m_desc[:3500]}")
-        except Exception:
-            pass
+        except Exception as exc_m:
+            meta_st = type(exc_m).__name__
 
         # 2. Якщо опису немає або він короткий — дістаємо транскрипт/озвучку з самого відео
         is_text_post = any(seg in clean_u.lower() for seg in ("/share/p/", "/posts/", "/photos/", "/photo"))
@@ -1365,26 +1372,23 @@ def _fetch_via_supadata(target_url: str) -> List[str]:
                     "https://api.supadata.ai/v1/transcript",
                     params={"url": clean_u, "text": "true", "mode": "auto"},
                     headers=headers,
-                    timeout=(2.5, 9.0),
+                    timeout=(2.0, 5.5),
                 )
+                tr_st = str(rt.status_code)
                 if rt.ok:
                     jt = rt.json() or {}
                     if jt.get("jobId") and not jt.get("content"):
                         job_id = str(jt["jobId"])
-                        for _ in range(2):
-                            time.sleep(1.5)
-                            rj = _get_http_session().get(
-                                f"https://api.supadata.ai/v1/transcript/{job_id}",
-                                headers=headers,
-                                timeout=(2.0, 4.0),
-                            )
-                            if rj.ok:
-                                jj = rj.json() or {}
-                                if jj.get("status") == "completed" and jj.get("content"):
-                                    jt = jj
-                                    break
-                                if jj.get("status") == "failed":
-                                    break
+                        time.sleep(1.2)
+                        rj = _get_http_session().get(
+                            f"https://api.supadata.ai/v1/transcript/{job_id}",
+                            headers=headers,
+                            timeout=(1.5, 3.0),
+                        )
+                        if rj.ok:
+                            jj = rj.json() or {}
+                            if jj.get("status") == "completed" and jj.get("content"):
+                                jt = jj
                     tr_content = jt.get("content")
                     if isinstance(tr_content, list):
                         tr_text = " ".join(str(seg.get("text") or "") for seg in tr_content if isinstance(seg, dict))
@@ -1393,8 +1397,9 @@ def _fetch_via_supadata(target_url: str) -> List[str]:
                     tr_text = re.sub(r"\s+", " ", tr_text).strip()
                     if tr_text and len(tr_text) > 20:
                         out.append(f"Video transcript: {tr_text[:3500]}")
-            except Exception:
-                pass
+            except Exception as exc_t:
+                tr_st = type(exc_t).__name__
+        print(f"[SUPADATA] host={host} meta={meta_st} tr={tr_st} items={len(out)}")
         return out
 
     # Для звичайних сайтів / блогів
@@ -2450,7 +2455,9 @@ def generate_recipe_structured(
         if cached_rec:
             return cached_rec
 
+    t_ext0 = time.monotonic()
     url_context = fetch_url_recipe_context(source_url) if source_url else ""
+    t_ctx_done = time.monotonic()
     if source_url:
         real_chars = sum(
             len(ln) for ln in url_context.splitlines()
@@ -2466,12 +2473,31 @@ def generate_recipe_structured(
                     progress_cb("extract")
                 except Exception:
                     pass
-            for pro_fn in (_fetch_via_apify, _fetch_via_supadata, _fetch_via_ytdlp):
-                extra_items = pro_fn(source_url)
-                if extra_items:
-                    url_context = (url_context + "\n" + "\n".join(extra_items)).strip()
-                    if any(x.startswith("Video transcript:") or len(x) > 160 for x in extra_items):
-                        break
+            pro_fns = []
+            if APIFY_TOKEN:
+                pro_fns.append(_fetch_via_apify)
+            if SUPADATA_API_KEY:
+                pro_fns.append(_fetch_via_supadata)
+            pro_fns.append(_fetch_via_ytdlp)
+            pro_pool = ThreadPoolExecutor(max_workers=len(pro_fns))
+            try:
+                pro_futs = [pro_pool.submit(fn, source_url) for fn in pro_fns]
+                try:
+                    for fut in as_completed(pro_futs, timeout=11.0):
+                        try:
+                            extra_items = fut.result() or []
+                        except Exception:
+                            extra_items = []
+                        if extra_items:
+                            url_context = (url_context + "\n" + "\n".join(extra_items)).strip()
+                            if any(x.startswith("Video transcript:") or len(x) > 160 for x in extra_items):
+                                break
+                except Exception:
+                    pass
+            finally:
+                pro_pool.shutdown(wait=False, cancel_futures=True)
+        t_pro_done = time.monotonic()
+        print(f"[EXTRACT] url={source_url[:70]} t_ctx={t_ctx_done - t_ext0:.2f}s t_pro={t_pro_done - t_ctx_done:.2f}s real_chars={real_chars}")
     if source_url:
         content_lines = [
             ln for ln in url_context.splitlines()

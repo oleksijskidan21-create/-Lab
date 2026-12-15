@@ -5848,6 +5848,14 @@ MINI_APP_HTML = """<!DOCTYPE html>
       border-color: #c85a32;
       color: #a8431f;
     }
+    .ing-emo-img {
+      width: 20px;
+      height: 20px;
+      object-fit: contain;
+      vertical-align: -4px;
+      margin-right: 5px;
+      display: inline-block;
+    }
     .shop-head-bar {
       display: flex;
       justify-content: space-between;
@@ -6940,6 +6948,43 @@ MINI_APP_HTML = """<!DOCTYPE html>
       return pick("other");
     }
 
+    let CUSTOM_EMOJI_MAP = {};
+
+    function emojiToHexKeyJs(emo) {
+      const clean = String(emo || "").replace(/\uFE0F/g, "").trim();
+      if (!clean) return "";
+      return Array.from(clean).map(ch => ch.codePointAt(0).toString(16)).join("-");
+    }
+
+    function renderIngHtmlJs(rawName, aiEmoji = "") {
+      const decorated = decorateIngJs(rawName, aiEmoji);
+      const sp = decorated.indexOf(" ");
+      if (sp <= 0) return esc(decorated);
+      const emo = decorated.slice(0, sp).trim();
+      const rest = decorated.slice(sp + 1);
+      const hexKey = emojiToHexKeyJs(emo);
+      const iconUrl = hexKey ? CUSTOM_EMOJI_MAP[hexKey] : "";
+      if (iconUrl) {
+        return `<img class="ing-emo-img" src="${esc(iconUrl)}" alt="${esc(emo)}" loading="lazy" onerror="this.replaceWith(document.createTextNode(this.alt + ' '))" />${esc(rest)}`;
+      }
+      return esc(decorated);
+    }
+
+    async function loadCustomEmojiPack() {
+      try {
+        const res = await fetch("/api/emoji_pack");
+        const data = await res.json();
+        if (data && data.ok && data.map) {
+          CUSTOM_EMOJI_MAP = data.map;
+          if (activeRecipe) {
+            renderSingleActiveRecipe(activeRecipe);
+            const sc = document.getElementById("active-recipe-shopping-box");
+            if (sc && !sc.classList.contains("hidden")) renderShoppingChecklist();
+          }
+        }
+      } catch (e) {}
+    }
+
     function renderShoppingChecklist() {
       const container = document.getElementById("shop-checklist-container");
       const pill = document.getElementById("shop-progress-pill");
@@ -6950,8 +6995,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
       const ings = activeRecipe.ingredients || [];
       const baseServings = Math.max(1, Number(activeRecipe.servings || 2));
-      const displayServings = Math.max(1, Number(activeServingsOverride || baseServings));
-      const ratio = displayServings / baseServings;
+      const servCount = Math.max(1, Number(displayServings || baseServings));
+      const ratio = servCount / baseServings;
       const checkedMap = getShopCheckedMap(activeRecipe.recipe_uid);
 
       const catOrder = ["veg", "fruit", "meat", "dairy", "pantry", "spices", "other"];
@@ -6967,7 +7012,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         groups[catKey].items.push({
           idx: keyId,
           done: isDone,
-          dispName: decorateIngJs(ing.name || "", ing.emoji || ""),
+          dispHtml: renderIngHtmlJs(ing.name || "", ing.emoji || ""),
           amt: scaleAmountString(ing.amount || "", ratio)
         });
       });
@@ -6984,7 +7029,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
             <div class="shop-check-item ${it.done ? "done" : ""}" onclick="toggleShopCheck('${it.idx}')">
               <div class="shop-check-left">
                 <span>${it.done ? "✅" : "◻️"}</span>
-                <span class="shop-check-name">${esc(it.dispName)}</span>
+                <span class="shop-check-name">${it.dispHtml}</span>
               </div>
               <span class="shop-check-amt">${esc(it.amt)}</span>
             </div>
@@ -7011,8 +7056,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (!activeRecipe) return;
       const ings = activeRecipe.ingredients || [];
       const baseServings = Math.max(1, Number(activeRecipe.servings || 2));
-      const displayServings = Math.max(1, Number(activeServingsOverride || baseServings));
-      const ratio = displayServings / baseServings;
+      const servCount = Math.max(1, Number(displayServings || baseServings));
+      const ratio = servCount / baseServings;
       const catOrder = ["veg", "fruit", "meat", "dairy", "pantry", "spices", "other"];
       const groups = {};
       ings.forEach(ing => {
@@ -7022,7 +7067,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         groups[ck].lines.push(`◻️ ${decorateIngJs(ing.name || "", ing.emoji || "")}${amt ? " — " + amt : ""}`);
       });
       const nl = String.fromCharCode(10);
-      const text = `🛍 ${activeRecipe.title} (${displayServings} ${t("portionsCountLbl")})` + nl + nl +
+      const text = `🛍 ${activeRecipe.title} (${servCount} ${t("portionsCountLbl")})` + nl + nl +
         catOrder.filter(ck => groups[ck]).map(ck => `${groups[ck].title}:` + nl + groups[ck].lines.join(nl)).join(nl + nl);
       try {
         await navigator.clipboard.writeText(text);
@@ -7040,7 +7085,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       renderShoppingChecklist();
       shopCard.classList.remove("hidden");
       if (lastStores) renderStores(lastStores);
-      shopCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      shopCard.scrollIntoView({ behavior: "smooth", block: "start" });
     }
 
     function scrollToStepsSection() {
@@ -7254,7 +7299,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const ings = rec.ingredients || [];
       const ingRowsHtml = ings.map(i => `
         <div class="ing-row-item">
-          <span>${esc(decorateIngJs(i.name, i.emoji || ""))}</span>
+          <span>${renderIngHtmlJs(i.name, i.emoji || "")}</span>
           <span class="ing-amt-val">${esc(scaleAmountString(i.amount || "", ratio))}</span>
         </div>
       `).join("");
@@ -8285,6 +8330,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       refreshAccount();
     });
 
+    loadCustomEmojiPack();
     refreshAccount();
     setTimeout(refreshAccount, 600);
   </script>
@@ -8362,6 +8408,92 @@ def get_active_recipe_for_user(telegram_id: int) -> Optional[Dict[str, Any]]:
         if matched:
             return matched
     return all_recs[0]
+
+
+_CUSTOM_EMOJI_PACK_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
+_CUSTOM_EMOJI_BYTES_CACHE: Dict[str, Tuple[bytes, str]] = {}
+_CUSTOM_EMOJI_LOCK = threading.Lock()
+
+
+def _emoji_to_hex_key(emo: str) -> str:
+    clean = str(emo or "").replace("\ufe0f", "").strip()
+    if not clean:
+        return ""
+    return "-".join(f"{ord(ch):x}" for ch in clean)
+
+
+def get_nutrition_emoji_pack_map(pack_name: str = "NutritionFood") -> Dict[str, str]:
+    now = time.time()
+    with _CUSTOM_EMOJI_LOCK:
+        cached_map = _CUSTOM_EMOJI_PACK_CACHE.get("map") or {}
+        if cached_map and (now - float(_CUSTOM_EMOJI_PACK_CACHE.get("ts") or 0.0)) < 86400:
+            return cached_map
+    try:
+        ss = bot.get_sticker_set(pack_name)
+        new_map: Dict[str, str] = {}
+        for st in (getattr(ss, "stickers", None) or []):
+            emo = (getattr(st, "emoji", None) or "").strip()
+            if not emo:
+                continue
+            hk = _emoji_to_hex_key(emo)
+            if not hk or hk in new_map:
+                continue
+            is_anim = bool(getattr(st, "is_animated", False))
+            is_vid = bool(getattr(st, "is_video", False))
+            fid = None
+            if not is_anim and not is_vid:
+                fid = getattr(st, "file_id", None)
+            else:
+                thumb = getattr(st, "thumbnail", None) or getattr(st, "thumb", None)
+                if thumb:
+                    fid = getattr(thumb, "file_id", None)
+            if fid:
+                new_map[hk] = str(fid)
+        with _CUSTOM_EMOJI_LOCK:
+            _CUSTOM_EMOJI_PACK_CACHE["ts"] = time.time()
+            _CUSTOM_EMOJI_PACK_CACHE["map"] = new_map
+        return new_map
+    except Exception as exc:
+        logger.warning("Failed to load sticker set %s: %s", pack_name, exc)
+        return _CUSTOM_EMOJI_PACK_CACHE.get("map") or {}
+
+
+@app.route("/api/emoji_pack", methods=["GET"])
+def api_emoji_pack():
+    pack_map = get_nutrition_emoji_pack_map("NutritionFood")
+    return jsonify({
+        "ok": True,
+        "pack": "NutritionFood",
+        "map": {hk: f"/api/emoji_icon/{hk}" for hk in pack_map},
+    })
+
+
+@app.route("/api/emoji_icon/<hex_key>", methods=["GET"])
+def api_emoji_icon(hex_key: str):
+    if not re.fullmatch(r"[0-9a-f\-]{1,40}", hex_key or ""):
+        return Response(status=404)
+    cached = _CUSTOM_EMOJI_BYTES_CACHE.get(hex_key)
+    if not cached:
+        pack_map = get_nutrition_emoji_pack_map("NutritionFood")
+        fid = pack_map.get(hex_key)
+        if not fid:
+            return Response(status=404)
+        try:
+            finfo = bot.get_file(fid)
+            raw_bytes = bot.download_file(finfo.file_path)
+            fpath = str(getattr(finfo, "file_path", "") or "").lower()
+            if fpath.endswith(".png"):
+                mime = "image/png"
+            elif fpath.endswith(".jpg") or fpath.endswith(".jpeg"):
+                mime = "image/jpeg"
+            else:
+                mime = "image/webp"
+            cached = (raw_bytes, mime)
+            _CUSTOM_EMOJI_BYTES_CACHE[hex_key] = cached
+        except Exception as exc:
+            logger.warning("Failed to download emoji icon %s: %s", hex_key, exc)
+            return Response(status=404)
+    return Response(cached[0], mimetype=cached[1], headers={"Cache-Control": "public, max-age=604800"})
 
 
 @app.route("/api/stores", methods=["GET"])

@@ -5,9 +5,18 @@ import html as html_lib
 import json
 import shutil
 import subprocess
+import contextlib
 import os
 import random
 import re
+import sys
+try:
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(line_buffering=True)
+    if hasattr(sys.stderr, 'reconfigure'):
+        sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
 import sqlite3
 import threading
 import time
@@ -187,15 +196,25 @@ def parse_premium_duration_seconds(spec: str) -> Optional[int]:
 # ==============================================================================
 # База даних (SQLite + повне відновлення старих рецептів і колекцій з legacy)
 # ==============================================================================
-def get_conn() -> sqlite3.Connection:
+@contextlib.contextmanager
+def get_conn():
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA busy_timeout=10000")
+        yield conn
     except Exception:
-        pass
-    return conn
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _get_table_columns(conn: sqlite3.Connection, table_name: str) -> List[str]:
@@ -1775,8 +1794,15 @@ def fetch_url_recipe_context(url: str) -> str:
             pool.shutdown(wait=False, cancel_futures=True)
         return "\n".join(collected)[:9500]
 
-    # 5. Instagram (пости, Reels, каруселі) — обхід через embed/captioned, дзеркала kkinstagram/ddinstagram та microlink
+    # 5. Instagram (пости, Reels, каруселі) — спочатку швидкий Supadata (якщо є ключ), інакше embed/дзеркала
     elif "instagram.com" in host or "instagr.am" in host:
+        if SUPADATA_API_KEY:
+            sup_ig = _fetch_via_supadata(resolved_url)
+            if sup_ig:
+                collected.extend(sup_ig)
+                ig_text_len = sum(len(x) for x in sup_ig if not x.startswith("Author:"))
+                if ig_text_len >= 80:
+                    return "\n".join(collected)[:9500]
         clean_ig_url = resolved_url.split("?", 1)[0].rstrip("/") + "/"
         sc_m = re.search(r"/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", clean_ig_url)
         ig_variants: List[Tuple[str, str, str]] = [
@@ -2478,7 +2504,10 @@ def generate_recipe_structured(
                 pro_fns.append(_fetch_via_apify)
             if SUPADATA_API_KEY:
                 pro_fns.append(_fetch_via_supadata)
-            pro_fns.append(_fetch_via_ytdlp)
+            _src_h = (urlparse(source_url).netloc or "").lower()
+            _skip_ytdlp = SUPADATA_API_KEY and any(sn in _src_h for sn in ("instagram.com", "instagr.am", "facebook.com", "fb.watch", "fb.com", "threads."))
+            if not _skip_ytdlp:
+                pro_fns.append(_fetch_via_ytdlp)
             pro_pool = ThreadPoolExecutor(max_workers=len(pro_fns))
             try:
                 pro_futs = [pro_pool.submit(fn, source_url) for fn in pro_fns]
@@ -5385,10 +5414,6 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         )
         return
 
-    try:
-        bot.send_chat_action(message.chat.id, "typing")
-    except Exception:
-        pass
     fact = get_random_culinary_fact(lang, scope_key=f"u_{user['telegram_id']}")
     fact_block = {
         "en": f"\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
@@ -5422,6 +5447,7 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         stage_texts["init"] + fact_block,
         reply_markup=main_menu_keyboard(lang, user["telegram_id"]),
     )
+    print(f"[TG_WAIT_SENT] uid={user['telegram_id']} msg_id={wait_sent.message_id}")
 
     def _run_recipe_job() -> None:
         t_gen_start = time.monotonic()
@@ -6928,7 +6954,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
     function _extractUidFromTokenStr(tok) {
       if (!tok || !tok.includes(".")) return 0;
       const part = tok.split(".")[0];
-      return /^\d+$/.test(part) ? Number(part) : 0;
+      return /^\\d+$/.test(part) ? Number(part) : 0;
     }
 
     function _savePersistentAuth(uid, userToken, initData) {
@@ -7000,7 +7026,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       try {
         storedToken = (localStorage.getItem("ijlab_user_token") || "").trim();
         const rawStoredUid = (localStorage.getItem("ijlab_tg_uid") || "").trim();
-        if (/^\d+$/.test(rawStoredUid)) storedUid = Number(rawStoredUid);
+        if (/^\\d+$/.test(rawStoredUid)) storedUid = Number(rawStoredUid);
       } catch (e) {}
 
       let uid = 0;
@@ -7015,7 +7041,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         }
       } else if (userToken && _extractUidFromTokenStr(userToken) > 0) {
         uid = _extractUidFromTokenStr(userToken);
-      } else if (queryUid && /^\d+$/.test(queryUid) && Number(queryUid) > 0) {
+      } else if (queryUid && /^\\d+$/.test(queryUid) && Number(queryUid) > 0) {
         uid = Number(queryUid);
       } else if (storedToken && _extractUidFromTokenStr(storedToken) > 0) {
         userToken = storedToken;
@@ -7104,19 +7130,19 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (Number.isNaN(n)) return "0";
       if (decimals === 0) return String(Math.round(n));
       const fixed = n.toFixed(decimals);
-      return fixed.replace(/\.0$/, "");
+      return fixed.replace(/\\.0$/, "");
     }
 
     function scaleAmountString(rawAmt, ratio) {
       const s = String(rawAmt || "").trim();
       if (!s || ratio === 1) return s;
-      return s.replace(/(\d+(?:[.,]\d+)?)/g, (m) => {
+      return s.replace(/(\\d+(?:[.,]\\d+)?)/g, (m) => {
         const num = parseFloat(m.replace(",", "."));
         if (Number.isNaN(num)) return m;
         const scaled = num * ratio;
         const formatted = Math.abs(scaled - Math.round(scaled)) < 0.05
           ? String(Math.round(scaled))
-          : scaled.toFixed(1).replace(/\.0$/, "");
+          : scaled.toFixed(1).replace(/\\.0$/, "");
         return m.includes(",") ? formatted.replace(".", ",") : formatted;
       });
     }
@@ -7473,7 +7499,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         [/розігрій|разогрей|нагрій|нагрей|сковород|обсмаж|обжар|підсмаж|поджар|тушку|туш|fry|sear|saute|pan|skillet/, "🍳"],
         [/варіть|варит|відвар|отвар|закип|кип'ят|кипят|каструл|кастрюл|boil|simmer|pot/, "🍲"],
         [/духовк|запік|запек|випік|выпек|oven|bake|roast/, "♨️"],
-        [/аерогрил|аэрогрил|кошик|корзин|air\s*fryer|basket|прех|прогр/, "🍟"],
+        [/аерогрил|аэрогрил|кошик|корзин|air\\s*fryer|basket|прех|прогр/, "🍟"],
         [/подав|подай|прикрас|украс|виклад|вылож|посип|посып|охолод|охлад|serve|garnish|plate/, "🍽️"]
       ];
       let emo = "👨‍🍳";
@@ -7485,7 +7511,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       }
       const hasLeadEmo = /^[\\u{1F300}-\\u{1FAFF}\\u2600-\\u27BF]/u.test(clean);
       const prefix = hasLeadEmo ? "" : `${emo} `;
-      const m = clean.match(/^([^,:;.!?—–-]{3,42}?)([,:;.!?—–-]\s*|\s+)(.+)$/);
+      const m = clean.match(/^([^,:;.!?—–-]{3,42}?)([,:;.!?—–-]\\s*|\\s+)(.+)$/);
       if (m) {
         return `${prefix}<strong>${esc(m[1].trim())}</strong>${esc(m[2] + m[3])}`;
       }
@@ -7552,10 +7578,10 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
       function cleanAirfryerTextJs(raw) {
         return String(raw || "")
-          .replace(/<br\s*\/?>/gi, " ")
-          .replace(/<\/?(b|strong|i|em|u|span|p|div)[^>]*>/gi, "")
-          .replace(/&lt;\/?(b|strong|i|em|u|span|p|div)[^&]*&gt;/gi, "")
-          .replace(/\s{2,}/g, " ")
+          .replace(/<br\\s*\\/?>/gi, " ")
+          .replace(/<\\/?(b|strong|i|em|u|span|p|div)[^>]*>/gi, "")
+          .replace(/&lt;\\/?(b|strong|i|em|u|span|p|div)[^&]*&gt;/gi, "")
+          .replace(/\\s{2,}/g, " ")
           .trim();
       }
 
@@ -8423,7 +8449,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
     function _extractMinutesList(text) {
       const out = [];
-      const reTime = /(\d+)(?:\s*[–-]\s*(\d+))?\s*(?:хв|мин|min)/gi;
+      const reTime = /(\\d+)(?:\\s*[–-]\\s*(\\d+))?\\s*(?:хв|мин|min)/gi;
       let m;
       while ((m = reTime.exec(String(text || ""))) !== null) {
         const val = parseInt(m[2] || m[1], 10);

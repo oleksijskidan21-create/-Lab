@@ -75,6 +75,7 @@ DEVELOPER_USERNAME = (os.getenv("DEVELOPER_USERNAME") or "ijlab_support").lstrip
 SUPPORT_EMAIL = (os.getenv("SUPPORT_EMAIL") or "support@ijlab.app").strip()
 
 _HTTP_THREAD_LOCAL = threading.local()
+_RECIPE_EXECUTOR = ThreadPoolExecutor(max_workers=12)
 
 
 def _get_http_session() -> requests.Session:
@@ -1547,7 +1548,7 @@ def _extract_mp4_from_html(raw_html: str) -> str:
     return ""
 
 
-def _download_video_bytes(video_url: str, max_bytes: int = 12 * 1024 * 1024) -> Optional[bytes]:
+def _download_video_bytes(video_url: str, max_bytes: int = 8 * 1024 * 1024) -> Optional[bytes]:
     if not video_url:
         return None
     try:
@@ -1555,7 +1556,7 @@ def _download_video_bytes(video_url: str, max_bytes: int = 12 * 1024 * 1024) -> 
             video_url,
             headers={"User-Agent": _BROWSER_UA},
             stream=True,
-            timeout=(2.5, 7.0),
+            timeout=(2.0, 5.0),
         )
         if not r.ok:
             return None
@@ -2437,6 +2438,7 @@ def generate_recipe_structured(
     prompt_text: str,
     lang: str = "uk",
     active_af: Optional[Dict[str, Any]] = None,
+    progress_cb: Optional[Any] = None,
 ) -> Dict[str, Any]:
     if not GEMINI_API_KEY and not GROQ_API_KEY:
         raise RuntimeError("MISSING_GEMINI_API_KEY")
@@ -2459,6 +2461,11 @@ def generate_recipe_structured(
         )
         has_direct_mp4 = "Video MP4 URL:" in url_context
         if real_chars < 180 and not has_direct_mp4:
+            if progress_cb:
+                try:
+                    progress_cb("extract")
+                except Exception:
+                    pass
             for pro_fn in (_fetch_via_apify, _fetch_via_supadata, _fetch_via_ytdlp):
                 extra_items = pro_fn(source_url)
                 if extra_items:
@@ -2525,7 +2532,12 @@ def generate_recipe_structured(
             mp4_match = re.search(r"^Video MP4 URL:\s*(https://\S+)", url_context, flags=re.M)
             mp4_url = mp4_match.group(1).strip() if mp4_match else _extract_direct_video_url_fallback(source_url)
             if mp4_url:
-                v_bytes = _download_video_bytes(mp4_url, max_bytes=12 * 1024 * 1024)
+                if progress_cb:
+                    try:
+                        progress_cb("video")
+                    except Exception:
+                        pass
+                v_bytes = _download_video_bytes(mp4_url, max_bytes=8 * 1024 * 1024)
                 if v_bytes:
                     video_mp4_b64 = base64.b64encode(v_bytes).decode("ascii")
 
@@ -2547,7 +2559,12 @@ def generate_recipe_structured(
             models_to_try.append(fallback_m)
 
     last_error = "Gemini API request failed"
-    ai_deadline = time.monotonic() + 35.0
+    if progress_cb:
+        try:
+            progress_cb("ai")
+        except Exception:
+            pass
+    ai_deadline = time.monotonic() + 26.0
 
     if GEMINI_API_KEY:
         for model_name in models_to_try:
@@ -3080,6 +3097,8 @@ def save_recipe_for_user(telegram_id: int, recipe: Dict[str, Any], is_favorite: 
     if len(RECIPE_CACHE) > 500:
         for old_k in list(RECIPE_CACHE.keys())[:100]:
             RECIPE_CACHE.pop(old_k, None)
+    if len(RECIPE_CACHE) > 200:
+        RECIPE_CACHE.clear()
     RECIPE_CACHE[recipe_uid] = recipe
     with get_conn() as conn:
         conn.execute(
@@ -5339,65 +5358,130 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         )
         return
 
-    fact = get_random_culinary_fact(lang, scope_key=f"u_{user['telegram_id']}")
-    wait_msg = {
-        "en": f"⏳ Generating recipe & macros...\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
-        "ru": f"⏳ Генерирую рецепт и расчёт КБЖУ...\n\n💡 <b>Знаете ли вы?</b>\n<i>{fact}</i>",
-        "uk": f"⏳ Генерую рецепт та розрахунок КБЖВ...\n\n💡 <b>Чи знали ви?</b>\n<i>{fact}</i>",
-    }[lang]
-    wait_sent = bot.send_message(message.chat.id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
-    t_gen_start = time.monotonic()
-
     try:
-        recipe = generate_recipe_structured(text_val, lang=lang, active_af=get_active_airfryer(user["telegram_id"]))
-        recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
-        set_active_recipe_for_user(user["telegram_id"], recipe_uid)
+        bot.send_chat_action(message.chat.id, "typing")
+    except Exception:
+        pass
+    fact = get_random_culinary_fact(lang, scope_key=f"u_{user['telegram_id']}")
+    fact_block = {
+        "en": f"\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
+        "ru": f"\n\n💡 <b>Знаете ли вы?</b>\n<i>{fact}</i>",
+        "uk": f"\n\n💡 <b>Чи знали ви?</b>\n<i>{fact}</i>",
+    }[lang]
+    stage_texts = {
+        "init": {
+            "en": "⏳ Opening link & reading recipe...",
+            "ru": "⏳ Открываю ссылку и читаю рецепт...",
+            "uk": "⏳ Відкриваю посилання та читаю рецепт...",
+        }[lang],
+        "extract": {
+            "en": "🔍 Extracting post text & video transcript...",
+            "ru": "🔍 Извлекаю текст и озвучку видео...",
+            "uk": "🔍 Дістаю текст та озвучку з відео...",
+        }[lang],
+        "video": {
+            "en": "🎬 Watching video to extract ingredients...",
+            "ru": "🎬 Смотрю видео и считываю ингредиенты...",
+            "uk": "🎬 Переглядаю відео, щоб зчитати інгредієнти...",
+        }[lang],
+        "ai": {
+            "en": "🤖 Building recipe & calculating macros...",
+            "ru": "🤖 Формирую рецепт и считаю КБЖУ...",
+            "uk": "🤖 Формую рецепт та рахую КБЖВ...",
+        }[lang],
+    }
+    wait_sent = bot.send_message(
+        message.chat.id,
+        stage_texts["init"] + fact_block,
+        reply_markup=main_menu_keyboard(lang, user["telegram_id"]),
+    )
 
-        msg_body = format_recipe_message_html(recipe, lang)
-        quota_note = format_quota_reminder_html(quota_info, lang, exhausted=False)
-        if quota_note:
-            msg_body += f"\n\n{quota_note}"
-        if len(msg_body) > 4000:
-            msg_body = msg_body[:3990] + "..."
+    def _run_recipe_job() -> None:
+        t_gen_start = time.monotonic()
+        last_edit_ts = [t_gen_start]
+        last_stage = ["init"]
 
-        kb = recipe_actions_keyboard(
-            recipe_uid,
-            recipe.get("source_url", ""),
-            lang,
-            is_premium=user_has_premium(user),
-            is_favorite=False,
-        )
+        def _on_progress(stage_key: str) -> None:
+            if stage_key == last_stage[0] or stage_key not in stage_texts:
+                return
+            now_m = time.monotonic()
+            if (now_m - last_edit_ts[0]) < 1.1:
+                return
+            last_stage[0] = stage_key
+            last_edit_ts[0] = now_m
+            try:
+                bot.edit_message_text(
+                    stage_texts[stage_key] + fact_block,
+                    chat_id=message.chat.id,
+                    message_id=wait_sent.message_id,
+                )
+            except Exception:
+                pass
+
         try:
-            bot.delete_message(message.chat.id, wait_sent.message_id)
-        except Exception:
-            pass
-        print(f"[RECIPE] Generated in {time.monotonic() - t_gen_start:.2f}s for uid={user['telegram_id']}")
-        try:
-            bot.send_message(
-                message.chat.id,
-                msg_body,
-                reply_markup=kb,
-                disable_web_page_preview=True,
+            recipe = generate_recipe_structured(
+                text_val,
+                lang=lang,
+                active_af=get_active_airfryer(user["telegram_id"]),
+                progress_cb=_on_progress,
             )
-        except Exception:
-            plain_body = re.sub(r"<[^>]+>", "", msg_body)
-            bot.send_message(
-                message.chat.id,
-                plain_body[:4000],
-                reply_markup=kb,
-                parse_mode=None,
-                disable_web_page_preview=True,
+            recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
+            set_active_recipe_for_user(user["telegram_id"], recipe_uid)
+
+            msg_body = format_recipe_message_html(recipe, lang)
+            quota_note = format_quota_reminder_html(quota_info, lang, exhausted=False)
+            if quota_note:
+                msg_body += f"\n\n{quota_note}"
+            if len(msg_body) > 4000:
+                msg_body = msg_body[:3990] + "..."
+
+            kb = recipe_actions_keyboard(
+                recipe_uid,
+                recipe.get("source_url", ""),
+                lang,
+                is_premium=user_has_premium(user),
+                is_favorite=False,
             )
-    except Exception as exc:
-        try:
-            bot.delete_message(message.chat.id, wait_sent.message_id)
-        except Exception:
-            pass
-        print(f"[RECIPE_ERR] {time.monotonic() - t_gen_start:.2f}s uid={user['telegram_id']} err={exc}")
-        if not quota_info.get("is_premium"):
-            update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
-        bot.send_message(message.chat.id, format_generation_error(exc, lang), reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
-        return
+            try:
+                bot.delete_message(message.chat.id, wait_sent.message_id)
+            except Exception:
+                pass
+            print(f"[RECIPE] Generated in {time.monotonic() - t_gen_start:.2f}s for uid={user['telegram_id']}")
+            try:
+                bot.send_message(
+                    message.chat.id,
+                    msg_body,
+                    reply_markup=kb,
+                    disable_web_page_preview=True,
+                )
+            except Exception:
+                plain_body = re.sub(r"<[^>]+>", "", msg_body)
+                bot.send_message(
+                    message.chat.id,
+                    plain_body[:4000],
+                    reply_markup=kb,
+                    parse_mode=None,
+                    disable_web_page_preview=True,
+                )
+        except Exception as exc:
+            try:
+                bot.delete_message(message.chat.id, wait_sent.message_id)
+            except Exception:
+                pass
+            print(f"[RECIPE_ERR] {time.monotonic() - t_gen_start:.2f}s uid={user['telegram_id']} err={exc}")
+            if not quota_info.get("is_premium"):
+                update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
+            try:
+                bot.send_message(
+                    message.chat.id,
+                    format_generation_error(exc, lang),
+                    reply_markup=main_menu_keyboard(lang, user["telegram_id"]),
+                )
+            except Exception:
+                pass
+
+    _RECIPE_EXECUTOR.submit(_run_recipe_job)
+    return
 
 
 # ==============================================================================
@@ -8633,6 +8717,8 @@ def api_emoji_icon(hex_key: str):
             else:
                 mime = "image/webp"
             cached = (raw_bytes, mime)
+            if len(_CUSTOM_EMOJI_BYTES_CACHE) > 150:
+                _CUSTOM_EMOJI_BYTES_CACHE.clear()
             _CUSTOM_EMOJI_BYTES_CACHE[hex_key] = cached
         except Exception as exc:
             logger.warning("Failed to download emoji icon %s: %s", hex_key, exc)

@@ -1682,8 +1682,14 @@ def fetch_url_recipe_context(url: str) -> str:
         except Exception:
             pass
 
-    # 2. TikTok (паралельно tikwm API + oEmbed + HTML rehydration JSON)
+    # 2. TikTok (спочатку швидкий Supadata якщо є ключ, далі паралельно tikwm API + oEmbed)
     elif "tiktok.com" in host:
+        if SUPADATA_API_KEY:
+            sup_tk = _fetch_via_supadata(resolved_url)
+            if sup_tk:
+                collected.extend(sup_tk)
+                if sum(len(x) for x in sup_tk if not x.startswith("Author:")) >= 80:
+                    return "\n".join(collected)[:9500]
         def _tk_oembed(target_u: str) -> List[str]:
             out: List[str] = []
             try:
@@ -1736,12 +1742,18 @@ def fetch_url_recipe_context(url: str) -> str:
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-    # 3. Facebook (паралельний mobile/crawler/plugins витяг без зайвого повтору в п.9)
+    # 3. Facebook (спочатку Supadata якщо є ключ, інакше паралельний mobile/crawler/plugins витяг)
     elif "facebook.com" in host or "fb.com" in host or "fb.watch" in host or "fb.me" in host:
+        if SUPADATA_API_KEY:
+            sup_fb = _fetch_via_supadata(resolved_url)
+            if sup_fb:
+                collected.extend(sup_fb)
+                if sum(len(x) for x in sup_fb if not x.startswith("Author:")) >= 80:
+                    return "\n".join(collected)[:9500]
         _fetch_facebook_context(resolved_url, collected)
         return "\n".join(collected)[:9500]
 
-    # 4. Threads (Meta) — миттєвий паралельний витяг (ліміт 3.2 с)
+    # 4. Threads (Meta) — швидкий витяг (обмежений HTML + швидкий таймаут)
     elif "threads.net" in host or "threads.com" in host:
         clean_th_url = resolved_url.split("?", 1)[0].rstrip("/")
         th_variants = [
@@ -1764,7 +1776,7 @@ def fetch_url_recipe_context(url: str) -> str:
                 )
                 if not r_th.ok or not r_th.text:
                     return out
-                raw_th = r_th.text[:250000]
+                raw_th = r_th.text[:120000]
                 for m_clean in _extract_meta_tags_from_html(raw_th):
                     out.append(f"Threads meta: {m_clean}")
                 json_texts = _extract_embedded_text_snippets(raw_th, min_len=25, limit=6)
@@ -2481,6 +2493,11 @@ def generate_recipe_structured(
         if cached_rec:
             return cached_rec
 
+    if source_url and progress_cb:
+        try:
+            progress_cb("extract")
+        except Exception:
+            pass
     t_ext0 = time.monotonic()
     url_context = fetch_url_recipe_context(source_url) if source_url else ""
     t_ctx_done = time.monotonic()
@@ -2494,18 +2511,13 @@ def generate_recipe_structured(
         )
         has_direct_mp4 = "Video MP4 URL:" in url_context
         if real_chars < 180 and not has_direct_mp4:
-            if progress_cb:
-                try:
-                    progress_cb("extract")
-                except Exception:
-                    pass
             pro_fns = []
-            if APIFY_TOKEN:
-                pro_fns.append(_fetch_via_apify)
             if SUPADATA_API_KEY:
                 pro_fns.append(_fetch_via_supadata)
+            elif APIFY_TOKEN:
+                pro_fns.append(_fetch_via_apify)
             _src_h = (urlparse(source_url).netloc or "").lower()
-            _skip_ytdlp = SUPADATA_API_KEY and any(sn in _src_h for sn in ("instagram.com", "instagr.am", "facebook.com", "fb.watch", "fb.com", "threads."))
+            _skip_ytdlp = SUPADATA_API_KEY and any(sn in _src_h for sn in ("instagram.com", "instagr.am", "facebook.com", "fb.watch", "fb.com", "threads.", "tiktok.com"))
             if not _skip_ytdlp:
                 pro_fns.append(_fetch_via_ytdlp)
             pro_pool = ThreadPoolExecutor(max_workers=len(pro_fns))
@@ -5454,22 +5466,31 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         last_edit_ts = [t_gen_start]
         last_stage = ["init"]
 
+        progress_done = [False]
+
         def _on_progress(stage_key: str) -> None:
-            if stage_key == last_stage[0] or stage_key not in stage_texts:
+            if progress_done[0] or stage_key == last_stage[0] or stage_key not in stage_texts:
                 return
             now_m = time.monotonic()
-            if (now_m - last_edit_ts[0]) < 1.1:
+            if (now_m - last_edit_ts[0]) < 0.25:
                 return
             last_stage[0] = stage_key
             last_edit_ts[0] = now_m
-            try:
-                bot.edit_message_text(
-                    stage_texts[stage_key] + fact_block,
-                    chat_id=message.chat.id,
-                    message_id=wait_sent.message_id,
-                )
-            except Exception:
-                pass
+            txt_stage = stage_texts[stage_key] + fact_block
+
+            def _do_edit() -> None:
+                if progress_done[0]:
+                    return
+                try:
+                    bot.edit_message_text(
+                        txt_stage,
+                        chat_id=message.chat.id,
+                        message_id=wait_sent.message_id,
+                    )
+                except Exception:
+                    pass
+
+            threading.Thread(target=_do_edit, daemon=True).start()
 
         try:
             recipe = generate_recipe_structured(
@@ -5495,6 +5516,7 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
                 is_premium=user_has_premium(user),
                 is_favorite=False,
             )
+            progress_done[0] = True
             try:
                 bot.delete_message(message.chat.id, wait_sent.message_id)
             except Exception:
@@ -5517,6 +5539,7 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
                     disable_web_page_preview=True,
                 )
         except Exception as exc:
+            progress_done[0] = True
             try:
                 bot.delete_message(message.chat.id, wait_sent.message_id)
             except Exception:
@@ -9365,6 +9388,10 @@ def api_health():
     return jsonify({"ok": True}), 200
 
 
+_SEEN_UPDATE_LOCK = threading.Lock()
+_SEEN_UPDATE_IDS: Dict[int, float] = {}
+
+
 @app.route(f"/tg_webhook/{_WEBHOOK_SECRET}", methods=["POST"])
 def telegram_webhook_handler():
     raw_json = request.get_data(as_text=True)
@@ -9373,6 +9400,20 @@ def telegram_webhook_handler():
     try:
         upd = types.Update.de_json(raw_json)
         if upd:
+            uid_upd = getattr(upd, "update_id", None)
+            if uid_upd is not None:
+                now_ts = time.monotonic()
+                with _SEEN_UPDATE_LOCK:
+                    if uid_upd in _SEEN_UPDATE_IDS:
+                        return "OK", 200
+                    if len(_SEEN_UPDATE_IDS) > 500:
+                        cutoff = now_ts - 300.0
+                        stale = [k for k, v in _SEEN_UPDATE_IDS.items() if v < cutoff]
+                        for k in stale[:250]:
+                            _SEEN_UPDATE_IDS.pop(k, None)
+                        if len(_SEEN_UPDATE_IDS) > 500:
+                            _SEEN_UPDATE_IDS.clear()
+                    _SEEN_UPDATE_IDS[uid_upd] = now_ts
             threading.Thread(target=bot.process_new_updates, args=([upd],), daemon=True).start()
     except Exception as wh_exc:
         print(f"[WEBHOOK_ERR] {wh_exc}")
@@ -9446,4 +9487,9 @@ if __name__ == "__main__":
     t = threading.Thread(target=run_bot_polling, daemon=True)
     t.start()
     port = int(os.getenv("PORT", "8080"))
-    app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
+    try:
+        from waitress import serve as _waitress_serve  # type: ignore
+        print(f"Serving Flask via Waitress WSGI on 0.0.0.0:{port}")
+        _waitress_serve(app, host="0.0.0.0", port=port, threads=16)
+    except ImportError:
+        app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)

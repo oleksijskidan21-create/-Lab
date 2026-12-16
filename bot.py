@@ -1137,9 +1137,9 @@ def _resolve_short_url(url: str) -> str:
 
 def _extract_meta_tags_from_html(page_html: str) -> List[str]:
     found: List[str] = []
-    title_m = re.search(r"<title[^>]*>(.*?)</title>", page_html, flags=re.I | re.S)
+    title_m = re.search(r"<title[^>]{0,200}>([^<]{1,500})</title>", page_html, flags=re.I)
     if title_m:
-        t_clean = html_lib.unescape(re.sub(r"<[^>]+>", " ", title_m.group(1))).strip()
+        t_clean = html_lib.unescape(title_m.group(1)).strip()
         t_clean = re.sub(r"\s+", " ", t_clean)
         generic_titles = {
             "instagram", "facebook", "threads", "tiktok", "pinterest",
@@ -1148,22 +1148,28 @@ def _extract_meta_tags_from_html(page_html: str) -> List[str]:
         if t_clean and len(t_clean) > 4 and t_clean.lower() not in generic_titles and not _is_login_or_block_text(t_clean):
             found.append(f"Title: {t_clean[:400]}")
 
-    meta_keys = (
-        r"(?:description|og:title|og:description|twitter:title|twitter:description|"
-        r"pinterestapp:description|article:tag|keywords)"
-    )
-    for pat in (
-        rf'<meta[^>]+(?:name|property)=["\']{meta_keys}["\'][^>]+content=["\'](.*?)["\']',
-        rf'<meta[^>]+content=["\'](.*?)["\'][^>]+(?:name|property)=["\']{meta_keys}["\']',
-    ):
-        for m in re.findall(pat, page_html, flags=re.I | re.S):
-            m_clean = re.sub(r"\s+", " ", html_lib.unescape(m)).strip()
-            if not m_clean or len(m_clean) < 10 or _is_login_or_block_text(m_clean):
-                continue
-            if m_clean.lower() in ("facebook", "instagram", "threads", "tiktok", "pinterest", "youtube"):
-                continue
-            if m_clean not in found:
-                found.append(m_clean[:2500])
+    wanted_keys = {
+        "description", "og:title", "og:description", "twitter:title",
+        "twitter:description", "pinterestapp:description", "article:tag", "keywords",
+    }
+    for tag in re.findall(r"<meta\b[^>]{1,3000}>", page_html, flags=re.I):
+        k_m = re.search(r'(?:name|property)\s*=\s*(?:"([^"]{1,100})"|\'([^\']{1,100})\')', tag, flags=re.I)
+        if not k_m:
+            continue
+        k_val = (k_m.group(1) or k_m.group(2) or "").strip().lower()
+        if k_val not in wanted_keys:
+            continue
+        c_m = re.search(r'content\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', tag, flags=re.I | re.S)
+        if not c_m:
+            continue
+        raw_c = c_m.group(1) if c_m.group(1) is not None else (c_m.group(2) or "")
+        m_clean = re.sub(r"\s+", " ", html_lib.unescape(raw_c)).strip()
+        if not m_clean or len(m_clean) < 10 or _is_login_or_block_text(m_clean):
+            continue
+        if m_clean.lower() in ("facebook", "instagram", "threads", "tiktok", "pinterest", "youtube"):
+            continue
+        if m_clean not in found:
+            found.append(m_clean[:2500])
     return found
 
 
@@ -1207,10 +1213,38 @@ def _extract_embedded_text_snippets(raw_html: str, min_len: int = 25, limit: int
 
 
 def _extract_visible_text(page_html: str, max_chars: int = 4000) -> str:
-    cleaned = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", page_html, flags=re.I | re.S)
-    cleaned = html_lib.unescape(re.sub(r"<[^>]+>", " ", cleaned))
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned[:max_chars]
+    from html.parser import HTMLParser
+
+    class _TextExtractor(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.skip_depth = 0
+            self.parts: List[str] = []
+            self.total_len = 0
+
+        def handle_starttag(self, tag: str, attrs: Any) -> None:
+            if tag.lower() in ("script", "style", "noscript", "svg"):
+                self.skip_depth += 1
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag.lower() in ("script", "style", "noscript", "svg") and self.skip_depth > 0:
+                self.skip_depth -= 1
+
+        def handle_data(self, data: str) -> None:
+            if self.skip_depth == 0 and self.total_len < max_chars * 2:
+                s = data.strip()
+                if s:
+                    self.parts.append(s)
+                    self.total_len += len(s) + 1
+
+    try:
+        parser = _TextExtractor()
+        parser.feed(page_html[:150000])
+        cleaned = re.sub(r"\s+", " ", " ".join(parser.parts)).strip()
+        return cleaned[:max_chars]
+    except Exception:
+        cleaned = html_lib.unescape(re.sub(r"<[^>]{1,500}>", " ", page_html[:80000]))
+        return re.sub(r"\s+", " ", cleaned).strip()[:max_chars]
 
 
 def _resolve_facebook_share_url(url: str) -> str:
@@ -1753,16 +1787,27 @@ def fetch_url_recipe_context(url: str) -> str:
         _fetch_facebook_context(resolved_url, collected)
         return "\n".join(collected)[:9500]
 
-    # 4. Threads (Meta) — швидкий витяг (обмежений HTML + швидкий таймаут)
+    # 4. Threads (Meta) — паралельний витяг через TelegramBot/crawler UA + microlink + jina + відео MP4
     elif "threads.net" in host or "threads.com" in host:
         clean_th_url = resolved_url.split("?", 1)[0].rstrip("/")
+        alt_th_url = clean_th_url.replace("threads.com", "threads.net") if "threads.com" in clean_th_url else clean_th_url.replace("threads.net", "threads.com")
         th_variants = [
-            (clean_th_url, _CRAWLER_UAS[0]),
-            (f"{clean_th_url}/embed", _CRAWLER_UAS[0]),
+            ("html", clean_th_url, _CRAWLER_UAS[2]),
+            ("html", clean_th_url, _CRAWLER_UAS[0]),
+            ("html", f"{clean_th_url}/embed", _CRAWLER_UAS[0]),
+            ("microlink", clean_th_url, _BROWSER_UA),
+            ("jina", alt_th_url, _BROWSER_UA),
         ]
 
-        def _one_th(ep: str, ua: str) -> List[str]:
+        def _one_th(kind: str, ep: str, ua: str) -> List[str]:
             out: List[str] = []
+            if kind == "microlink":
+                return _fetch_via_microlink(ep, timeout_sec=(1.8, 3.0))
+            if kind == "jina":
+                jt = _fetch_via_jina_reader(ep, timeout_sec=3.5)
+                if jt:
+                    out.append(f"Threads reader text: {jt}")
+                return out
             try:
                 r_th = _get_http_session().get(
                     ep,
@@ -1782,6 +1827,9 @@ def fetch_url_recipe_context(url: str) -> str:
                 json_texts = _extract_embedded_text_snippets(raw_th, min_len=25, limit=6)
                 if json_texts:
                     out.append("Threads post text: " + " | ".join(json_texts)[:3500])
+                mp4_u = _extract_mp4_from_html(raw_th)
+                if mp4_u:
+                    out.append(f"Video MP4 URL: {mp4_u}")
                 if "/embed" in ep:
                     th_txt = _extract_visible_text(raw_th, max_chars=3000)
                     if th_txt and len(th_txt) > 35 and not _is_login_or_block_text(th_txt[:300]):
@@ -1792,13 +1840,13 @@ def fetch_url_recipe_context(url: str) -> str:
 
         pool = ThreadPoolExecutor(max_workers=len(th_variants))
         try:
-            futs = [pool.submit(_one_th, e, u) for e, u in th_variants]
+            futs = [pool.submit(_one_th, k, e, u) for k, e, u in th_variants]
             try:
-                for fut in as_completed(futs, timeout=2.8):
+                for fut in as_completed(futs, timeout=3.8):
                     for entry in fut.result() or []:
                         if entry not in collected:
                             collected.append(entry)
-                    if len("\n".join(collected)) > 160:
+                    if len("\n".join(collected)) > 220:
                         break
             except Exception:
                 pass

@@ -3,34 +3,20 @@ import hashlib
 import hmac
 import html as html_lib
 import json
-import shutil
-import subprocess
-import contextlib
 import os
 import random
 import re
-import sys
-try:
-    if hasattr(sys.stdout, 'reconfigure'):
-        sys.stdout.reconfigure(line_buffering=True)
-    if hasattr(sys.stderr, 'reconfigure'):
-        sys.stderr.reconfigure(line_buffering=True)
-except Exception:
-    pass
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlparse
+from urllib.parse import parse_qsl, quote, unquote, urlparse
 
 from flask import Flask, Response, jsonify, request
 import requests
 import telebot
-from telebot import apihelper, types
-apihelper.CONNECT_TIMEOUT = 5
-apihelper.READ_TIMEOUT = 15
+from telebot import types
 
 # ==============================================================================
 # Конфігурація ЇжLab (Railway Env Variables + Bot + Mini App + API)
@@ -47,11 +33,6 @@ GEMINI_API_KEY = (
 ).strip()
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
 GROQ_MODEL = (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip()
-OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
-OPENAI_MODEL = (os.getenv("OPENAI_MODEL") or "gpt-4o-mini").strip()
-PROXY_URL = (os.getenv("PROXY_URL") or os.getenv("RESIDENTIAL_PROXY_URL") or "").strip()
-APIFY_TOKEN = (os.getenv("APIFY_TOKEN") or "").strip()
-SUPADATA_API_KEY = (os.getenv("SUPADATA_API_KEY") or "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_PATH = os.getenv("DB_PATH", "/data/ijlab.db" if os.path.exists("/data") else "ijlab.db")
 
@@ -83,22 +64,7 @@ DEFAULT_CITY = "Запоріжжя"
 DEVELOPER_USERNAME = (os.getenv("DEVELOPER_USERNAME") or "ijlab_support").lstrip("@").strip()
 SUPPORT_EMAIL = (os.getenv("SUPPORT_EMAIL") or "support@ijlab.app").strip()
 
-_HTTP_THREAD_LOCAL = threading.local()
-_RECIPE_EXECUTOR = ThreadPoolExecutor(max_workers=12)
-
-
-def _get_http_session() -> requests.Session:
-    sess = getattr(_HTTP_THREAD_LOCAL, "session", None)
-    if sess is None:
-        sess = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
-        sess.mount("http://", adapter)
-        sess.mount("https://", adapter)
-        _HTTP_THREAD_LOCAL.session = sess
-    return sess
-
-
-bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", num_threads=16)
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 app = Flask(__name__)
 
 # Кеш останніх згенерованих рецептів у пам'яті для швидких inline-кнопок
@@ -196,25 +162,11 @@ def parse_premium_duration_seconds(spec: str) -> Optional[int]:
 # ==============================================================================
 # База даних (SQLite + повне відновлення старих рецептів і колекцій з legacy)
 # ==============================================================================
-@contextlib.contextmanager
-def get_conn():
+def get_conn() -> sqlite3.Connection:
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=15.0, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA busy_timeout=10000")
-        yield conn
-    except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-        raise
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+    return conn
 
 
 def _get_table_columns(conn: sqlite3.Connection, table_name: str) -> List[str]:
@@ -458,16 +410,6 @@ def _apply_premium_restore_ids_in_conn(conn: sqlite3.Connection, now: int) -> No
 
 def init_db() -> None:
     with get_conn() as conn:
-        try:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
-        except Exception:
-            pass
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-        except Exception:
-            pass
         user_cols = _get_table_columns(conn, "users")
         if user_cols and "telegram_id" not in user_cols:
             legacy_name = f"users_legacy_{int(time.time())}"
@@ -477,7 +419,6 @@ def init_db() -> None:
                 CREATE TABLE users (
                     telegram_id INTEGER PRIMARY KEY,
                     tg_first_name TEXT DEFAULT '',
-                    tg_username TEXT DEFAULT '',
                     custom_name TEXT DEFAULT '',
                     city TEXT DEFAULT 'Запоріжжя',
                     lang TEXT DEFAULT 'uk',
@@ -529,7 +470,6 @@ def init_db() -> None:
                     week_start INTEGER DEFAULT 0,
                     active_recipe_uid TEXT DEFAULT '',
                     pending_action TEXT DEFAULT NULL,
-                    last_active INTEGER DEFAULT 0,
                     updated_at INTEGER DEFAULT 0
                 )
                 """
@@ -537,7 +477,6 @@ def init_db() -> None:
             existing_u = _get_table_columns(conn, "users")
             needed_u = {
                 "tg_first_name": "TEXT DEFAULT ''",
-                "tg_username": "TEXT DEFAULT ''",
                 "custom_name": "TEXT DEFAULT ''",
                 "city": "TEXT DEFAULT 'Запоріжжя'",
                 "lang": "TEXT DEFAULT 'uk'",
@@ -906,12 +845,7 @@ def format_ingredient_store_links_html(ingredient_name: str, city: str, lang: st
 # ==============================================================================
 # Робота з користувачами та преміум-статусом
 # ==============================================================================
-def get_or_create_user(
-    telegram_id: int,
-    tg_first_name: str = "",
-    tg_lang: Optional[str] = None,
-    tg_username: str = "",
-) -> Dict[str, Any]:
+def get_or_create_user(telegram_id: int, tg_first_name: str = "", tg_lang: Optional[str] = None) -> Dict[str, Any]:
     now = int(time.time())
     norm_lang = normalize_lang(tg_lang)
     with get_conn() as conn:
@@ -920,11 +854,11 @@ def get_or_create_user(
             conn.execute(
                 """
                 INSERT INTO users (
-                    telegram_id, tg_first_name, tg_username, custom_name, city, lang,
+                    telegram_id, tg_first_name, custom_name, city, lang,
                     premium_until, weekly_recipes_used, week_start, pending_action, last_active, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, NULL, ?, ?)
                 """,
-                (telegram_id, tg_first_name or "", (tg_username or "").lstrip("@").strip(), "", DEFAULT_CITY, norm_lang, now, now, now),
+                (telegram_id, tg_first_name or "", "", DEFAULT_CITY, norm_lang, now, now, now),
             )
             conn.commit()
             row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
@@ -932,9 +866,6 @@ def get_or_create_user(
             updates_needed = {}
             if tg_first_name and tg_first_name != row["tg_first_name"]:
                 updates_needed["tg_first_name"] = tg_first_name
-            clean_un = (tg_username or "").lstrip("@").strip()
-            if clean_un and ("tg_username" not in row.keys() or clean_un != (row["tg_username"] or "")):
-                updates_needed["tg_username"] = clean_un
             if int(row["week_start"] or 0) <= 0:
                 updates_needed["week_start"] = now
             # Оновлюємо last_active не частіше ніж раз на 60 сек для продуктивності
@@ -952,29 +883,29 @@ def get_or_create_user(
                 conn.commit()
                 row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
 
-    data = dict(row)
-    lang = normalize_lang(data.get("lang"))
-    data["lang"] = lang
-    display_name = (
-        (data.get("custom_name") or "").strip()
-        or (data.get("tg_first_name") or "").strip()
-        or f"User {telegram_id}"
-    )
-    prem_until = int(data.get("premium_until") or 0)
-    is_premium = prem_until > now
+        data = dict(row)
+        lang = normalize_lang(data.get("lang"))
+        data["lang"] = lang
+        display_name = (
+            (data.get("custom_name") or "").strip()
+            or (data.get("tg_first_name") or "").strip()
+            or f"User {telegram_id}"
+        )
+        prem_until = int(data.get("premium_until") or 0)
+        is_premium = prem_until > now
 
-    plan_prem_label = {"en": "Premium", "ru": "Премиум", "uk": "Преміум"}[lang]
-    plan_basic_label = {"en": "Basic", "ru": "Базовый", "uk": "Базовий"}[lang]
+        plan_prem_label = {"en": "Premium", "ru": "Премиум", "uk": "Преміум"}[lang]
+        plan_basic_label = {"en": "Basic", "ru": "Базовый", "uk": "Базовий"}[lang]
 
-    data["display_name"] = display_name
-    data["is_admin"] = telegram_id in ADMIN_IDS
-    data["is_premium"] = is_premium
-    data["plan_label"] = plan_prem_label if is_premium else plan_basic_label
-    if prem_until > now:
-        data["premium_until_iso"] = datetime.fromtimestamp(prem_until, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    else:
-        data["premium_until_iso"] = None
-    return data
+        data["display_name"] = display_name
+        data["is_admin"] = telegram_id in ADMIN_IDS
+        data["is_premium"] = is_premium
+        data["plan_label"] = plan_prem_label if is_premium else plan_basic_label
+        if prem_until > now:
+            data["premium_until_iso"] = datetime.fromtimestamp(prem_until, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        else:
+            data["premium_until_iso"] = None
+        return data
 
 
 def update_user_fields(telegram_id: int, **fields: Any) -> Dict[str, Any]:
@@ -1032,661 +963,29 @@ def format_premium_required_msg(lang: str, feature_name: str = "") -> str:
 # Витяг контенту з посилань + Генерація реальних рецептів через Gemini API
 # ==============================================================================
 def extract_first_url(text: str) -> str:
-    match = re.search(r"https?://[^\s<>\"'()]+", text or "", flags=re.I)
-    if not match:
-        return ""
-    raw_u = match.group(0).rstrip(".,;:!?").strip()
-    return re.sub(r"^https?://", lambda m: m.group(0).lower(), raw_u, flags=re.I)
-
-
-_LOGIN_WALL_PHRASES = (
-    "log in • instagram",
-    "login • instagram",
-    "log in or sign up",
-    "create an account or log in",
-    "log in to instagram",
-    "log in • threads",
-    "login • threads",
-    "say more with threads",
-    "accounts/login",
-    "log into facebook",
-    "log in to facebook",
-    "facebook - log in or sign up",
-    "see more on facebook",
-    "you must log in to continue",
-    "увійдіть у facebook",
-    "войдите на facebook",
-    "вхід у facebook",
-    "sign in to x",
-    "log in to x",
-    "create an account or log in to instagram",
-    "see instagram photos and videos",
-    "welcome back to instagram",
-    "watch reels and short videos",
-    "discover recipes, home ideas, style inspiration",
-)
-
-_BROWSER_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-)
-_CRAWLER_UAS = (
-    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-    "WhatsApp/2.24.18.78 A",
-    "TelegramBot (like TwitterBot)",
-    "Twitterbot/1.0",
-)
-
-
-def _is_login_or_block_text(txt: str) -> bool:
-    low = (txt or "").strip().lower()
-    if not low:
-        return True
-    return any(bad in low for bad in _LOGIN_WALL_PHRASES)
-
-
-def _unwrap_redirect_url(url: str) -> str:
-    if not url:
-        return url
-    try:
-        parsed = urlparse(url)
-        host = (parsed.netloc or "").lower()
-        qs = parse_qs(parsed.query)
-        if ("l.facebook.com" in host or "lm.facebook.com" in host or "l.instagram.com" in host) and qs.get("u"):
-            return unquote(qs["u"][0]).strip()
-        if "google." in host and parsed.path == "/url" and (qs.get("q") or qs.get("url")):
-            return unquote((qs.get("q") or qs.get("url"))[0]).strip()
-        if "youtube.com" in host and parsed.path == "/redirect" and qs.get("q"):
-            return unquote(qs["q"][0]).strip()
-    except Exception:
-        pass
-    return url
-
-
-def _resolve_short_url(url: str) -> str:
-    url = _unwrap_redirect_url(url)
-    parsed = urlparse(url)
-    host = (parsed.netloc or "").lower()
-    short_hosts = (
-        "pin.it", "fb.watch", "vm.tiktok.com", "vt.tiktok.com",
-        "t.co", "bit.ly", "tinyurl.com", "cutt.ly", "goo.gl",
-        "instagr.am", "youtu.be", "redd.it", "fb.me", "share.google",
-    )
-    if any(sh in host for sh in short_hosts):
-        sess = _get_http_session()
-        for ua in (_BROWSER_UA, _CRAWLER_UAS[0]):
-            try:
-                r = sess.get(
-                    url,
-                    headers={"User-Agent": ua, "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8"},
-                    timeout=3.5,
-                    allow_redirects=True,
-                    stream=True,
-                )
-                final_u = r.url
-                r.close()
-                if final_u and final_u != url:
-                    resolved = _unwrap_redirect_url(final_u)
-                    if "login" not in resolved.lower():
-                        return resolved
-                    break
-            except Exception:
-                continue
-    return url
-
-
-def _extract_meta_tags_from_html(page_html: str) -> List[str]:
-    found: List[str] = []
-    title_m = re.search(r"<title[^>]{0,200}>([^<]{1,500})</title>", page_html, flags=re.I)
-    if title_m:
-        t_clean = html_lib.unescape(title_m.group(1)).strip()
-        t_clean = re.sub(r"\s+", " ", t_clean)
-        generic_titles = {
-            "instagram", "facebook", "threads", "tiktok", "pinterest",
-            "youtube", "kkinstagram", "ddinstagram", "vxinstagram", "x", "twitter", "tiktok - make your day", "make your day",
-        }
-        if t_clean and len(t_clean) > 4 and t_clean.lower() not in generic_titles and not _is_login_or_block_text(t_clean):
-            found.append(f"Title: {t_clean[:400]}")
-
-    wanted_keys = {
-        "description", "og:title", "og:description", "twitter:title",
-        "twitter:description", "pinterestapp:description", "article:tag", "keywords",
-    }
-    for tag in re.findall(r"<meta\b[^>]{1,3000}>", page_html, flags=re.I):
-        k_m = re.search(r'(?:name|property)\s*=\s*(?:"([^"]{1,100})"|\'([^\']{1,100})\')', tag, flags=re.I)
-        if not k_m:
-            continue
-        k_val = (k_m.group(1) or k_m.group(2) or "").strip().lower()
-        if k_val not in wanted_keys:
-            continue
-        c_m = re.search(r'content\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', tag, flags=re.I | re.S)
-        if not c_m:
-            continue
-        raw_c = c_m.group(1) if c_m.group(1) is not None else (c_m.group(2) or "")
-        m_clean = re.sub(r"\s+", " ", html_lib.unescape(raw_c)).strip()
-        if not m_clean or len(m_clean) < 10 or _is_login_or_block_text(m_clean):
-            continue
-        if m_clean.lower() in ("facebook", "instagram", "threads", "tiktok", "pinterest", "youtube"):
-            continue
-        if m_clean not in found:
-            found.append(m_clean[:2500])
-    return found
-
-
-def _extract_json_ld_recipes(page_html: str) -> List[str]:
-    results: List[str] = []
-    for ld_raw in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', page_html, flags=re.I | re.S):
-        raw_s = ld_raw.strip()
-        if not raw_s:
-            continue
-        if any(k in raw_s for k in ("Recipe", "recipeIngredient", "recipeInstructions", "Article", "SocialMediaPosting", "VideoObject", "HowTo")):
-            results.append(raw_s[:5000])
-    return results
-
-
-def _extract_embedded_text_snippets(raw_html: str, min_len: int = 25, limit: int = 8) -> List[str]:
-    snippets: List[str] = []
-    patterns = (
-        r'"text"\s*:\s*"((?:\\.|[^"\\]){' + str(min_len) + r',3500})"',
-        r'"caption"\s*:\s*"((?:\\.|[^"\\]){' + str(min_len) + r',3500})"',
-        r'"description"\s*:\s*"((?:\\.|[^"\\]){' + str(min_len) + r',3500})"',
-        r'"shortDescription"\s*:\s*"((?:\\.|[^"\\]){' + str(min_len) + r',3500})"',
-        r'"title"\s*:\s*"((?:\\.|[^"\\]){15,500})"',
-    )
-    for pat in patterns:
-        for tm in re.findall(pat, raw_html):
-            try:
-                decoded = json.loads(f'"{tm}"')
-            except Exception:
-                decoded = html_lib.unescape(tm)
-            decoded = re.sub(r"\s+", " ", str(decoded)).strip()
-            if (
-                len(decoded) >= 18
-                and not decoded.startswith(("http://", "https://", "{", "[", "//"))
-                and not _is_login_or_block_text(decoded)
-                and decoded not in snippets
-            ):
-                snippets.append(decoded)
-            if len(snippets) >= limit:
-                return snippets
-    return snippets
-
-
-def _extract_visible_text(page_html: str, max_chars: int = 4000) -> str:
-    from html.parser import HTMLParser
-
-    class _TextExtractor(HTMLParser):
-        def __init__(self) -> None:
-            super().__init__(convert_charrefs=True)
-            self.skip_depth = 0
-            self.parts: List[str] = []
-            self.total_len = 0
-
-        def handle_starttag(self, tag: str, attrs: Any) -> None:
-            if tag.lower() in ("script", "style", "noscript", "svg"):
-                self.skip_depth += 1
-
-        def handle_endtag(self, tag: str) -> None:
-            if tag.lower() in ("script", "style", "noscript", "svg") and self.skip_depth > 0:
-                self.skip_depth -= 1
-
-        def handle_data(self, data: str) -> None:
-            if self.skip_depth == 0 and self.total_len < max_chars * 2:
-                s = data.strip()
-                if s:
-                    self.parts.append(s)
-                    self.total_len += len(s) + 1
-
-    try:
-        parser = _TextExtractor()
-        parser.feed(page_html[:150000])
-        cleaned = re.sub(r"\s+", " ", " ".join(parser.parts)).strip()
-        return cleaned[:max_chars]
-    except Exception:
-        cleaned = html_lib.unescape(re.sub(r"<[^>]{1,500}>", " ", page_html[:80000]))
-        return re.sub(r"\s+", " ", cleaned).strip()[:max_chars]
-
-
-def _resolve_facebook_share_url(url: str) -> str:
-    """Розкриває facebook.com/share/r/... або /share/p/... через редирект або параметр next=."""
-    try:
-        r = _get_http_session().get(
-            url,
-            headers={"User-Agent": _CRAWLER_UAS[0], "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8"},
-            timeout=3.5,
-            allow_redirects=False,
-            stream=True,
-        )
-        loc = r.headers.get("Location", "")
-        r.close()
-        if loc:
-            if loc.startswith("/"):
-                loc = "https://www.facebook.com" + loc
-            lp = urlparse(loc)
-            if "/login" in (lp.path or "").lower():
-                nxt = parse_qs(lp.query).get("next")
-                if nxt:
-                    cand = unquote(nxt[0]).strip()
-                    if cand.startswith("/"):
-                        cand = "https://www.facebook.com" + cand
-                    if "facebook.com" in cand and "/login" not in cand:
-                        return cand.split("#", 1)[0]
-            elif "facebook.com" in (lp.netloc or "").lower() and "/login" not in (lp.path or "").lower():
-                return loc.split("#", 1)[0]
-    except Exception:
-        pass
-    return url
-
-
-def _fetch_via_jina_reader(target_url: str, timeout_sec: float = 5.0) -> str:
-    """Публічний reader-екстрактор r.jina.ai для складних JS/соцмережевих сторінок."""
-    if not target_url:
-        return ""
-    try:
-        r = _get_http_session().get(
-            f"https://r.jina.ai/{target_url}",
-            headers={"User-Agent": _BROWSER_UA, "Accept": "text/plain"},
-            timeout=timeout_sec,
-        )
-        if not r.ok or not r.text:
-            return ""
-        txt = re.sub(r"\s+", " ", r.text).strip()
-        if len(txt) < 60 or _is_login_or_block_text(txt[:500]):
-            return ""
-        return txt[:4000]
-    except Exception:
-        return ""
-
-
-def _get_proxy_dict() -> Optional[Dict[str, str]]:
-    if not PROXY_URL:
-        return None
-    return {"http": PROXY_URL, "https": PROXY_URL}
-
-
-def _fetch_via_ytdlp(target_url: str) -> List[str]:
-    """Опціональний витяг метаданих і опису через yt-dlp з жорстким таймаутом без ретраїв."""
-    out: List[str] = []
-    try:
-        import yt_dlp  # type: ignore
-        ydl_opts: Dict[str, Any] = {
-            "quiet": True,
-            "no_warnings": True,
-            "no_color": True,
-            "skip_download": True,
-            "extract_flat": False,
-            "socket_timeout": 3,
-            "retries": 0,
-            "extractor_retries": 0,
-            "fragment_retries": 0,
-        }
-        if PROXY_URL:
-            ydl_opts["proxy"] = PROXY_URL
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(target_url, download=False)
-            if isinstance(info, dict):
-                if info.get("title"):
-                    out.append(f"Video title: {str(info['title'])[:400]}")
-                if info.get("description"):
-                    out.append(f"Video description: {str(info['description'])[:3500]}")
-                if info.get("uploader"):
-                    out.append(f"Author: {str(info['uploader'])[:150]}")
-    except Exception:
-        pass
-    return out
-
-
-def _fetch_via_apify(target_url: str) -> List[str]:
-    """Опціональний продакшн-парсинг Instagram/Facebook/TikTok через Apify (APIFY_TOKEN)."""
-    out: List[str] = []
-    if not APIFY_TOKEN or not target_url:
-        return out
-    low = target_url.lower()
-    actor = ""
-    payload: Dict[str, Any] = {}
-    if "instagram.com" in low:
-        actor = "apify~instagram-scraper"
-        payload = {"directUrls": [target_url], "resultsType": "posts", "resultsLimit": 1}
-    elif "facebook.com" in low or "fb.watch" in low:
-        actor = "apify~facebook-posts-scraper"
-        payload = {"startUrls": [{"url": target_url}], "resultsLimit": 1}
-    elif "tiktok.com" in low:
-        actor = "clockworks~tiktok-scraper"
-        payload = {"postURLs": [target_url], "resultsPerPage": 1}
-    if not actor:
-        return out
-    try:
-        r = _get_http_session().post(
-            f"https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items?token={APIFY_TOKEN}",
-            json=payload,
-            timeout=(3.0, 12.0),
-        )
-        if r.ok:
-            items = r.json()
-            if isinstance(items, list) and items:
-                it = items[0] if isinstance(items[0], dict) else {}
-                for k in ("caption", "text", "title", "description", "postText"):
-                    val = str(it.get(k) or "").strip()
-                    if val and len(val) > 15:
-                        out.append(f"Apify {k}: {val[:3500]}")
-    except Exception:
-        pass
-    return out
-
-
-def _fetch_via_supadata(target_url: str) -> List[str]:
-    """Офіційний парсинг соцмереж/відео через Supadata (/v1/metadata + /v1/transcript) та /v1/web/scrape."""
-    out: List[str] = []
-    if not SUPADATA_API_KEY or not target_url:
-        return out
-
-    clean_u = _normalize_cache_url(target_url) or target_url
-    host = (urlparse(clean_u).netloc or "").lower()
-    is_media = any(sn in host for sn in (
-        "instagram.com", "instagr.am", "facebook.com", "fb.watch", "fb.com",
-        "tiktok.com", "youtube.com", "youtu.be", "x.com", "twitter.com", "pinterest.com", "pin.it",
-    ))
-    headers = {"x-api-key": SUPADATA_API_KEY}
-
-    if is_media:
-        # 1. Метадані (заголовок + повний опис посту/Reels/відео)
-        meta_st = "err"
-        tr_st = "skip"
-        try:
-            rm = _get_http_session().get(
-                "https://api.supadata.ai/v1/metadata",
-                params={"url": clean_u},
-                headers=headers,
-                timeout=(2.0, 4.0),
-            )
-            meta_st = str(rm.status_code)
-            if rm.ok:
-                jm = rm.json() or {}
-                m_title = str(jm.get("title") or "").strip()
-                m_desc = str(jm.get("description") or "").strip()
-                m_author = jm.get("author") or {}
-                if isinstance(m_author, dict):
-                    au_name = str(m_author.get("displayName") or m_author.get("username") or "").strip()
-                    if au_name:
-                        out.append(f"Author: {au_name[:120]}")
-                if m_title and not _is_login_or_block_text(m_title):
-                    out.append(f"Supadata title: {m_title[:400]}")
-                if m_desc and not _is_login_or_block_text(m_desc):
-                    out.append(f"Supadata description: {m_desc[:3500]}")
-        except Exception as exc_m:
-            meta_st = type(exc_m).__name__
-
-        # 2. Якщо опису немає або він короткий — дістаємо транскрипт/озвучку з самого відео
-        is_text_post = any(seg in clean_u.lower() for seg in ("/share/p/", "/posts/", "/photos/", "/photo"))
-        desc_len = sum(len(x) for x in out if "description:" in x or "title:" in x)
-        if desc_len < 80 and not is_text_post:
-            try:
-                rt = _get_http_session().get(
-                    "https://api.supadata.ai/v1/transcript",
-                    params={"url": clean_u, "text": "true", "mode": "auto"},
-                    headers=headers,
-                    timeout=(2.0, 5.5),
-                )
-                tr_st = str(rt.status_code)
-                if rt.ok:
-                    jt = rt.json() or {}
-                    if jt.get("jobId") and not jt.get("content"):
-                        job_id = str(jt["jobId"])
-                        time.sleep(1.2)
-                        rj = _get_http_session().get(
-                            f"https://api.supadata.ai/v1/transcript/{job_id}",
-                            headers=headers,
-                            timeout=(1.5, 3.0),
-                        )
-                        if rj.ok:
-                            jj = rj.json() or {}
-                            if jj.get("status") == "completed" and jj.get("content"):
-                                jt = jj
-                    tr_content = jt.get("content")
-                    if isinstance(tr_content, list):
-                        tr_text = " ".join(str(seg.get("text") or "") for seg in tr_content if isinstance(seg, dict))
-                    else:
-                        tr_text = str(tr_content or "")
-                    tr_text = re.sub(r"\s+", " ", tr_text).strip()
-                    if tr_text and len(tr_text) > 20:
-                        out.append(f"Video transcript: {tr_text[:3500]}")
-            except Exception as exc_t:
-                tr_st = type(exc_t).__name__
-        print(f"[SUPADATA] host={host} meta={meta_st} tr={tr_st} items={len(out)}")
-        return out
-
-    # Для звичайних сайтів / блогів
-    try:
-        r = _get_http_session().get(
-            "https://api.supadata.ai/v1/web/scrape",
-            params={"url": target_url},
-            headers=headers,
-            timeout=(2.0, 4.5),
-        )
-        if r.ok:
-            j = r.json() or {}
-            content = str(j.get("content") or j.get("description") or "").strip()
-            if content and len(content) > 20 and not _is_login_or_block_text(content[:400]):
-                out.append(f"Supadata text: {content[:3500]}")
-    except Exception:
-        pass
-    return out
-
-
-def _fetch_via_microlink(target_url: str, timeout_sec: Tuple[float, float] = (2.0, 3.5)) -> List[str]:
-    """Зовнішній екстрактор метаданих api.microlink.io для обходу IP-блоків соцмереж."""
-    out: List[str] = []
-    if not target_url:
-        return out
-    try:
-        r = _get_http_session().get(
-            f"https://api.microlink.io/?url={quote(target_url, safe='')}",
-            headers={"User-Agent": _BROWSER_UA, "Accept": "application/json"},
-            timeout=timeout_sec,
-        )
-        if not r.ok:
-            return out
-        j = r.json()
-        data = j.get("data") or {}
-        if not isinstance(data, dict):
-            return out
-        title = str(data.get("title") or "").strip()
-        desc = str(data.get("description") or "").strip()
-        author = str(data.get("author") or "").strip()
-        if title and not _is_login_or_block_text(title):
-            out.append(f"Microlink title: {title[:400]}")
-        if desc and not _is_login_or_block_text(desc):
-            out.append(f"Microlink description: {desc[:3000]}")
-        if author and not _is_login_or_block_text(author):
-            out.append(f"Microlink author: {author[:200]}")
-    except Exception:
-        pass
-    return out
-
-
-def _fetch_facebook_context(url: str, collected: List[str]) -> bool:
-    orig_fb = url.split("#", 1)[0].strip()
-    clean_fb = _resolve_facebook_share_url(orig_fb)
-    if clean_fb != orig_fb and f"Resolved Facebook URL: {clean_fb}" not in collected:
-        collected.append(f"Resolved Facebook URL: {clean_fb}")
-
-    parsed = urlparse(clean_fb)
-    path_q = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-    mbasic_url = f"https://mbasic.facebook.com{path_q}"
-    www_url = f"https://www.facebook.com{path_q}"
-
-    attempts: List[Tuple[str, str, str]] = [
-        ("html", orig_fb, _CRAWLER_UAS[0]),
-        ("html", orig_fb, _CRAWLER_UAS[1]),
-        ("html", www_url, _CRAWLER_UAS[0]),
-        ("html", mbasic_url, _BROWSER_UA),
-        ("html", f"https://www.facebook.com/plugins/post.php?href={quote(www_url, safe='')}", _BROWSER_UA),
-        ("microlink", clean_fb, _BROWSER_UA),
-    ]
-
-    def _one_fb(kind: str, ep: str, ua: str) -> List[str]:
-        found_items: List[str] = []
-        if kind == "microlink":
-            return _fetch_via_microlink(ep, timeout_sec=(2.0, 3.5))
-        if kind == "jina":
-            jt = _fetch_via_jina_reader(ep, timeout_sec=4.0)
-            if jt:
-                found_items.append(f"Facebook reader text: {jt}")
-            return found_items
-        try:
-            r = _get_http_session().get(
-                ep,
-                headers={
-                    "User-Agent": ua,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
-                },
-                timeout=(1.5, 2.5),
-                allow_redirects=True,
-                proxies=_get_proxy_dict(),
-            )
-            if not r.ok or not r.text:
-                return found_items
-            raw = r.text[:250000]
-            for m in _extract_meta_tags_from_html(raw):
-                found_items.append(f"Facebook meta: {m}")
-            snippets = _extract_embedded_text_snippets(raw, min_len=25, limit=6)
-            if snippets:
-                found_items.append("Facebook post text: " + " | ".join(snippets)[:3500])
-            if "mbasic.facebook.com" in ep or "/plugins/" in ep:
-                vis = _extract_visible_text(raw, max_chars=3500)
-                if vis and len(vis) > 40 and not _is_login_or_block_text(vis[:300]):
-                    found_items.append(f"Facebook page text: {vis}")
-        except Exception:
-            pass
-        return found_items
-
-    got_useful = False
-    pool = ThreadPoolExecutor(max_workers=len(attempts))
-    try:
-        futures = [pool.submit(_one_fb, kind, ep, ua) for kind, ep, ua in attempts]
-        try:
-            for fut in as_completed(futures, timeout=4.5):
-                try:
-                    items = fut.result()
-                except Exception:
-                    continue
-                for entry in items:
-                    if entry not in collected:
-                        collected.append(entry)
-                        got_useful = True
-                if got_useful and len("\n".join(collected)) > 250:
-                    break
-        except Exception:
-            pass
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-    return got_useful
-
-
-def _extract_mp4_from_html(raw_html: str) -> str:
-    if not raw_html:
-        return ""
-    unescaped = raw_html.replace("\\/", "/").replace("&amp;", "&")
-    pin_mp4s = re.findall(r'https://v\d*\.pinimg\.com/videos/[^\s"\'<>\\]+\.mp4', unescaped)
-    if pin_mp4s:
-        for pref in ("720p", "480p", "360p"):
-            for u in pin_mp4s:
-                if pref in u:
-                    return u
-        return pin_mp4s[0]
-    for pat in (
-        r'<meta[^>]+property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\']([^"\']+\.mp4[^"\']*)["\']',
-        r'"contentUrl"\s*:\s*"(https://[^"]+\.mp4[^"]*)"',
-        r'"video_url"\s*:\s*"(https://[^"]+\.mp4[^"]*)"',
-    ):
-        m = re.search(pat, unescaped, flags=re.I)
-        if m:
-            return m.group(1)
-    return ""
-
-
-def _download_video_bytes(video_url: str, max_bytes: int = 8 * 1024 * 1024) -> Optional[bytes]:
-    if not video_url:
-        return None
-    try:
-        r = _get_http_session().get(
-            video_url,
-            headers={"User-Agent": _BROWSER_UA},
-            stream=True,
-            timeout=(2.0, 5.0),
-        )
-        if not r.ok:
-            return None
-        cl = r.headers.get("Content-Length")
-        if cl and int(cl) > max_bytes:
-            return None
-        buf = bytearray()
-        for chunk in r.iter_content(chunk_size=131072):
-            if not chunk:
-                continue
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
-                return None
-        return bytes(buf) if len(buf) > 4096 else None
-    except Exception:
-        return None
-
-
-def _extract_direct_video_url_fallback(source_url: str) -> str:
-    if not source_url:
-        return ""
-    host = (urlparse(source_url).netloc or "").lower()
-    if "pinterest." in host or "pin.it" in host:
-        try:
-            r = _get_http_session().get(
-                source_url,
-                headers={"User-Agent": _BROWSER_UA, "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8"},
-                timeout=(2.5, 5.0),
-                allow_redirects=True,
-            )
-            if r.ok and r.text:
-                mp4 = _extract_mp4_from_html(r.text[:350000])
-                if mp4:
-                    return mp4
-        except Exception:
-            pass
-    if shutil.which("yt-dlp"):
-        try:
-            proc = subprocess.run(
-                ["yt-dlp", "--no-warnings", "--no-playlist", "-g", "-f", "best[ext=mp4]/best", source_url],
-                capture_output=True,
-                text=True,
-                timeout=8,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                for line in proc.stdout.splitlines():
-                    line = line.strip()
-                    if line.startswith("http") and ".mp4" in line.lower():
-                        return line
-        except Exception:
-            pass
-    return ""
+    match = re.search(r"https?://[^\s<>\"'()]+", text or "")
+    return match.group(0).rstrip(".,;:!?").strip() if match else ""
 
 
 def fetch_url_recipe_context(url: str) -> str:
     if not url:
         return ""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+        ),
+        "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
+    }
+    collected: List[str] = [f"Source URL: {url}"]
 
-    resolved_url = _resolve_short_url(url)
-    collected: List[str] = [f"Source URL: {resolved_url}"]
-    if resolved_url != url:
-        collected.append(f"Original URL: {url}")
-
-    parsed_u = urlparse(resolved_url)
+    parsed_u = urlparse(url)
     host = (parsed_u.netloc or "").lower()
-
-    # 1. YouTube (oEmbed + повний опис відео з ytInitialPlayerResponse / meta)
     if "youtube.com" in host or "youtu.be" in host:
         try:
             oe = requests.get(
-                f"https://www.youtube.com/oembed?url={quote(resolved_url, safe='')}&format=json",
-                timeout=5,
+                f"https://www.youtube.com/oembed?url={quote(url, safe='')}&format=json",
+                timeout=4,
             )
             if oe.ok:
                 j = oe.json()
@@ -1696,458 +995,101 @@ def fetch_url_recipe_context(url: str) -> str:
                     collected.append(f"Channel: {j['author_name']}")
         except Exception:
             pass
-        try:
-            yt_target = resolved_url
-            if "/shorts/" in parsed_u.path:
-                vid = parsed_u.path.split("/shorts/", 1)[1].split("/", 1)[0]
-                if vid:
-                    yt_target = f"https://www.youtube.com/watch?v={vid}"
-            ry = _get_http_session().get(yt_target, headers={"User-Agent": _BROWSER_UA, "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8"}, timeout=7)
-            if ry.ok and ry.text:
-                raw_yt = ry.text[:350000]
-                sd_m = re.search(r'"shortDescription"\s*:\s*"((?:\\.|[^"\\]){15,5000})"', raw_yt)
-                if sd_m:
-                    try:
-                        desc_txt = json.loads(f'"{sd_m.group(1)}"')
-                    except Exception:
-                        desc_txt = html_lib.unescape(sd_m.group(1))
-                    if desc_txt.strip():
-                        collected.append(f"YouTube description: {desc_txt.strip()[:4000]}")
-        except Exception:
-            pass
-
-    # 2. TikTok (спочатку швидкий Supadata якщо є ключ, далі паралельно tikwm API + oEmbed)
     elif "tiktok.com" in host:
-        if SUPADATA_API_KEY:
-            sup_tk = _fetch_via_supadata(resolved_url)
-            if sup_tk:
-                collected.extend(sup_tk)
-                if sum(len(x) for x in sup_tk if not x.startswith("Author:")) >= 80:
-                    return "\n".join(collected)[:9500]
-        def _tk_oembed(target_u: str) -> List[str]:
-            out: List[str] = []
-            try:
-                oe = _get_http_session().get(
-                    f"https://www.tiktok.com/oembed?url={quote(target_u, safe='')}",
-                    timeout=(2.0, 3.5),
-                )
-                if oe.ok:
-                    j = oe.json()
-                    if j.get("title"):
-                        out.append(f"TikTok description: {j['title']}")
-                    if j.get("author_name"):
-                        out.append(f"TikTok author: {j['author_name']}")
-            except Exception:
-                pass
-            return out
-
-        def _tk_tikwm(target_u: str) -> List[str]:
-            out: List[str] = []
-            try:
-                rw = _get_http_session().get(
-                    f"https://www.tikwm.com/api/?url={quote(target_u, safe='')}",
-                    headers={"User-Agent": _BROWSER_UA},
-                    timeout=(2.0, 4.0),
-                )
-                if rw.ok:
-                    d = (rw.json() or {}).get("data") or {}
-                    if isinstance(d, dict):
-                        if d.get("title"):
-                            out.append(f"TikTok video caption: {str(d['title'])[:3500]}")
-                        au = (d.get("author") or {}).get("nickname") or (d.get("author") or {}).get("unique_id")
-                        if au:
-                            out.append(f"TikTok author: {au}")
-            except Exception:
-                pass
-            return out
-
-        pool = ThreadPoolExecutor(max_workers=2)
-        try:
-            futs = [pool.submit(_tk_tikwm, resolved_url), pool.submit(_tk_oembed, resolved_url)]
-            try:
-                for fut in as_completed(futs, timeout=4.5):
-                    for entry in fut.result() or []:
-                        if entry not in collected:
-                            collected.append(entry)
-                    if any("TikTok video caption:" in c or "TikTok description:" in c for c in collected):
-                        break
-            except Exception:
-                pass
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-
-    # 3. Facebook (спочатку Supadata якщо є ключ, інакше паралельний mobile/crawler/plugins витяг)
-    elif "facebook.com" in host or "fb.com" in host or "fb.watch" in host or "fb.me" in host:
-        if SUPADATA_API_KEY:
-            sup_fb = _fetch_via_supadata(resolved_url)
-            if sup_fb:
-                collected.extend(sup_fb)
-                if sum(len(x) for x in sup_fb if not x.startswith("Author:")) >= 80:
-                    return "\n".join(collected)[:9500]
-        _fetch_facebook_context(resolved_url, collected)
-        return "\n".join(collected)[:9500]
-
-    # 4. Threads (Meta) — паралельний витяг через TelegramBot/crawler UA + microlink + jina + відео MP4
-    elif "threads.net" in host or "threads.com" in host:
-        clean_th_url = resolved_url.split("?", 1)[0].rstrip("/")
-        alt_th_url = clean_th_url.replace("threads.com", "threads.net") if "threads.com" in clean_th_url else clean_th_url.replace("threads.net", "threads.com")
-        th_variants = [
-            ("html", clean_th_url, _CRAWLER_UAS[2]),
-            ("html", clean_th_url, _CRAWLER_UAS[0]),
-            ("html", f"{clean_th_url}/embed", _CRAWLER_UAS[0]),
-            ("microlink", clean_th_url, _BROWSER_UA),
-            ("jina", alt_th_url, _BROWSER_UA),
-        ]
-
-        def _one_th(kind: str, ep: str, ua: str) -> List[str]:
-            out: List[str] = []
-            if kind == "microlink":
-                return _fetch_via_microlink(ep, timeout_sec=(1.8, 3.0))
-            if kind == "jina":
-                jt = _fetch_via_jina_reader(ep, timeout_sec=3.5)
-                if jt:
-                    out.append(f"Threads reader text: {jt}")
-                return out
-            try:
-                r_th = _get_http_session().get(
-                    ep,
-                    headers={
-                        "User-Agent": ua,
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                        "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
-                    },
-                    timeout=(1.5, 2.5),
-                    allow_redirects=True,
-                )
-                if not r_th.ok or not r_th.text:
-                    return out
-                raw_th = r_th.text[:120000]
-                for m_clean in _extract_meta_tags_from_html(raw_th):
-                    out.append(f"Threads meta: {m_clean}")
-                json_texts = _extract_embedded_text_snippets(raw_th, min_len=25, limit=6)
-                if json_texts:
-                    out.append("Threads post text: " + " | ".join(json_texts)[:3500])
-                mp4_u = _extract_mp4_from_html(raw_th)
-                if mp4_u:
-                    out.append(f"Video MP4 URL: {mp4_u}")
-                if "/embed" in ep:
-                    th_txt = _extract_visible_text(raw_th, max_chars=3000)
-                    if th_txt and len(th_txt) > 35 and not _is_login_or_block_text(th_txt[:300]):
-                        out.append(f"Threads embed text: {th_txt}")
-            except Exception:
-                pass
-            return out
-
-        pool = ThreadPoolExecutor(max_workers=len(th_variants))
-        try:
-            futs = [pool.submit(_one_th, k, e, u) for k, e, u in th_variants]
-            try:
-                for fut in as_completed(futs, timeout=3.8):
-                    for entry in fut.result() or []:
-                        if entry not in collected:
-                            collected.append(entry)
-                    if len("\n".join(collected)) > 220:
-                        break
-            except Exception:
-                pass
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-        return "\n".join(collected)[:9500]
-
-    # 5. Instagram (пости, Reels, каруселі) — спочатку швидкий Supadata (якщо є ключ), інакше embed/дзеркала
-    elif "instagram.com" in host or "instagr.am" in host:
-        if SUPADATA_API_KEY:
-            sup_ig = _fetch_via_supadata(resolved_url)
-            if sup_ig:
-                collected.extend(sup_ig)
-                ig_text_len = sum(len(x) for x in sup_ig if not x.startswith("Author:"))
-                if ig_text_len >= 80:
-                    return "\n".join(collected)[:9500]
-        clean_ig_url = resolved_url.split("?", 1)[0].rstrip("/") + "/"
-        sc_m = re.search(r"/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", clean_ig_url)
-        ig_variants: List[Tuple[str, str, str]] = [
-            ("html", clean_ig_url, _CRAWLER_UAS[0]),
-            ("embed", f"{clean_ig_url}embed/captioned/", _BROWSER_UA),
-            ("microlink", clean_ig_url, _BROWSER_UA),
-        ]
-        if sc_m:
-            sc = sc_m.group(1)
-            ig_variants.append(("html", f"https://www.kkinstagram.com/reel/{sc}/", _CRAWLER_UAS[2]))
-            ig_variants.append(("html", f"https://www.ddinstagram.com/reel/{sc}/", _CRAWLER_UAS[2]))
-
-        def _one_ig(kind: str, ep: str, ua: str) -> List[str]:
-            out: List[str] = []
-            if kind == "microlink":
-                return _fetch_via_microlink(ep, timeout_sec=(2.0, 3.5))
-            try:
-                r_ig = _get_http_session().get(
-                    ep,
-                    headers={"User-Agent": ua, "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7"},
-                    timeout=(1.8, 3.0),
-                    allow_redirects=True,
-                    proxies=_get_proxy_dict(),
-                )
-                if not r_ig.ok or not r_ig.text:
-                    return out
-                raw_ig = r_ig.text[:250000]
-                if kind == "embed":
-                    cap_m = re.search(r'<div[^>]*class=["\'][^"\']*Caption[^"\']*["\'][^>]*>(.*?)</div>', raw_ig, flags=re.I | re.S)
-                    if cap_m:
-                        cap_clean = html_lib.unescape(re.sub(r"<[^>]+>", " ", cap_m.group(1)))
-                        cap_clean = re.sub(r"\s+", " ", cap_clean).strip()
-                        if len(cap_clean) > 20 and not _is_login_or_block_text(cap_clean[:300]):
-                            out.append(f"Instagram caption: {cap_clean[:3500]}")
-                for m_clean in _extract_meta_tags_from_html(raw_ig):
-                    out.append(f"Instagram meta: {m_clean}")
-                emb_snips = _extract_embedded_text_snippets(raw_ig, min_len=25, limit=5)
-                if emb_snips:
-                    out.append("Instagram text: " + " | ".join(emb_snips)[:3000])
-            except Exception:
-                pass
-            return out
-
-        pool = ThreadPoolExecutor(max_workers=len(ig_variants))
-        try:
-            futs = [pool.submit(_one_ig, k, e, u) for k, e, u in ig_variants]
-            try:
-                for fut in as_completed(futs, timeout=4.2):
-                    for entry in fut.result() or []:
-                        if entry not in collected:
-                            collected.append(entry)
-                    if len("\n".join(collected)) > 180:
-                        break
-            except Exception:
-                pass
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-        return "\n".join(collected)[:9500]
-
-    # 5b. Pinterest (oEmbed + TelegramBot UA + Microlink)
-    elif "pinterest." in host or "pin.it" in host:
-        def _pin_oembed(target_u: str) -> List[str]:
-            out: List[str] = []
-            try:
-                ro = _get_http_session().get(
-                    f"https://www.pinterest.com/oembed.json?url={quote(target_u, safe='')}",
-                    headers={"User-Agent": _CRAWLER_UAS[2]},
-                    timeout=(2.0, 3.5),
-                )
-                if ro.ok:
-                    jo = ro.json() or {}
-                    if jo.get("title"):
-                        out.append(f"Pinterest title: {str(jo['title'])[:400]}")
-                    if jo.get("author_name"):
-                        out.append(f"Pinterest author: {str(jo['author_name'])[:120]}")
-            except Exception:
-                pass
-            return out
-
-        def _pin_html(target_u: str, ua: str) -> List[str]:
-            out: List[str] = []
-            try:
-                rp = _get_http_session().get(
-                    target_u,
-                    headers={"User-Agent": ua, "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7"},
-                    timeout=(2.0, 3.5),
-                    allow_redirects=True,
-                )
-                if rp.ok and rp.text:
-                    raw_p = rp.text[:250000]
-                    for m_clean in _extract_meta_tags_from_html(raw_p):
-                        out.append(f"Pinterest meta: {m_clean}")
-                    for ld_block in _extract_json_ld_recipes(raw_p):
-                        out.append(f"Structured Recipe JSON-LD: {ld_block}")
-                        break
-                    emb_p = _extract_embedded_text_snippets(raw_p, min_len=25, limit=5)
-                    if emb_p:
-                        out.append("Pinterest text: " + " | ".join(emb_p)[:3000])
-                    mp4_u = _extract_mp4_from_html(raw_p)
-                    if mp4_u:
-                        out.append(f"Video MP4 URL: {mp4_u}")
-            except Exception:
-                pass
-            return out
-
-        pool = ThreadPoolExecutor(max_workers=4)
-        try:
-            futs = [
-                pool.submit(_pin_oembed, resolved_url),
-                pool.submit(_pin_html, resolved_url, _CRAWLER_UAS[2]),
-                pool.submit(_pin_html, resolved_url, _CRAWLER_UAS[0]),
-                pool.submit(_fetch_via_microlink, resolved_url, (2.0, 3.5)),
-            ]
-            try:
-                for fut in as_completed(futs, timeout=4.0):
-                    for entry in fut.result() or []:
-                        if entry not in collected:
-                            collected.append(entry)
-                    if len("\n".join(collected)) > 240:
-                        break
-            except Exception:
-                pass
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-        return "\n".join(collected)[:9500]
-
-    # 6. X / Twitter
-    elif "x.com" in host or "twitter.com" in host:
-        try:
-            fx_url = re.sub(r"https?://(?:www\.)?(?:x|twitter)\.com", "https://api.fxtwitter.com", resolved_url.split("?", 1)[0])
-            rfx = _get_http_session().get(fx_url, headers={"User-Agent": _BROWSER_UA}, timeout=6)
-            if rfx.ok:
-                j = rfx.json()
-                tw = j.get("tweet") or {}
-                if tw.get("text"):
-                    collected.append(f"X/Twitter post text: {tw['text'][:3500]}")
-                if (tw.get("author") or {}).get("name"):
-                    collected.append(f"Author: {tw['author']['name']}")
-        except Exception:
-            pass
         try:
             oe = requests.get(
-                f"https://publish.twitter.com/oembed?url={quote(resolved_url, safe='')}",
-                timeout=5,
+                f"https://www.tiktok.com/oembed?url={quote(url, safe='')}",
+                timeout=8,
             )
             if oe.ok:
                 j = oe.json()
-                if j.get("html"):
-                    tw_txt = _extract_visible_text(j["html"], max_chars=2500)
-                    if tw_txt:
-                        collected.append(f"X/Twitter oEmbed: {tw_txt}")
+                if j.get("title"):
+                    collected.append(f"TikTok description: {j['title']}")
         except Exception:
             pass
-
-    # 7. Telegram (t.me)
-    elif "t.me" in host or "telegram.me" in host:
-        clean_tg = resolved_url.split("?", 1)[0].rstrip("/")
-        try:
-            rtg = _get_http_session().get(f"{clean_tg}?embed=1", headers={"User-Agent": _BROWSER_UA}, timeout=6)
-            if rtg.ok and rtg.text:
-                msg_m = re.search(r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', rtg.text, flags=re.I | re.S)
-                if msg_m:
-                    tg_txt = _extract_visible_text(msg_m.group(1), max_chars=4000)
-                    if tg_txt:
-                        collected.append(f"Telegram post text: {tg_txt}")
-        except Exception:
-            pass
-
-    # 8. Reddit
-    elif "reddit.com" in host:
-        clean_rd = resolved_url.split("?", 1)[0].rstrip("/")
-        try:
-            rrd = _get_http_session().get(f"{clean_rd}.json", headers={"User-Agent": "IjLabRecipeBot/1.0"}, timeout=6)
-            if rrd.ok:
-                j = rrd.json()
-                if isinstance(j, list) and j:
-                    post = ((j[0].get("data") or {}).get("children") or [{}])[0].get("data") or {}
-                    if post.get("title"):
-                        collected.append(f"Reddit title: {post['title']}")
-                    if post.get("selftext"):
-                        collected.append(f"Reddit post text: {post['selftext'][:4000]}")
-        except Exception:
-            pass
-
-    # 9. Універсальний витяг HTML (сайти, Pinterest, блоги, медіа) + швидкий crawler fallback
-    if len("\n".join(collected)) > 260:
-        return "\n".join(collected)[:9500]
-
-    def _parse_html_into_collected(page_html: str) -> None:
-        for m_clean in _extract_meta_tags_from_html(page_html):
-            entry = f"Meta: {m_clean}"
-            if entry not in collected:
-                collected.append(entry)
-        for ld_block in _extract_json_ld_recipes(page_html):
-            entry = f"Structured Recipe JSON-LD: {ld_block}"
-            if entry not in collected:
-                collected.append(entry)
-                break
-        emb_snippets = _extract_embedded_text_snippets(page_html, min_len=25, limit=6)
-        if emb_snippets:
-            entry = "Embedded page snippets: " + " | ".join(emb_snippets)[:3000]
-            if entry not in collected:
-                collected.append(entry)
-        body_txt = _extract_visible_text(page_html, max_chars=4000)
-        if body_txt and len(body_txt) > 60 and not _is_login_or_block_text(body_txt[:350]):
-            entry = f"Page text excerpt: {body_txt}"
-            if entry not in collected:
-                collected.append(entry)
-
-    def _fetch_html(ua: str, to_sec: float = 4.5) -> str:
-        try:
-            resp = _get_http_session().get(
-                resolved_url,
-                headers={
-                    "User-Agent": ua,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
-                },
-                timeout=to_sec,
-                allow_redirects=True,
-            )
-            if resp.ok and resp.text:
-                return resp.text[:250000]
-        except Exception:
-            pass
-        return ""
-
-    first_html = _fetch_html(_BROWSER_UA, to_sec=4.5)
-    if first_html:
-        _parse_html_into_collected(first_html)
-
-    if len("\n".join(collected)) <= 320 and "instagram.com" not in host and "threads." not in host:
-        fallback_uas = [_CRAWLER_UAS[0]] if "pinterest." in host else [_CRAWLER_UAS[0], _CRAWLER_UAS[1]]
-        pool = ThreadPoolExecutor(max_workers=len(fallback_uas))
-        try:
-            futures = [pool.submit(_fetch_html, ua, 4.0) for ua in fallback_uas]
+    elif "instagram.com" in host or "instagr.am" in host:
+        # Для Instagram Reels/постов обычный GET без авторизации чаще всего отдаёт
+        # логин-заглушку (Login • Instagram) или пустой SPA-контейнер.
+        # Пробуем публичные oembed / embed / embed.js endpoints и отбрасываем login-заглушки.
+        ig_headers = {
+            "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+            "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7",
+        }
+        clean_ig_url = url.split("?", 1)[0].rstrip("/") + "/"
+        for ig_ep in (
+            f"https://api.instagram.com/oembed/?url={quote(clean_ig_url, safe='')}",
+            f"{clean_ig_url}embed/captioned/",
+            f"{clean_ig_url}embed/",
+        ):
             try:
-                for fut in as_completed(futures, timeout=4.2):
-                    html_chunk = fut.result()
-                    if html_chunk:
-                        _parse_html_into_collected(html_chunk)
-                        if len("\n".join(collected)) > 450:
-                            break
+                r_ig = requests.get(ig_ep, headers=ig_headers, timeout=6, allow_redirects=True)
+                if not r_ig.ok or not r_ig.text:
+                    continue
+                raw_ig = r_ig.text
+                low_ig = raw_ig.lower()
+                if any(bad in low_ig for bad in ("login • instagram", "accounts/login", "log in or sign up")):
+                    continue
+                if ig_ep.endswith("/oembed/") or "/oembed" in ig_ep:
+                    try:
+                        jg = r_ig.json()
+                        if jg.get("title"):
+                            collected.append(f"Instagram title: {jg['title']}")
+                        if jg.get("author_name"):
+                            collected.append(f"Instagram author: {jg['author_name']}")
+                        if jg.get("html"):
+                            cap_txt = html_lib.unescape(re.sub(r"<[^>]+>", " ", jg["html"]))
+                            cap_txt = re.sub(r"\s+", " ", cap_txt).strip()
+                            if cap_txt and len(cap_txt) > 15:
+                                collected.append(f"Instagram caption: {cap_txt[:2500]}")
+                    except Exception:
+                        pass
+                else:
+                    ig_txt = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw_ig, flags=re.I | re.S)
+                    ig_txt = html_lib.unescape(re.sub(r"<[^>]+>", " ", ig_txt))
+                    ig_txt = re.sub(r"\s+", " ", ig_txt).strip()
+                    if ig_txt and len(ig_txt) > 30:
+                        collected.append(f"Instagram embed text: {ig_txt[:3000]}")
+                        break
             except Exception:
-                pass
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-
-    return "\n".join(collected)[:9500]
-
-
-def _lookup_url_via_gemini_search(url: str) -> str:
-    """Резервний пошук публічних деталей про URL через Gemini Google Search Grounding."""
-    if not GEMINI_API_KEY or not url:
-        return ""
-    search_prompt = (
-        f"Find the exact dish name, recipe ingredients, and post/video description for this URL: {url}. "
-        f"Return a concise plain-text summary of what dish or recipe is shown at this link. "
-        f"If nothing public is indexed for this exact link, reply strictly with NO_PUBLIC_INFO."
-    )
-    for model_name in ("gemini-2.5-flash",):
-        try:
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-            resp = _get_http_session().post(
-                endpoint,
-                json={
-                    "contents": [{"parts": [{"text": search_prompt}]}],
-                    "tools": [{"google_search": {}}],
-                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600},
-                },
-                timeout=(2.0, 4.0),
-            )
-            if not resp.ok:
                 continue
-            cands = resp.json().get("candidates") or []
-            if not cands:
-                return ""
-            parts = (cands[0].get("content") or {}).get("parts") or []
-            txt = " ".join(str(p.get("text") or "") for p in parts).strip()
-            if txt and "NO_PUBLIC_INFO" not in txt.upper():
-                return f"Web search lookup for URL: {txt[:3000]}"
-            return ""
-        except Exception:
-            continue
-    return ""
+
+    try:
+        resp = requests.get(url, headers=headers, timeout=6, allow_redirects=True)
+        if resp.ok and resp.text:
+            page_html = resp.text[:150000]
+
+            title_m = re.search(r"<title[^>]*>(.*?)</title>", page_html, flags=re.I | re.S)
+            if title_m:
+                t_clean = html_lib.unescape(re.sub(r"<[^>]+>", " ", title_m.group(1))).strip()
+                if t_clean:
+                    collected.append(f"Page title: {t_clean}")
+
+            for meta_pat in (
+                r'<meta[^>]+(?:name|property)=["\'](?:description|og:title|og:description|twitter:description)["\'][^>]+content=["\'](.*?)["\']',
+                r'<meta[^>]+content=["\'](.*?)["\'][^>]+(?:name|property)=["\'](?:description|og:title|og:description|twitter:description)["\']',
+            ):
+                for m in re.findall(meta_pat, page_html, flags=re.I | re.S):
+                    m_clean = html_lib.unescape(m).strip()
+                    low_m = m_clean.lower()
+                    if any(bad in low_m for bad in ("login • instagram", "create an account or log in", "log in to instagram")):
+                        continue
+                    if m_clean and m_clean not in collected:
+                        collected.append(f"Meta: {m_clean}")
+
+            for ld_raw in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', page_html, flags=re.I | re.S):
+                if "Recipe" in ld_raw or "recipeIngredient" in ld_raw:
+                    collected.append(f"Structured Recipe JSON-LD: {ld_raw.strip()[:4500]}")
+                    break
+
+            body_txt = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", page_html, flags=re.I | re.S)
+            body_txt = html_lib.unescape(re.sub(r"<[^>]+>", " ", body_txt))
+            body_txt = re.sub(r"\s+", " ", body_txt).strip()
+            if body_txt:
+                collected.append(f"Page text excerpt: {body_txt[:4000]}")
+    except Exception:
+        pass
+
+    return "\n".join(collected)[:8000]
 
 
 def _clean_json_text(raw: str) -> str:
@@ -2348,9 +1290,9 @@ def _call_groq_chat(
     if not GROQ_API_KEY:
         raise RuntimeError("MISSING_GROQ_API_KEY")
 
-    deprecated_groq = {"llama3-8b-8192", "llama3-70b-8192", "mixtral-8x7b-32768", "gemma2-9b-it"}
+    deprecated_groq = {"llama-3.1-8b-instant", "llama3-8b-8192", "llama3-70b-8192", "mixtral-8x7b-32768", "gemma2-9b-it"}
     models_to_try = [GROQ_MODEL] if (GROQ_MODEL and GROQ_MODEL not in deprecated_groq) else []
-    for fb in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b", "meta-llama/llama-4-scout-17b-16e-instruct"):
+    for fb in ("llama-3.3-70b-versatile", "meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3-32b"):
         if fb not in models_to_try:
             models_to_try.append(fb)
 
@@ -2364,7 +1306,6 @@ def _call_groq_chat(
                     {"role": "user", "content": user_content},
                 ],
                 "temperature": temperature,
-                "max_tokens": 3000,
             }
             if json_mode:
                 payload["response_format"] = {"type": "json_object"}
@@ -2395,11 +1336,7 @@ def _call_groq_chat(
 
 
 def _normalize_recipe_dict(parsed: Dict[str, Any], source_url: str = "") -> Optional[Dict[str, Any]]:
-    if not isinstance(parsed, dict):
-        return None
-    if not parsed.get("title"):
-        parsed["title"] = parsed.get("dish_name") or parsed.get("name") or parsed.get("recipe_name") or ""
-    if not parsed.get("title") or not parsed.get("ingredients"):
+    if not isinstance(parsed, dict) or not parsed.get("title") or not parsed.get("ingredients"):
         return None
     parsed["source_url"] = source_url
     try:
@@ -2415,16 +1352,10 @@ def _normalize_recipe_dict(parsed: Dict[str, Any], source_url: str = "") -> Opti
     norm_ings = []
     for item in parsed.get("ingredients", []):
         if isinstance(item, dict) and item.get("name"):
-            emo_val = str(item.get("emoji") or "").strip()
-            if emo_val and not re.match(r"^[\U0001F300-\U0001FAFF\u2600-\u27BF]", emo_val):
-                emo_val = ""
-            ing_obj = {
+            norm_ings.append({
                 "name": str(item.get("name", "")).strip(),
                 "amount": str(item.get("amount", "")).strip(),
-            }
-            if emo_val:
-                ing_obj["emoji"] = emo_val[:4]
-            norm_ings.append(ing_obj)
+            })
         elif isinstance(item, str) and item.strip():
             norm_ings.append({"name": item.strip(), "amount": ""})
     if not norm_ings:
@@ -2529,82 +1460,12 @@ def generate_recipe_structured(
     prompt_text: str,
     lang: str = "uk",
     active_af: Optional[Dict[str, Any]] = None,
-    progress_cb: Optional[Any] = None,
 ) -> Dict[str, Any]:
     if not GEMINI_API_KEY and not GROQ_API_KEY:
         raise RuntimeError("MISSING_GEMINI_API_KEY")
 
     source_url = extract_first_url(prompt_text)
-    extra_user_txt_pre = re.sub(r"https?://\S+", "", prompt_text).strip()
-    if source_url and not extra_user_txt_pre and not active_af:
-        cached_rec = get_cached_url_recipe(source_url, lang)
-        if cached_rec:
-            return cached_rec
-
-    if source_url and progress_cb:
-        try:
-            progress_cb("extract")
-        except Exception:
-            pass
-    t_ext0 = time.monotonic()
     url_context = fetch_url_recipe_context(source_url) if source_url else ""
-    t_ctx_done = time.monotonic()
-    if source_url:
-        real_chars = sum(
-            len(ln) for ln in url_context.splitlines()
-            if ln.strip() and not ln.startswith((
-                "Source URL:", "Original URL:", "Resolved Facebook URL:",
-                "Video MP4 URL:", "Pinterest author:", "Author:"
-            ))
-        )
-        has_direct_mp4 = "Video MP4 URL:" in url_context
-        if real_chars < 180 and not has_direct_mp4:
-            pro_fns = []
-            if SUPADATA_API_KEY:
-                pro_fns.append(_fetch_via_supadata)
-            elif APIFY_TOKEN:
-                pro_fns.append(_fetch_via_apify)
-            _src_h = (urlparse(source_url).netloc or "").lower()
-            _skip_ytdlp = SUPADATA_API_KEY and any(sn in _src_h for sn in ("instagram.com", "instagr.am", "facebook.com", "fb.watch", "fb.com", "threads.", "tiktok.com"))
-            if not _skip_ytdlp:
-                pro_fns.append(_fetch_via_ytdlp)
-            pro_pool = ThreadPoolExecutor(max_workers=len(pro_fns))
-            try:
-                pro_futs = [pro_pool.submit(fn, source_url) for fn in pro_fns]
-                try:
-                    for fut in as_completed(pro_futs, timeout=11.0):
-                        try:
-                            extra_items = fut.result() or []
-                        except Exception:
-                            extra_items = []
-                        if extra_items:
-                            url_context = (url_context + "\n" + "\n".join(extra_items)).strip()
-                            if any(x.startswith("Video transcript:") or len(x) > 160 for x in extra_items):
-                                break
-                except Exception:
-                    pass
-            finally:
-                pro_pool.shutdown(wait=False, cancel_futures=True)
-        t_pro_done = time.monotonic()
-        print(f"[EXTRACT] url={source_url[:70]} t_ctx={t_ctx_done - t_ext0:.2f}s t_pro={t_pro_done - t_ctx_done:.2f}s real_chars={real_chars}")
-    if source_url:
-        content_lines = [
-            ln for ln in url_context.splitlines()
-            if ln.strip() and not ln.startswith(("Source URL:", "Original URL:", "Resolved Facebook URL:"))
-        ]
-        src_host_chk = (urlparse(source_url).netloc or "").lower()
-        is_social_host = any(sn in src_host_chk for sn in ("facebook.com", "fb.com", "fb.watch", "fb.me", "instagram.com", "instagr.am", "threads.net", "threads.com", "tiktok.com"))
-        if not content_lines and not is_social_host:
-            search_extra = _lookup_url_via_gemini_search(source_url)
-            if search_extra:
-                url_context = f"{url_context}\n{search_extra}".strip()
-                content_lines.append(search_extra)
-        extra_user_txt = re.sub(r"https?://\S+", "", prompt_text).strip()
-        if not content_lines and len(extra_user_txt) < 4:
-            src_host = (urlparse(source_url).netloc or "").lower()
-            if any(sn in src_host for sn in ("facebook.com", "fb.com", "fb.watch", "fb.me", "instagram.com", "threads.net", "threads.com")):
-                raise RuntimeError("PRIVATE_SOCIAL_LINK")
-
     lang_name = {"uk": "Ukrainian", "ru": "Russian", "en": "English"}.get(lang, "Ukrainian")
     af_clause = (
         f"Calibrate airfryer_tip and airfryer_steps specifically for the user's air fryer: {active_af['model_name']} ({active_af['volume_l']} L capacity, {active_af['power_w']} W power), specifying preheat, exact °C, minutes, batch load for {active_af['volume_l']} L, and flip/shake timing."
@@ -2615,16 +1476,16 @@ def generate_recipe_structured(
     sys_prompt = (
         f"You are an expert chef and nutritionist for the ЇжLab culinary app. "
         f"Respond strictly in {lang_name}. "
-        f"CRITICAL RULE: Generate a recipe STRICTLY matching the dish, caption, or video/social link provided by the user. "
+        f"CRITICAL RULE: Generate a recipe STRICTLY matching the dish, caption, or video link provided by the user. "
         f"NEVER invent or substitute a generic or unrelated dish (like salmon & broccoli) when a link or specific dish is given! "
-        f"If a URL (from Facebook, Instagram, Threads, TikTok, or any social network/website) has no public caption/text available in the extracted context, DO NOT invent a random dish like 'Хрустка картопля з пармезаном' or 'Лосось у медово-гірчичній глазурі'. Instead, set title to a neutral placeholder in {lang_name} stating that the post/video caption is private or unavailable from the link alone (e.g. 'Рецепт за посиланням (опис публікації закритий)') and briefly note in steps that the user can paste the text/ingredients or send a screenshot or photo of the recipe. "
+        f"If a URL (such as Instagram Reels) has no public caption/text available in the extracted context, DO NOT invent a random dish like 'Хрустка картопля з пармезаном' or 'Лосось у медово-гірчичній глазурі'. Instead, set title to a neutral placeholder in {lang_name} stating that the Instagram Reels caption/description is private or unavailable from the link alone (e.g. 'Рецепт з Instagram Reels (опис відео закритий)') and briefly note that the user can paste the caption/ingredients or attach a screenshot/photo of the dish. "
         f"Calculate realistic calories (kcal) and macros (protein p, fat f, carbs c) per 100g and per serving based on the actual ingredients. "
         f"{af_clause} "
         f"Return ONLY valid JSON with these exact keys:\n"
         f'{{\n'
         f'  "title": "Exact dish name in {lang_name}",\n'
         f'  "servings": 2,\n'
-        f'  "ingredients": [{{"name": "Ingredient name", "amount": "weight or volume", "emoji": "1 best food/drink emoji"}}],\n'
+        f'  "ingredients": [{{"name": "Ingredient name", "amount": "weight or volume"}}],\n'
         f'  "steps": ["Detailed standard cooking step 1 with fitting culinary emojis", "Detailed standard cooking step 2"],\n'
         f'  "airfryer_steps": ["Detailed air fryer step 1 with °C, minutes & emojis", "Detailed air fryer step 2"],\n'
         f'  "nutrition_per_serving": {{"kcal": 350, "weight_g": 280, "p": 28.0, "f": 14.0, "c": 22.0}},\n'
@@ -2634,105 +1495,76 @@ def generate_recipe_structured(
         f'}}'
     )
 
-    video_mp4_b64 = ""
-    if source_url and GEMINI_API_KEY:
-        real_text_chars = sum(
-            len(ln) for ln in url_context.splitlines()
-            if ln.strip() and not ln.startswith((
-                "Source URL:", "Original URL:", "Resolved Facebook URL:",
-                "Video MP4 URL:", "Pinterest author:", "Author:"
-            ))
-        )
-        if real_text_chars < 180:
-            mp4_match = re.search(r"^Video MP4 URL:\s*(https://\S+)", url_context, flags=re.M)
-            mp4_url = mp4_match.group(1).strip() if mp4_match else _extract_direct_video_url_fallback(source_url)
-            if mp4_url:
-                if progress_cb:
-                    try:
-                        progress_cb("video")
-                    except Exception:
-                        pass
-                v_bytes = _download_video_bytes(mp4_url, max_bytes=8 * 1024 * 1024)
-                if v_bytes:
-                    video_mp4_b64 = base64.b64encode(v_bytes).decode("ascii")
-
-    clean_url_ctx = "\n".join(
-        ln for ln in url_context.splitlines()
-        if not ln.startswith("Video MP4 URL:")
-    ).strip()
-
     user_content = f"User request: {prompt_text}"
-    if clean_url_ctx:
-        user_content += f"\n\nExtracted page/video context:\n{clean_url_ctx}"
-    if video_mp4_b64:
-        user_content += "\n\nIMPORTANT: Watch and listen to the attached cooking video carefully (spoken voiceover, on-screen text/captions, and visual ingredients/actions) to extract the complete, accurate recipe!"
+    if url_context:
+        user_content += f"\n\nExtracted page/video context:\n{url_context}"
 
     env_model = (os.getenv("GEMINI_MODEL") or "").strip()
     models_to_try = [env_model] if env_model else []
-    for fallback_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-2.0-flash"):
+    for fallback_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
         if fallback_m not in models_to_try:
             models_to_try.append(fallback_m)
 
     last_error = "Gemini API request failed"
-    if progress_cb:
+
+    for model_name in models_to_try:
         try:
-            progress_cb("ai")
-        except Exception:
-            pass
-    print(f"[TIMING] ctx_len={len(clean_url_ctx)} video={bool(video_mp4_b64)} url={bool(source_url)}")
-    ai_deadline = time.monotonic() + 26.0
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            payload = {
+                "contents": [
+                    {"parts": [{"text": f"{sys_prompt}\n\n{user_content}"}]}
+                ],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "temperature": 0.35,
+                    "maxOutputTokens": 4096,
+                    **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
+                },
+            }
+            resp = requests.post(endpoint, json=payload, timeout=30)
+            if not resp.ok:
+                last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
+                continue
 
-    if GEMINI_API_KEY:
-        for model_name in models_to_try:
-            if time.monotonic() > ai_deadline:
-                break
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                last_error = "Empty candidates from Gemini"
+                continue
+
+            raw_text = candidates[0]["content"]["parts"][0]["text"]
+            parsed = _parse_ai_json(raw_text)
+            if not parsed.get("title") or not parsed.get("ingredients"):
+                last_error = "Incomplete recipe JSON"
+                continue
+
+            parsed["source_url"] = source_url
             try:
-                endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-                gem_parts = [{"text": f"{sys_prompt}\n\n{user_content}"}]
-                if video_mp4_b64:
-                    gem_parts.append({"inline_data": {"mime_type": "video/mp4", "data": video_mp4_b64}})
-                payload = {
-                    "contents": [
-                        {"parts": gem_parts}
-                    ],
-                    "generationConfig": {
-                        "responseMimeType": "application/json",
-                        "temperature": 0.35,
-                        "maxOutputTokens": 3200,
-                        **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
-                    },
-                }
-                resp = _get_http_session().post(endpoint, json=payload, timeout=(3.0, 20.0 if video_mp4_b64 else 15.0))
-                if not resp.ok:
-                    last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
-                    continue
-
-                data = resp.json()
-                candidates = data.get("candidates") or []
-                if not candidates:
-                    last_error = "Empty candidates from Gemini"
-                    continue
-
-                raw_text = candidates[0]["content"]["parts"][0]["text"]
-                parsed = _parse_ai_json(raw_text)
-                norm = _normalize_recipe_dict(parsed, source_url=source_url)
-                if not norm:
-                    last_error = "Incomplete recipe JSON"
-                    continue
-                t_low = str(norm.get("title") or "").lower()
-                if any(w in t_low for w in ("закрит", "недоступ", "private", "unavailable", "закрыт")):
-                    raise RuntimeError("PRIVATE_SOCIAL_LINK")
-                if source_url and not active_af:
-                    save_cached_url_recipe(source_url, lang, norm)
-                return norm
-            except RuntimeError as r_exc:
-                if "PRIVATE_SOCIAL_LINK" in str(r_exc):
-                    raise
-                last_error = str(r_exc)
-            except Exception as exc:
-                last_error = str(exc)
-                if GROQ_API_KEY:
-                    break
+                parsed["servings"] = max(1, int(float(parsed.get("servings") or 2)))
+            except (TypeError, ValueError):
+                parsed["servings"] = 2
+            if not isinstance(parsed.get("steps"), list):
+                parsed["steps"] = [str(parsed.get("steps"))] if parsed.get("steps") else []
+            if not isinstance(parsed.get("airfryer_steps"), list):
+                parsed["airfryer_steps"] = []
+            parsed["chef_tip"] = str(parsed.get("chef_tip") or "").strip()
+            parsed["airfryer_tip"] = str(parsed.get("airfryer_tip") or "").strip()
+            norm_ings = []
+            for item in parsed.get("ingredients", []):
+                if isinstance(item, dict) and item.get("name"):
+                    norm_ings.append({
+                        "name": str(item.get("name", "")).strip(),
+                        "amount": str(item.get("amount", "")).strip(),
+                    })
+                elif isinstance(item, str) and item.strip():
+                    norm_ings.append({"name": item.strip(), "amount": ""})
+            if not norm_ings:
+                last_error = "Empty normalized ingredients"
+                continue
+            parsed["ingredients"] = norm_ings
+            return parsed
+        except Exception as exc:
+            last_error = str(exc)
 
     if "404" in last_error:
         try:
@@ -2766,7 +1598,7 @@ def generate_recipe_structured(
                                 "maxOutputTokens": 4096,
                             },
                         }
-                        resp = _get_http_session().post(endpoint, json=payload, timeout=16)
+                        resp = requests.post(endpoint, json=payload, timeout=30)
                         if not resp.ok:
                             last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
                             continue
@@ -2775,9 +1607,27 @@ def generate_recipe_structured(
                             continue
                         raw_text = candidates[0]["content"]["parts"][0]["text"]
                         parsed = _parse_ai_json(raw_text)
-                        norm = _normalize_recipe_dict(parsed, source_url=source_url)
-                        if norm:
-                            return norm
+                        if parsed.get("title") and parsed.get("ingredients"):
+                            parsed["source_url"] = source_url
+                            try:
+                                parsed["servings"] = max(1, int(float(parsed.get("servings") or 2)))
+                            except (TypeError, ValueError):
+                                parsed["servings"] = 2
+                            if not isinstance(parsed.get("steps"), list):
+                                parsed["steps"] = [str(parsed.get("steps"))] if parsed.get("steps") else []
+                            if not isinstance(parsed.get("airfryer_steps"), list):
+                                parsed["airfryer_steps"] = []
+                            parsed["chef_tip"] = str(parsed.get("chef_tip") or "").strip()
+                            parsed["airfryer_tip"] = str(parsed.get("airfryer_tip") or "").strip()
+                            norm_ings = []
+                            for item in parsed.get("ingredients", []):
+                                if isinstance(item, dict) and item.get("name"):
+                                    norm_ings.append({"name": str(item.get("name", "")).strip(), "amount": str(item.get("amount", "")).strip()})
+                                elif isinstance(item, str) and item.strip():
+                                    norm_ings.append({"name": item.strip(), "amount": ""})
+                            if norm_ings:
+                                parsed["ingredients"] = norm_ings
+                                return parsed
                     except Exception as exc2:
                         last_error = str(exc2)
         except Exception:
@@ -2795,61 +1645,13 @@ def generate_recipe_structured(
             parsed_groq = _parse_ai_json(raw_groq)
             norm_groq = _normalize_recipe_dict(parsed_groq, source_url=source_url)
             if norm_groq:
-                t_low_g = str(norm_groq.get("title") or "").lower()
-                if any(w in t_low_g for w in ("закрит", "недоступ", "private", "unavailable", "закрыт")):
-                    raise RuntimeError("PRIVATE_SOCIAL_LINK")
-                if source_url and not active_af:
-                    save_cached_url_recipe(source_url, lang, norm_groq)
                 return norm_groq
             last_error = f"{last_error} | Groq: incomplete JSON"
-        except RuntimeError as r_exc:
-            if "PRIVATE_SOCIAL_LINK" in str(r_exc):
-                raise
-            last_error = f"{last_error} | Groq: {r_exc}"
         except Exception as g_exc:
             last_error = f"{last_error} | Groq: {g_exc}"
 
-    if OPENAI_API_KEY:
-        try:
-            roai = _get_http_session().post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"},
-                json={
-                    "model": OPENAI_MODEL,
-                    "messages": [
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": user_content},
-                    ],
-                    "response_format": {"type": "json_object"},
-                    "temperature": 0.35,
-                },
-                timeout=(3.0, 20.0),
-            )
-            if roai.ok:
-                raw_oai = roai.json()["choices"][0]["message"]["content"]
-                norm_oai = _normalize_recipe_dict(_parse_ai_json(raw_oai), source_url=source_url)
-                if norm_oai:
-                    if source_url and not active_af:
-                        save_cached_url_recipe(source_url, lang, norm_oai)
-                    return norm_oai
-            else:
-                last_error = f"{last_error} | OpenAI HTTP {roai.status_code}"
-        except Exception as oai_exc:
-            last_error = f"{last_error} | OpenAI: {oai_exc}"
-
     raise RuntimeError(f"AI_ERROR: {last_error}")
 
-
-def _detect_image_mime(image_bytes: bytes, fallback_mime: str = "image/jpeg") -> str:
-    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if image_bytes.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
-        return "image/webp"
-    if fallback_mime in ("image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"):
-        return fallback_mime
-    return "image/jpeg"
 
 
 def analyze_image_recipe_structured(
@@ -2872,15 +1674,10 @@ def analyze_image_recipe_structured(
     )
 
     sys_prompt = (
-        f"You are an expert chef, OCR specialist, and nutritionist for the ЇжLab culinary app. "
+        f"You are an expert chef and nutritionist for the ЇжLab culinary app. "
         f"Respond strictly in {lang_name}. "
-        f"Look closely at the attached image. It may be:\n"
-        f"1) A photo of a handwritten or printed recipe on a sheet of paper, notebook page, sticky note, or recipe card (including cursive handwriting, faded ink, Ukrainian/Russian/English notes, and abbreviations like ст.л., ч.л., скл., г, мл, шт.).\n"
-        f"2) A screenshot from Facebook, Instagram, Threads, TikTok, Pinterest, or a culinary website.\n"
-        f"3) A photo of a finished dish or raw ingredients on a table.\n"
-        f"Carefully transcribe and preserve EVERY ingredient, quantity, and instruction written on the paper/screenshot. "
-        f"If the handwritten note only lists ingredients without detailed steps, logically reconstruct clear cooking steps using those exact ingredients. "
-        f"If the paper has no dish title, infer the accurate dish name from the ingredients and steps. "
+        f"Look closely at the attached image (which may be a photo of a dish, a screenshot of an Instagram Reel / TikTok / Pinterest recipe, or a list of ingredients/text on screen). "
+        f"Identify the dish or ingredients shown in the image (and respect any caption/text visible on the screenshot or provided by the user). "
         f"Do NOT invent an unrelated dish. "
         f"Calculate realistic calories (kcal) and macros (protein p, fat f, carbs c) per 100g and per serving based on the identified dish/ingredients. "
         f"{af_clause} "
@@ -2888,7 +1685,7 @@ def analyze_image_recipe_structured(
         f'{{\n'
         f'  "title": "Dish name in {lang_name}",\n'
         f'  "servings": 2,\n'
-        f'  "ingredients": [{{"name": "Ingredient name", "amount": "weight or volume", "emoji": "1 best food/drink emoji"}}],\n'
+        f'  "ingredients": [{{"name": "Ingredient name", "amount": "weight or volume"}}],\n'
         f'  "steps": ["Detailed standard cooking step 1 with fitting culinary emojis", "Detailed standard cooking step 2"],\n'
         f'  "airfryer_steps": ["Detailed air fryer step 1 with °C, minutes & emojis", "Detailed air fryer step 2"],\n'
         f'  "nutrition_per_serving": {{"kcal": 350, "weight_g": 280, "p": 28.0, "f": 14.0, "c": 22.0}},\n'
@@ -2898,13 +1695,9 @@ def analyze_image_recipe_structured(
         f'}}'
     )
 
-    extra_note = (
-        f"User caption/note: {caption_text}"
-        if caption_text
-        else "Carefully read any handwritten/printed text, screenshot text, or dish/ingredients shown in this image."
-    )
+    extra_note = f"User caption/note: {caption_text}" if caption_text else "Analyze the dish/ingredients/screenshot shown in this image."
     b64_img = base64.b64encode(image_bytes).decode("ascii")
-    safe_mime = _detect_image_mime(image_bytes, fallback_mime=mime_type)
+    safe_mime = mime_type if mime_type in ("image/jpeg", "image/png", "image/webp") else "image/jpeg"
 
     env_model = (os.getenv("GEMINI_MODEL") or "").strip()
     models_to_try = [env_model] if env_model else []
@@ -2927,12 +1720,11 @@ def analyze_image_recipe_structured(
                 ],
                 "generationConfig": {
                     "responseMimeType": "application/json",
-                    "temperature": 0.3,
-                    "maxOutputTokens": 2400,
+                    "temperature": 0.35,
                     **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
                 },
             }
-            resp = _get_http_session().post(endpoint, json=payload, timeout=20)
+            resp = requests.post(endpoint, json=payload, timeout=35)
             if not resp.ok:
                 last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
                 continue
@@ -2942,11 +1734,31 @@ def analyze_image_recipe_structured(
                 continue
             raw_text = cands[0]["content"]["parts"][0]["text"]
             parsed = _parse_ai_json(raw_text)
-            norm = _normalize_recipe_dict(parsed, source_url="")
-            if not norm:
+            if not parsed.get("title") or not parsed.get("ingredients"):
                 last_error = "Incomplete recipe JSON from vision"
                 continue
-            return norm
+            parsed["source_url"] = ""
+            try:
+                parsed["servings"] = max(1, int(float(parsed.get("servings") or 2)))
+            except (TypeError, ValueError):
+                parsed["servings"] = 2
+            if not isinstance(parsed.get("steps"), list):
+                parsed["steps"] = [str(parsed.get("steps"))] if parsed.get("steps") else []
+            if not isinstance(parsed.get("airfryer_steps"), list):
+                parsed["airfryer_steps"] = []
+            parsed["chef_tip"] = str(parsed.get("chef_tip") or "").strip()
+            parsed["airfryer_tip"] = str(parsed.get("airfryer_tip") or "").strip()
+            norm_ings = []
+            for item in parsed.get("ingredients", []):
+                if isinstance(item, dict) and item.get("name"):
+                    norm_ings.append({"name": str(item.get("name", "")).strip(), "amount": str(item.get("amount", "")).strip()})
+                elif isinstance(item, str) and item.strip():
+                    norm_ings.append({"name": item.strip(), "amount": ""})
+            if not norm_ings:
+                last_error = "Empty ingredients from vision"
+                continue
+            parsed["ingredients"] = norm_ings
+            return parsed
         except Exception as exc:
             last_error = str(exc)
 
@@ -3113,9 +1925,9 @@ def get_user_collections(telegram_id: int, lang: str = "uk") -> List[Dict[str, A
             SELECT uc.id, uc.name, COUNT(r.id) as cnt
             FROM user_collections uc
             LEFT JOIN recipes r
-                ON r.telegram_id = uc.telegram_id
-                AND TRIM(COALESCE(r.collection_name, '')) != ''
-                AND LOWER(TRIM(r.collection_name)) = LOWER(TRIM(uc.name))
+              ON r.telegram_id = uc.telegram_id
+             AND TRIM(COALESCE(r.collection_name, '')) != ''
+             AND LOWER(TRIM(r.collection_name)) = LOWER(TRIM(uc.name))
             WHERE uc.telegram_id = ?
             GROUP BY uc.id, uc.name
             ORDER BY uc.id ASC
@@ -3213,8 +2025,6 @@ def save_recipe_for_user(telegram_id: int, recipe: Dict[str, Any], is_favorite: 
     if len(RECIPE_CACHE) > 500:
         for old_k in list(RECIPE_CACHE.keys())[:100]:
             RECIPE_CACHE.pop(old_k, None)
-    if len(RECIPE_CACHE) > 200:
-        RECIPE_CACHE.clear()
     RECIPE_CACHE[recipe_uid] = recipe
     with get_conn() as conn:
         conn.execute(
@@ -3260,31 +2070,31 @@ def get_recipe_by_uid(recipe_uid: str, telegram_id: Optional[int] = None) -> Opt
             ).fetchone()
         else:
             row = conn.execute("SELECT * FROM recipes WHERE recipe_uid = ?", (recipe_uid,)).fetchone()
-    if not row:
-        return None
-    owner_id = int(row["telegram_id"])
-    cached = RECIPE_CACHE.get(recipe_uid)
-    if cached and int(cached.get("_owner_telegram_id", owner_id)) == owner_id:
-        return cached
-    nut = json.loads(row["nutrition_json"] or "{}")
-    rec = {
-        "_owner_telegram_id": owner_id,
-        "recipe_uid": row["recipe_uid"],
-        "title": row["title"],
-        "servings": row["servings"],
-        "source_url": row["source_url"],
-        "ingredients": json.loads(row["ingredients_json"] or "[]"),
-        "steps": json.loads(row["steps_json"] or "[]"),
-        "nutrition_per_serving": nut.get("per_serving", {}),
-        "nutrition_per_100g": nut.get("per_100g", {}),
-        "chef_tip": nut.get("chef_tip", ""),
-        "airfryer_tip": nut.get("airfryer_tip", ""),
-        "airfryer_steps": nut.get("airfryer_steps", []),
-        "is_favorite": bool(row["is_favorite"]),
-        "collection_name": row["collection_name"] or "",
-    }
-    RECIPE_CACHE[recipe_uid] = rec
-    return rec
+        if not row:
+            return None
+        owner_id = int(row["telegram_id"])
+        cached = RECIPE_CACHE.get(recipe_uid)
+        if cached and int(cached.get("_owner_telegram_id", owner_id)) == owner_id:
+            return cached
+        nut = json.loads(row["nutrition_json"] or "{}")
+        rec = {
+            "_owner_telegram_id": owner_id,
+            "recipe_uid": row["recipe_uid"],
+            "title": row["title"],
+            "servings": row["servings"],
+            "source_url": row["source_url"],
+            "ingredients": json.loads(row["ingredients_json"] or "[]"),
+            "steps": json.loads(row["steps_json"] or "[]"),
+            "nutrition_per_serving": nut.get("per_serving", {}),
+            "nutrition_per_100g": nut.get("per_100g", {}),
+            "chef_tip": nut.get("chef_tip", ""),
+            "airfryer_tip": nut.get("airfryer_tip", ""),
+            "airfryer_steps": nut.get("airfryer_steps", []),
+            "is_favorite": bool(row["is_favorite"]),
+            "collection_name": row["collection_name"] or "",
+        }
+        RECIPE_CACHE[recipe_uid] = rec
+        return rec
 
 
 def update_recipe_airfryer_steps(recipe_uid: str, af_steps: List[str], af_tip: str = "") -> None:
@@ -3306,7 +2116,8 @@ def update_recipe_airfryer_steps(recipe_uid: str, af_steps: List[str], af_tip: s
             conn.commit()
 
 
-def decorate_ingredient_with_emoji(name: str, ai_emoji: str = "") -> str:
+
+def decorate_ingredient_with_emoji(name: str) -> str:
     clean = str(name or "").strip()
     if not clean:
         return clean
@@ -3314,135 +2125,49 @@ def decorate_ingredient_with_emoji(name: str, ai_emoji: str = "") -> str:
         return clean
     low = clean.lower()
     rules = [
-        # Eggs first (before "яйця курячі" hits chicken)
-        (r"яйц|яєц|яїц|жовт|желт|яєчн.*біл|яичн.*бел|egg", "🥚"),
-        # Poultry, Meat & Offal
-        (r"куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|голен|перепіл|перепел|голуб|фазан|цесарк|гуск|гусь|птиц|chicken|turkey|quail|pheasant|goose|індич|индейк|качк|утк|duck", "🍗"),
-        (r"бекон|сало|грудинк|подчерев|bacon|pancetta", "🥓"),
-        (r"реберц|ребра|рульк|шашлик|ribs", "🍖"),
-        (r"яловичин|говядин|телятин|свинин|баранин|кролик|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|желудоч|язик|язык|ковбас|колбас|сосиск|шинка|ветчин|салямі|салями|стейк|beef|pork|lamb|veal|meat|steak|ham|sausage", "🥩"),
-        # Seafood
-        (r"кревет|раки|лангуст|shrimp|prawn", "🍤"),
-        (r"кальмар|восьминіг|осьминог|squid|octopus", "🦑"),
-        (r"міді|миди|устриц|гребінц|гребеш|mussel|oyster|scallop", "🦪"),
-        (r"краб|crab", "🦀"),
-        (r"лосос|сьомг|семг|риб|рыб|тунец|тунц|форел|скумбр|оселед|сельд|хек|тріск|треск|дорадо|сібас|сибас|судак|філе риб|fish|salmon|tuna|cod|trout", "🐟"),
-        # Eggs & Dairy
-        (r"масло вершк|вершков.*масл|сливочн.*масл|топлене масл|гхі|butter|ghee", "🧈"),
-        (r"сир|сыр|пармезан|моцарел|чеддер|фета|бринз|сулугуні|сулугуни|рікот|рикот|маскарпоне|крем-сир|філадельф|творог|cheese|parmesan|mozzarella|feta|ricotta|cottage", "🧀"),
-        (r"морозив|морожен|ice cream", "🍨"),
-        (r"молок|вершк|сливк|сметан|йогурт|кефір|кефир|ряжанк|простокваш|milk|cream|yogurt|kefir", "🥛"),
-        # Oils & Fats
-        (r"олив|маслин|olive", "🫒"),
-        (r"олія|подсолнеч|соняшник|растительн|кукурудзян.*олі|кокосов.*олі|кунжутн.*олі|oil", "🌻"),
-        # Vegetables, Herbs & Mushrooms
+        (r"куриц|курк|філе куряч|филе кури|chicken|грудк|стегн|бедр|крил|крыл", "🍗"),
+        (r"яловичин|говядин|свинин|м'яс|мяс|фарш|бекон|ковбас|колбас|шинка|ветчин|индейк|індич|beef|pork|meat|bacon", "🥩"),
+        (r"лосос|риб|рыб|тунец|тунц|кревет|кальмар|мид|міді|форел|скумбр|fish|salmon|shrimp|tuna", "🐟"),
+        (r"яйц|яєц|egg|жовт|желт|білок|белок", "🥚"),
+        (r"молок|вершк|сливк|сметан|йогурт|кефір|кефир|milk|cream|yogurt", "🥛"),
+        (r"сир|сыр|пармезан|моцарел|чеддер|фета|творог|cheese|parmesan|mozzarella", "🧀"),
+        (r"масло вершк|сливочн.*масл|butter", "🧈"),
+        (r"олія|масло олив|оливков|растительн|соняшник|подсолнеч|oil|olive", "🫒"),
         (r"часник|чеснок|garlic", "🧄"),
-        (r"цибул|лук|шалот|порей|onion|shallot|leek", "🧅"),
+        (r"цибул|лук|onion|шалот", "🧅"),
         (r"помідор|томат|черрі|черри|tomato", "🍅"),
         (r"картопл|картошк|potato", "🥔"),
-        (r"батат|sweet potato", "🍠"),
         (r"моркв|морков|carrot", "🥕"),
-        (r"болгар.*перец|перец.*болгар|солодк.*перец|сладк.*перец|паприка свіж|bell pepper", "🫑"),
-        (r"чилі|чили|перец.*чилі|гостр.*перец|остр.*перец|халапень|chili|jalapeno|cayenne", "🌶️"),
-        (r"огір|огур|кабачок|кабачк|цукіні|цуккини|cucumber|zucchini", "🥒"),
-        (r"баклажан|eggplant|aubergine", "🍆"),
-        (r"брокол|броккол|цвітн.*капуст|цветн.*капуст|broccoli|cauliflower", "🥦"),
-        (r"капуст|шпинат|рукол|айсберг|листя салат|листья салат|пекінськ|салатн|латук|щавель|cabbage|spinach|lettuce|arugula|kale", "🥬"),
-        (r"зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|м'ят|мят|розмарин|тим'ян|чебрец|herb|parsley|dill|basil|cilantro|mint", "🌿"),
-        (r"гриб|шампіньйон|шампиньон|печериц|глив|вешенк|білі гриб|лисичк|mushroom", "🍄"),
-        (r"кукурудз|кукуруз|corn", "🌽"),
-        (r"авокадо|avocado", "🥑"),
-        (r"квасол|фасол|нут|сочевиц|чечевиц|боб|bean|chickpea|lentil", "🫘"),
-        (r"горох|горош|стручков|pea|edamame", "🫛"),
-        (r"імбир|имбирь|ginger", "🫚"),
-        (r"буряк|свекл|редис|редьк|ріп|реп|beet|radish", "🥗"),
-        # Fruits & Berries
-        (r"лимон|лайм|цедр|lemon|lime", "🍋"),
-        (r"апельсин|мандарин|грейпфрут|orange|mandarin|tangerine", "🍊"),
+        (r"перец.*болгар|солодк.*перец|сладк.*перец|bell pepper|paprika", "🫑"),
+        (r"перец.*чилі|чили|гостр.*перец|остр.*перец|chili|jalapeno", "🌶️"),
+        (r"огір|огур|cucumber", "🥒"),
+        (r"капуст|брокол|броккол|цвітн.*капуст|цветн.*капуст|broccoli|cabbage", "🥦"),
+        (r"гриб|шампіньйон|шампиньон|глив|вешенк|білі гриб|mushroom", "🍄"),
+        (r"лимон|лайм|lemon|lime", "🍋"),
+        (r"апельсин|мандарин|orange", "🍊"),
         (r"яблук|яблок|apple", "🍎"),
-        (r"груш|pear", "🍐"),
-        (r"персик|абрикос|нектарин|слив|peach|apricot|plum", "🍑"),
-        (r"вишн|черешн|cherry", "🍒"),
-        (r"полуниц|клубник|малин|strawberr|raspberr", "🍓"),
-        (r"чорниц|черник|лохин|голубик|ожин|ежевик|смородин|журавлин|клюкв|blueberr|blackberr|cranberr", "🫐"),
-        (r"виноград|родзинк|изюм|grape|raisin", "🍇"),
         (r"банан|banana", "🍌"),
-        (r"ананас|pineapple", "🍍"),
-        (r"манго|mango", "🥭"),
-        (r"кокос|coconut", "🥥"),
-        (r"ківі|киви|kiwi", "🥝"),
-        (r"кавун|арбуз|watermelon", "🍉"),
-        (r"дин|melon", "🍈"),
-        # Grains, Pasta & Bakery
-        (r"рис|гречк|вівсян|овсян|пластівц|хлопь|кіноа|киноа|булгур|кускус|пшон|манк|круп|rice|oat|quinoa|buckwheat|bulgur|couscous", "🍚"),
-        (r"паста|макарон|спагет|локшин|лапш|фетучін|пенне|тальятел|удон|рамен|pasta|spaghetti|noodle|macaroni", "🍝"),
-        (r"лаваш|піта|пита|тортиль|тако|корж|flatbread|pita|tortilla", "🫓"),
-        (r"круасан|листков.*тіст|слоен.*тест|croissant|puff pastry", "🥐"),
-        (r"млинц|блин|олад|pancake", "🥞"),
-        (r"хліб|хлеб|батон|багет|тост|булк|чіабат|bread|toast|baguette|bun", "🍞"),
-        (r"борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|сухар|тіст|тест|flour|starch|yeast|baking powder", "🌾"),
-        # Sweets, Nuts & Seeds
-        (r"мед|мёд|сироп|кленов|honey|syrup", "🍯"),
-        (r"цукор|сахар|пудр|ваніл|ванил|маршмел|sugar|vanilla", "🍬"),
-        (r"шоколад|какао|нутел|chocolate|cocoa", "🍫"),
-        (r"горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|кеш'ю|кешью|фісташ|пекан|кунжут|насін|семеч|льон|чіа|чиа|nut|almond|walnut|peanut|cashew|sesame|chia", "🥜"),
-        # Sauces, Condiments & Spices
-        (r"соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|томатн.*паст|песто|соєв|соев|ворчестер|аджик|хрін|хрен|sauce|ketchup|mayo|mustard|vinegar|pesto|soy", "🥫"),
-        (r"сіль|соль|перець|перец|спец|приправ|паприк|карі|карри|куркум|коріандр|зіра|кумин|мускат|кориц|гвоздик|лавровий|орігано|орегано|прованськ|хмелі|salt|pepper|spice|paprika|curry|turmeric|cinnamon|oregano", "🧂"),
-        # Liquids & Drinks
-        (r"бульйон|бульон|broth|stock", "🥣"),
-        (r"вод|water", "💧"),
-        (r"шампанськ|ігрист|игрист|просекко|champagne|prosecco|sparkling", "🥂"),
-        (r"горілк|водк|віскі|виски|текіл|текил|джин|бренді|бренди|вермут|апероль|лікер|ликер|самогон|бурбон|vodka|whiskey|whisky|tequila|gin|vermouth|bourbon|liqueur", "🥃"),
-        (r"вино|коньяк|ром|портвейн|мадера|херес|wine|rum|brandy", "🍷"),
-        (r"пиво|сидр|\bель\b|beer|cider|\bale\b", "🍺"),
-        (r"кава|кофе|еспресо|coffee|espresso", "☕"),
-        (r"чай|матча|tea|matcha", "🍵"),
-        (r"сік|сок|фреш|juice", "🧃"),
+        (r"полуниц|клубник|ягод|малин|чорниц|черник|вишн|strawberr|berr", "🍓"),
+        (r"авокадо|avocado", "🥑"),
+        (r"зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|шпинат|рукол|салат|herb|parsley|basil|spinach", "🌿"),
+        (r"рис|гречк|вівсян|овсян|круп|кіноа|киноа|rice|oat|quinoa|buckwheat", "🍚"),
+        (r"паста|макарон|спагет|локшин|лапш|pasta|spaghetti|noodle", "🍝"),
+        (r"хліб|хлеб|батон|багет|тост|лаваш|булк|bread|toast|baguette", "🍞"),
+        (r"борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|flour|yeast", "🌾"),
+        (r"цукор|сахар|мед|мёд|сироп|sugar|honey|syrup", "🍯"),
+        (r"шоколад|какао|chocolate|cocoa", "🍫"),
+        (r"горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|насін|семеч|кунжут|nut|almond|walnut|sesame", "🥜"),
+        (r"соєв|соев|соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|sauce|soy|mustard|vinegar", "🥫"),
+        (r"сіль|соль|перець|перец|спец|паприк|карі|карри|орігано|орегано|тим'ян|тимьян|розмарин|salt|pepper|spice", "🧂"),
+        (r"вод|бульйон|бульон|water|broth|stock", "💧"),
+        (r"вино|wine", "🍷"),
+        (r"кава|кофе|coffee", "☕"),
     ]
     for pat, emo in rules:
         if re.search(pat, low):
             return f"{emo} {clean}"
-    ai_em = str(ai_emoji or "").strip()
-    if ai_em and re.match(r"^[\U0001F300-\U0001FAFF\u2600-\u27BF]", ai_em):
-        return f"{ai_em} {clean}"
-    return f"🍽️ {clean}"
+    return f"🥗 {clean}"
 
-
-def categorize_ingredient(name: str, lang: str = "uk") -> Tuple[str, str]:
-    low = str(name or "").lower().strip()
-    cat_titles = {
-        "veg": {"uk": "🥬 Овочі, зелень та гриби", "ru": "🥬 Овощи, зелень и грибы", "en": "🥬 Vegetables, Herbs & Mushrooms"},
-        "fruit": {"uk": "🍎 Фрукти, ягоди та горіхи", "ru": "🍎 Фрукты, ягоды и орехи", "en": "🍎 Fruits, Berries & Nuts"},
-        "meat": {"uk": "🥩 М'ясо, птиця та риба", "ru": "🥩 Мясо, птица и рыба", "en": "🥩 Meat, Poultry & Fish"},
-        "dairy": {"uk": "🥛 Молочні продукти та яйця", "ru": "🥛 Молочные продукты и яйца", "en": "🥛 Dairy & Eggs"},
-        "pantry": {"uk": "🌾 Бакалія, крупи та випічка", "ru": "🌾 Бакалея, крупы и выпечка", "en": "🌾 Pantry, Grains & Bakery"},
-        "spices": {"uk": "🧂 Соуси, олії та спеції", "ru": "🧂 Соусы, масла и специи", "en": "🧂 Sauces, Oils & Spices"},
-        "other": {"uk": "🧃 Напої та інше", "ru": "🧃 Напитки и другое", "en": "🧃 Drinks & Other"},
-    }
-    if re.search(r"болгар.*перец|перец.*болгар|солодк.*перец|сладк.*перец|перец.*чилі|чили|гостр.*перец|остр.*перец|огір|огур|помідор|томат|черрі|черри|картопл|картошк|батат|моркв|морков|цибул|лук|часник|чеснок|капуст|брокол|броккол|баклажан|кабачок|кабачк|цукіні|цуккини|буряк|свекл|редис|зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|шпинат|рукол|салат|гриб|шампіньйон|шампиньон|печериц|глив|кукурудз|кукуруз|авокадо|імбир|имбирь|горох|квасол|фасол|tomato|potato|carrot|onion|garlic|cucumber|pepper|broccoli|cabbage|mushroom|spinach|herb|parsley|dill|avocado|corn|ginger|eggplant|zucchini|beet", low):
-        if not re.search(r"томатн.*паст|кетчуп|соус|олі|масл|сушен|мелен|молотий|молотый|горошком|паприк", low):
-            key = "veg"
-            return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
-    if re.search(r"яйц|яєц|яїц|жовт|желт|молок|вершк|сливк|сметан|йогурт|кефір|кефир|ряжанк|сир|сыр|пармезан|моцарел|чеддер|фета|бринз|сулугуні|рікот|маскарпоне|творог|масло вершк|вершков.*масл|сливочн.*масл|морозив|egg|milk|cream|yogurt|kefir|cheese|butter|ricotta|feta|mozzarella", low):
-        if not re.search(r"кокосов.*молок|соєв.*молок|мигдал.*молок", low):
-            key = "dairy"
-            return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
-    if re.search(r"куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|перепіл|перепел|голуб|фазан|цесарк|гуск|гусь|яловичин|говядин|телятин|свинин|баранин|кролик|індич|индейк|качк|утк|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|бекон|сало|ковбас|колбас|сосиск|шинка|ветчин|реберц|ребра|риб|рыб|лосос|сьомг|семг|тунец|тунц|форел|скумбр|оселед|хек|кревет|кальмар|міді|миди|устриц|краб|chicken|beef|pork|turkey|duck|meat|bacon|fish|salmon|tuna|shrimp|squid|ham|sausage", low):
-        key = "meat"
-        return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
-    if re.search(r"яблук|яблок|груш|банан|апельсин|мандарин|лимон|лайм|персик|абрикос|слив|вишн|черешн|полуниц|клубник|малин|чорниц|черник|лохин|ожин|виноград|родзинк|изюм|ананас|манго|кокос|ківі|кавун|дин|горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|фундук|кеш'ю|фісташ|кунжут|насін|семеч|apple|pear|banana|orange|lemon|lime|berry|grape|pineapple|mango|coconut|kiwi|nut|almond|walnut|sesame", low):
-        if not re.search(r"олі|масл|оцет|уксус|сік|сок", low):
-            key = "fruit"
-            return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
-    if re.search(r"олія|оливков|олив|подсолнеч|соняшник|масл|соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|томатн.*паст|песто|соєв|соев|сіль|соль|перець|перец|спец|приправ|паприк|карі|карри|куркум|коріандр|зіра|кумин|кориц|орігано|орегано|розмарин|тим'ян|лавровий|oil|olive|sauce|ketchup|mayo|mustard|vinegar|salt|pepper|spice|paprika|curry|oregano|cinnamon", low):
-        key = "spices"
-        return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
-    if re.search(r"борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|цукор|сахар|пудр|мед|мёд|сироп|ваніл|шоколад|какао|рис|гречк|вівсян|овсян|кіноа|булгур|кускус|пшон|манк|круп|паста|макарон|спагет|локшин|лапш|хліб|хлеб|батон|багет|тост|лаваш|піта|тортиль|булк|сухар|тіст|тест|нут|сочевиц|flour|sugar|honey|chocolate|cocoa|rice|oat|pasta|spaghetti|noodle|bread|pita|tortilla|yeast", low):
-        key = "pantry"
-        return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
-    key = "other"
-    return key, cat_titles[key].get(lang, cat_titles[key]["uk"])
 
 def decorate_step_with_emoji_and_bold(step_text: str, for_html: bool = True) -> str:
     clean = str(step_text or "").strip()
@@ -3481,7 +2206,7 @@ def decorate_step_with_emoji_and_bold(step_text: str, for_html: bool = True) -> 
 
 
 def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
-    title = html_lib.escape(str(recipe.get("title", "Рецепт")))
+    title = recipe.get("title", "Рецепт")
     servings = recipe.get("servings", 2)
     ings = recipe.get("ingredients", [])
     steps = recipe.get("steps", [])
@@ -3489,9 +2214,9 @@ def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
     n100 = recipe.get("nutrition_per_100g", {})
 
     ing_lines = "\n".join(
-        f"• {html_lib.escape(decorate_ingredient_with_emoji(i.get('name', ''), i.get('emoji', '')))} — {html_lib.escape(str(i.get('amount', '')))}"
+        f"• {html_lib.escape(decorate_ingredient_with_emoji(i.get('name', '')))} — {html_lib.escape(str(i.get('amount', '')))}"
         if i.get("amount")
-        else f"• {html_lib.escape(decorate_ingredient_with_emoji(i.get('name', ''), i.get('emoji', '')))}"
+        else f"• {html_lib.escape(decorate_ingredient_with_emoji(i.get('name', '')))}"
         for i in ings
     )
     step_lines = "\n".join(
@@ -3536,24 +2261,6 @@ def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
 
 def format_generation_error(err: Exception, lang: str) -> str:
     msg = str(err)
-    if "PRIVATE_SOCIAL_LINK" in msg:
-        return {
-            "en": (
-                "🔒 <b>This post/video is private or requires login.</b>\n"
-                "Facebook/Instagram blocked automated reading of the caption.\n\n"
-                "📸 Send a <b>screenshot or photo</b> of the recipe, or paste the dish name / ingredients in chat — and I'll generate the full recipe & macros right away!"
-            ),
-            "ru": (
-                "🔒 <b>Публикация закрыта или требует входа в аккаунт.</b>\n"
-                "Соцсеть ограничила автоматическое чтение описания.\n\n"
-                "📸 Отправьте <b>скриншот или фото</b> рецепта, либо вставьте текст/название блюда — и я сразу сделаю рецепт и расчёт КБЖУ!"
-            ),
-            "uk": (
-                "🔒 <b>Публікація закрита або потребує входу в акаунт.</b>\n"
-                "Соцмережа обмежила автоматичне читання опису без авторизації.\n\n"
-                "📸 Надішліть <b>скріншот або фото</b> рецепту, або просто скопіюйте сюди текст/назву страви — і я миттєво сформую рецепт і КБЖВ!"
-            ),
-        }[lang]
     if "MISSING_GEMINI_API_KEY" in msg:
         return {
             "en": "⚠️ Neither <b>GEMINI_API_KEY</b> nor <b>GROQ_API_KEY</b> is set in Railway Variables. Add at least one key in Railway → Variables and redeploy.",
@@ -3683,56 +2390,6 @@ def _extract_user_from_hash_fragment(raw_fragment: str) -> Optional[Dict[str, An
     return None
 
 
-def make_signed_user_token(telegram_id: int) -> str:
-    secret = hashlib.sha256(f"ijlab_link:{BOT_TOKEN}".encode("utf-8")).digest()
-    sig = hmac.new(secret, str(int(telegram_id)).encode("utf-8"), hashlib.sha256).hexdigest()[:24]
-    return f"{int(telegram_id)}.{sig}"
-
-
-def verify_signed_user_token(token: str) -> Optional[int]:
-    raw = (token or "").strip()
-    if "." not in raw:
-        return None
-    uid_part, sig_part = raw.split(".", 1)
-    if not uid_part.isdigit() or not sig_part:
-        return None
-    uid = int(uid_part)
-    expected = make_signed_user_token(uid)
-    if hmac.compare_digest(raw, expected):
-        return uid
-    return None
-
-
-def verify_telegram_login_widget(auth_data: Dict[str, Any], bot_token: str) -> Optional[Dict[str, Any]]:
-    if not isinstance(auth_data, dict) or not bot_token or bot_token == "YOUR_BOT_TOKEN_HERE":
-        return None
-    received_hash = str(auth_data.get("hash") or "").strip()
-    uid_raw = auth_data.get("id")
-    if not received_hash or not uid_raw:
-        return None
-    try:
-        auth_date = int(auth_data.get("auth_date") or 0)
-    except (TypeError, ValueError):
-        return None
-    now_ts = int(time.time())
-    if auth_date <= 0 or (now_ts - auth_date) > 86400 * 7:
-        return None
-
-    check_items = []
-    for k in sorted(auth_data.keys()):
-        if k == "hash":
-            continue
-        v = auth_data.get(k)
-        if v is not None and str(v) != "":
-            check_items.append(f"{k}={v}")
-    data_check_string = "\n".join(check_items)
-    secret_key = hashlib.sha256(bot_token.encode("utf-8")).digest()
-    computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(computed_hash, received_hash):
-        return None
-    return auth_data
-
-
 def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple[Response, int]]]:
     body = request.get_json(silent=True) or {} if request.is_json else {}
 
@@ -3744,56 +2401,15 @@ def extract_authed_user() -> tuple[Optional[Dict[str, Any]], Optional[tuple[Resp
         or str(body.get("initData") or body.get("init_data") or body.get("tgWebAppData") or "").strip()
     )
 
-    if not init_data:
-        raw_hash = (
-            request.headers.get("X-Telegram-Hash", "").strip()
-            or str(body.get("urlHash") or "").strip()
-        )
-        if raw_hash:
-            frag_params = dict(parse_qsl(raw_hash.lstrip("#"), keep_blank_values=True))
-            init_data = (frag_params.get("tgWebAppData") or "").strip()
-
     if init_data:
-        parsed_res = verify_and_parse_init_data(init_data, BOT_TOKEN, max_age_seconds=86400 * 7)
+        parsed_res = verify_and_parse_init_data(init_data, BOT_TOKEN)
         if parsed_res and parsed_res.get("verified") and parsed_res.get("user"):
             tg_user = parsed_res["user"]
             tg_id = int(tg_user["id"])
             first_name = str(tg_user.get("first_name") or "")
             tg_lang = tg_user.get("language_code")
             return get_or_create_user(tg_id, tg_first_name=first_name, tg_lang=tg_lang), None
-
-    # 2. Signed personal link token (?t=<uid>.<sig> or header X-User-Token)
-    link_token = (
-        request.headers.get("X-User-Token", "").strip()
-        or request.args.get("t", "").strip()
-        or str(body.get("userToken") or "").strip()
-    )
-    if link_token:
-        verified_uid = verify_signed_user_token(link_token)
-        if verified_uid:
-            return get_or_create_user(verified_uid), None
-
-    # 3. Direct Telegram ID or Browser Guest ID (so direct links / miniapp links always work immediately!)
-    raw_uid = (
-        request.headers.get("X-Telegram-User-Id", "").strip()
-        or request.args.get("uid", "").strip()
-        or str(body.get("uid") or "").strip()
-    )
-    if raw_uid and raw_uid.isdigit() and int(raw_uid) > 0:
-        uid_int = int(raw_uid)
-        first_name = str(body.get("first_name") or request.args.get("first_name") or "").strip()
-        tg_lang = str(body.get("language_code") or request.args.get("lang") or "").strip() or None
-        return get_or_create_user(uid_int, tg_first_name=first_name, tg_lang=tg_lang), None
-
-    guest_id = (
-        request.headers.get("X-Guest-Id", "").strip()
-        or request.args.get("gid", "").strip()
-        or str(body.get("gid") or "").strip()
-    )
-    if guest_id:
-        digest = hashlib.sha256(guest_id.encode("utf-8")).hexdigest()[:12]
-        guest_uid = 9_000_000_000_000 + (int(digest, 16) % 900_000_000_000)
-        return get_or_create_user(guest_uid, tg_first_name="Гість", tg_lang=DEFAULT_LANG), None
+        return None, (jsonify({"ok": False, "error": "Недійсний або застарілий підпис сесії Telegram. Перевідкрийте Mini App у чаті бота."}), 401)
 
     return None, (jsonify({"ok": False, "error": "Відкрийте Mini App через кнопку в чаті Telegram"}), 401)
 
@@ -3809,10 +2425,6 @@ LANG_LABELS = {
 
 
 def build_user_webapp_url(telegram_id: int = 0) -> str:
-    if telegram_id and int(telegram_id) > 0:
-        tok = make_signed_user_token(int(telegram_id))
-        sep = "&" if "?" in WEBAPP_FULL_URL else "?"
-        return f"{WEBAPP_FULL_URL}{sep}t={quote(tok)}"
     return WEBAPP_FULL_URL
 
 
@@ -3966,8 +2578,7 @@ def format_premium_text(user: Dict[str, Any]) -> str:
             f"💎 <b>ЇжLab Premium — Full Culinary Assistant</b> 🚀\n\n"
             f"{status_line}"
             f"<b>What you get with Premium:</b>\n"
-            f"• ♾️ <b>Unlimited generations:</b> extract recipes from Facebook, Instagram, Threads, Pinterest, TikTok, YouTube, websites, or text prompts with zero weekly caps\n"
-            f"• 📸 <b>Photo-to-Recipe (Premium):</b> scan photos of dishes, social media screenshots, and handwritten or printed paper recipe notes\n"
+            f"• ♾️ <b>Unlimited generations:</b> extract recipes from Pinterest, TikTok, Instagram, YouTube, websites, or text prompts with zero weekly caps\n"
             f"• 🔥 <b>Detailed macros & scaling:</b> exact calories, protein, fats, and carbs per 100 g and per serving\n"
             f"• 🍟 <b>Smart Air Fryer mode:</b> custom profiles with exact temperature (°C) and cooking time for your air fryer model\n"
             f"• 📁 <b>Unlimited collections:</b> organize your recipes into custom folders synced across the bot and Mini App\n"
@@ -3982,8 +2593,7 @@ def format_premium_text(user: Dict[str, Any]) -> str:
             f"💎 <b>ЇжLab Премиум — максимум возможностей</b> 🚀\n\n"
             f"{status_line}"
             f"<b>Преимущества подписки:</b>\n"
-            f"• ♾️ <b>Безлимитная генерация рецептов:</b> разбор ссылок из Facebook, Instagram, Threads, Pinterest, TikTok, YouTube, любых сайтов и текстовых запросов без недельных лимитов\n"
-            f"• 📸 <b>Рецепт по фото (Премиум):</b> распознавание фото блюд, скриншотов из соцсетей и рукописных/печатных рецептов с листка бумаги\n"
+            f"• ♾️ <b>Безлимитная генерация рецептов:</b> разбор ссылок из Pinterest, TikTok, Instagram, YouTube, сайтов и текстовых запросов без недельных лимитов\n"
             f"• 🔥 <b>Точный расчёт КБЖУ:</b> калории, белки, жиры и углеводы на 100 г и на порцию под ваши цели\n"
             f"• 🍟 <b>Умная адаптация под аэрогриль:</b> индивидуальные профили техники с точной температурой (°C) и временем готовки\n"
             f"• 📁 <b>Безлимитные коллекции:</b> создавайте сколько угодно папок для рецептов с полной синхронизацией в Mini App\n"
@@ -3997,8 +2607,7 @@ def format_premium_text(user: Dict[str, Any]) -> str:
         f"💎 <b>ЇжLab Преміум — максимум можливостей</b> 🚀\n\n"
         f"{status_line}"
         f"<b>Переваги підписки:</b>\n"
-        f"• ♾️ <b>Безлімітна генерація рецептів:</b> розбір посилань із Facebook, Instagram, Threads, Pinterest, TikTok, YouTube, будь-яких сайтів та текстових запитів без тижневих лімітів\n"
-        f"• 📸 <b>Рецепт по фото (Преміум):</b> розпізнавання фото страв, скріншотів із соцмереж та рукописних/друкованих рецептів з аркуша паперу\n"
+        f"• ♾️ <b>Безлімітна генерація рецептів:</b> розбір посилань із Pinterest, TikTok, Instagram, YouTube, сайтів та текстових запитів без тижневих лімітів\n"
         f"• 🔥 <b>Точний розрахунок КБЖВ:</b> калорії, білки, жири та вуглеводи на 100 г і на порцію під ваші цілі\n"
         f"• 🍟 <b>Розумна адаптація під аерогриль:</b> індивідуальні профілі техніки з точною температурою (°C) та часом готування\n"
         f"• 📁 <b>Безлімітні колекції:</b> створюйте скільки завгодно папок для рецептів із повною синхронізацією в Mini App\n"
@@ -4104,7 +2713,7 @@ def _render_favorites_list_message(telegram_id: int, lang: str, page: int = 0) -
 
 @bot.message_handler(commands=["timer"])
 def handle_timer_command(message: types.Message) -> None:
-    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     lang = user["lang"]
     parts = (message.text or "").split(maxsplit=1)
     mins = 10
@@ -4122,7 +2731,6 @@ def handle_timer_command(message: types.Message) -> None:
     }[lang]
     bot.send_message(message.chat.id, msg, reply_markup=kb)
 
-
 @bot.message_handler(commands=["start"])
 def handle_start(message: types.Message) -> None:
     user = get_or_create_user(
@@ -4133,66 +2741,11 @@ def handle_start(message: types.Message) -> None:
     update_user_fields(user["telegram_id"], pending_action=None)
     lang = user["lang"]
     text = {
-        "en": f"Welcome to <b>ЇжLab</b>, {user['display_name']}! 🍳\nSend a dish name, paste a recipe link (Facebook, Instagram, TikTok, YouTube, any website), or send a photo (even a handwritten note).",
-        "ru": f"Добро пожаловать в <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишите название блюда, вставьте ссылку (Facebook, Instagram, TikTok, YouTube, любой сайт) или отправьте фото (даже с листка бумаги).",
-        "uk": f"Вітаємо у <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишіть назву страви, вставте посилання (Facebook, Instagram, TikTok, YouTube, будь-який сайт) або надішліть фото (навіть аркуша паперу з рецептом).",
+        "en": f"Welcome to <b>ЇжLab</b>, {user['display_name']}! 🍳\nSend a dish name or paste a recipe video/page link.",
+        "ru": f"Добро пожаловать в <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишите название блюда или вставьте ссылку на видео/рецепт.",
+        "uk": f"Вітаємо у <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишіть назву страви або вставте посилання на відео/рецепт.",
     }[lang]
-    inline_kb = types.InlineKeyboardMarkup()
-    inline_kb.row(
-        types.InlineKeyboardButton(
-            "📱 Відкрити ЇжLab App" if lang == "uk" else ("📱 Открыть ЇжLab App" if lang == "ru" else "📱 Open ЇжLab App"),
-            web_app=types.WebAppInfo(url=build_user_webapp_url(user["telegram_id"])),
-        )
-    )
-    bot.send_message(message.chat.id, text, reply_markup=inline_kb)
-    try:
-        bot.set_chat_menu_button(
-            chat_id=message.chat.id,
-            menu_button=types.MenuButtonWebApp(
-                type="web_app",
-                text="📱 ЇжLab",
-                web_app=types.WebAppInfo(url=build_user_webapp_url(user["telegram_id"])),
-            ),
-        )
-    except Exception:
-        pass
-    bot.send_message(
-        message.chat.id,
-        "👇 Меню швидкого доступу:" if lang == "uk" else ("👇 Меню быстрого доступа:" if lang == "ru" else "👇 Quick menu:"),
-        reply_markup=main_menu_keyboard(lang, user["telegram_id"]),
-    )
-
-
-@bot.message_handler(commands=["menu"])
-def handle_menu_command(message: types.Message) -> None:
-    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
-    lang = user["lang"]
-    txt = {
-        "en": "📋 Main menu restored below:",
-        "ru": "📋 Главное меню ниже:",
-        "uk": "📋 Головне меню повернуто нижче:",
-    }[lang]
-    bot.send_message(message.chat.id, txt, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
-
-
-@bot.message_handler(commands=["favorites"])
-def handle_favorites_command(message: types.Message) -> None:
-    handle_favorites_menu(message)
-
-
-@bot.message_handler(commands=["collections"])
-def handle_collections_command(message: types.Message) -> None:
-    handle_collections_menu(message)
-
-
-@bot.message_handler(commands=["premium"])
-def handle_premium_command(message: types.Message) -> None:
-    handle_premium_menu(message)
-
-
-@bot.message_handler(commands=["help"])
-def handle_help_command(message: types.Message) -> None:
-    handle_help_menu(message)
+    bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
 
 
 @bot.message_handler(commands=["grant_prem"])
@@ -4234,126 +2787,26 @@ def handle_stats_command(message: types.Message) -> None:
     week_ago = now_ts - 7 * 86400
     with get_conn() as conn:
         total_users = int((conn.execute("SELECT COUNT(*) AS c FROM users").fetchone() or {"c": 0})["c"] or 0)
-        active_24h = int((conn.execute("SELECT COUNT(*) AS c FROM users WHERE MAX(COALESCE(last_active, 0), COALESCE(updated_at, 0)) >= ?", (day_ago,)).fetchone() or {"c": 0})["c"] or 0)
-        active_7d = int((conn.execute("SELECT COUNT(*) AS c FROM users WHERE MAX(COALESCE(last_active, 0), COALESCE(updated_at, 0)) >= ?", (week_ago,)).fetchone() or {"c": 0})["c"] or 0)
+        active_24h = int((conn.execute("SELECT COUNT(*) AS c FROM users WHERE COALESCE(last_active, updated_at, 0) >= ?", (day_ago,)).fetchone() or {"c": 0})["c"] or 0)
+        active_7d = int((conn.execute("SELECT COUNT(*) AS c FROM users WHERE COALESCE(last_active, updated_at, 0) >= ?", (week_ago,)).fetchone() or {"c": 0})["c"] or 0)
         prem_users = int((conn.execute("SELECT COUNT(*) AS c FROM users WHERE COALESCE(premium_until, 0) > ?", (now_ts,)).fetchone() or {"c": 0})["c"] or 0)
         total_recipes = int((conn.execute("SELECT COUNT(*) AS c FROM recipes").fetchone() or {"c": 0})["c"] or 0)
-        user_rows = conn.execute(
-            """
-            SELECT u.telegram_id, u.tg_first_name, u.tg_username, u.custom_name,
-                   u.premium_until, u.last_active, u.updated_at,
-                   COUNT(r.id) AS rec_cnt
-            FROM users u
-            LEFT JOIN recipes r ON r.telegram_id = u.telegram_id
-            GROUP BY u.telegram_id
-            ORDER BY MAX(COALESCE(u.last_active, 0), COALESCE(u.updated_at, 0)) DESC, u.telegram_id DESC
-            LIMIT 40
-            """
-        ).fetchall()
-
-        # Підтягуємо актуальні @username / ім'я з Telegram для тих, у кого ще не збережено в БД
-        enriched_users = []
-        for ur in user_rows:
-            uid = int(ur["telegram_id"])
-            uname = (ur["tg_username"] or "").strip() if "tg_username" in ur.keys() else ""
-            fname = (ur["custom_name"] or ur["tg_first_name"] or "").strip()
-            if not uname or not fname:
-                try:
-                    ch = bot.get_chat(uid)
-                    ch_un = (getattr(ch, "username", "") or "").strip()
-                    ch_fn = (getattr(ch, "first_name", "") or "").strip()
-                    if ch_un and ch_un != uname:
-                        uname = ch_un
-                        conn.execute("UPDATE users SET tg_username = ? WHERE telegram_id = ?", (uname, uid))
-                    if ch_fn and not ur["tg_first_name"]:
-                        if not fname:
-                            fname = ch_fn
-                        conn.execute("UPDATE users SET tg_first_name = ? WHERE telegram_id = ?", (ch_fn, uid))
-                except Exception:
-                    pass
-            enriched_users.append({
-                "uid": uid,
-                "uname": uname,
-                "fname": fname or f"User {uid}",
-                "is_prem": int(ur["premium_until"] or 0) > now_ts or uid in ADMIN_IDS,
-                "rec_cnt": int(ur["rec_cnt"] or 0),
-                "last_ts": max(int(ur["last_active"] or 0), int(ur["updated_at"] or 0)),
-            })
-        conn.commit()
-
-    lines_list = []
-    for idx, uinfo in enumerate(enriched_users, 1):
-        safe_name = html_lib.escape(uinfo["fname"])
-        mention = f'<a href="tg://user?id={uinfo["uid"]}">{safe_name}</a>'
-        un_part = f" (@{html_lib.escape(uinfo['uname'])})" if uinfo["uname"] else ""
-        badge = "💎" if uinfo["is_prem"] else "🆓"
-        dt_str = datetime.fromtimestamp(uinfo["last_ts"], tz=timezone.utc).strftime("%d.%m %H:%M") if uinfo["last_ts"] > 0 else "—"
-        lines_list.append(
-            f"{idx}. {badge} {mention}{un_part} · <code>{uinfo['uid']}</code> · 🍳 {uinfo['rec_cnt']} · 🕒 {dt_str} UTC"
-        )
-
-    header = (
+    stats_html = (
         "📊 <b>Статистика ЇжLab</b>\n\n"
         f"👥 Усього користувачів: <b>{total_users}</b>\n"
         f"🟢 Активні за 24 год: <b>{active_24h}</b>\n"
         f"📅 Активні за 7 днів: <b>{active_7d}</b>\n"
         f"💎 Активний Преміум: <b>{prem_users}</b>\n"
-        f"🍳 Збережено рецептів: <b>{total_recipes}</b>\n\n"
-        f"👤 <b>Підписники ({len(enriched_users)}):</b>\n"
+        f"🍳 Збережено рецептів: <b>{total_recipes}</b>"
     )
-    msg_out = header + ("\n".join(lines_list) if lines_list else "Поки немає користувачів.")
-    if len(msg_out) <= 4000:
-        bot.send_message(message.chat.id, msg_out, disable_web_page_preview=True)
-    else:
-        bot.send_message(message.chat.id, header.rstrip(), disable_web_page_preview=True)
-        chunk = ""
-        for ln in lines_list:
-            if len(chunk) + len(ln) + 2 > 3900:
-                bot.send_message(message.chat.id, chunk, disable_web_page_preview=True)
-                chunk = ln
-            else:
-                chunk = f"{chunk}\n{ln}" if chunk else ln
-        if chunk:
-            bot.send_message(message.chat.id, chunk, disable_web_page_preview=True)
-
-
-@bot.message_handler(commands=["del_user"])
-def handle_del_user_command(message: types.Message) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    parts = (message.text or "").split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        bot.send_message(message.chat.id, "Використання: <code>/del_user 9344499226602</code>")
-        return
-    target_uid = int(parts[1])
-    with get_conn() as conn:
-        conn.execute("DELETE FROM users WHERE telegram_id = ?", (target_uid,))
-        conn.commit()
-    bot.send_message(message.chat.id, f"🗑 Користувача <code>{target_uid}</code> видалено з бази.")
-
-
-@bot.message_handler(commands=["clean_test_users"])
-def handle_clean_test_users_command(message: types.Message) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    with get_conn() as conn:
-        cur = conn.execute(
-            """
-            DELETE FROM users
-            WHERE telegram_id >= 9000000000000
-              AND telegram_id NOT IN (SELECT DISTINCT telegram_id FROM recipes)
-            """
-        )
-        deleted = cur.rowcount
-        conn.commit()
-    bot.send_message(message.chat.id, f"🧹 Видалено тестових веб-профілів без рецептів: <b>{deleted}</b>.")
+    bot.send_message(message.chat.id, stats_html)
 
 
 @bot.message_handler(func=lambda m: m.text in (
     "⭐ Улюблені рецепти", "⭐ Favorite recipes", "⭐ Избранные рецепты"
 ))
 def handle_favorites_menu(message: types.Message) -> None:
-    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     lang = user["lang"]
     txt, kb = _render_favorites_list_message(user["telegram_id"], lang, page=0)
     bot.send_message(message.chat.id, txt, reply_markup=kb)
@@ -4437,7 +2890,7 @@ def build_collections_keyboard(telegram_id: int, lang: str) -> types.InlineKeybo
     "📁 Колекції", "📁 Collections", "📁 Коллекции"
 ))
 def handle_collections_menu(message: types.Message) -> None:
-    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     lang = user["lang"]
     if not user_has_premium(user):
         bot.send_message(message.chat.id, format_premium_required_msg(lang, "Колекції"), reply_markup=premium_keyboard(lang))
@@ -4501,7 +2954,7 @@ def build_airfryers_view(telegram_id: int, lang: str) -> Tuple[str, types.Inline
     "🍟 Мої аерогрилі", "🍟 My air fryers", "🍟 Мои аэрогрили"
 ))
 def handle_airfryers_menu(message: types.Message) -> None:
-    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     if not user_has_premium(user):
         bot.send_message(message.chat.id, format_premium_required_msg(user["lang"], "Аерогрилі"), reply_markup=premium_keyboard(user["lang"]))
         return
@@ -4514,7 +2967,7 @@ def handle_airfryers_menu(message: types.Message) -> None:
     "👤 Profile / Name / City", "👤 Профиль / Имя / Город"
 ))
 def handle_profile_menu(message: types.Message) -> None:
-    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     update_user_fields(user["telegram_id"], pending_action=None)
     bot.send_message(
         message.chat.id,
@@ -4527,7 +2980,7 @@ def handle_profile_menu(message: types.Message) -> None:
     "💎 ЇжLab Преміум", "💎 ЇжLab Premium", "💎 ЇжLab Премиум"
 ))
 def handle_premium_menu(message: types.Message) -> None:
-    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     bot.send_message(
         message.chat.id,
         format_premium_text(user),
@@ -4539,7 +2992,7 @@ def handle_premium_menu(message: types.Message) -> None:
     "🌐 Мова / Language", "🌐 Language / Мова", "🌐 Язык / Language"
 ))
 def handle_language_menu(message: types.Message) -> None:
-    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     prompt = {
         "en": f"Current language: <b>{LANG_LABELS[user['lang']]}</b>. Choose a language (syncs with Mini App):",
         "ru": f"Текущий язык: <b>{LANG_LABELS[user['lang']]}</b>. Выберите язык (синхронизируется с Mini App):",
@@ -4550,16 +3003,15 @@ def handle_language_menu(message: types.Message) -> None:
 
 @bot.message_handler(func=lambda m: m.text in ("ℹ️ Допомога", "ℹ️ Help", "ℹ️ Помощь"))
 def handle_help_menu(message: types.Message) -> None:
-    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     lang = user["lang"]
     fact = get_random_culinary_fact(lang, scope_key=f"u_{user['telegram_id']}")
     help_text = {
         "en": (
             "ℹ️ <b>ЇжLab — Complete User Guide</b>\n\n"
-            "<b>1. Recipes from text, links, or photos</b>\n"
+            "<b>1. Recipes from text or links</b>\n"
             "• Send any dish name (e.g. <i>«Creamy salmon pasta»</i>) or a list of ingredients in your fridge.\n"
-            "• Paste a link from <b>Facebook, Instagram, Threads, Pinterest, TikTok, YouTube, X, Telegram, or any recipe site</b> — the bot extracts ingredients, step-by-step instructions, and calculates calories & macros per 100 g and per serving.\n"
-            "• Send a <b>photo or file</b> of a finished dish, social screenshot, or even a <b>handwritten paper recipe note</b> — AI will read and digitize it!\n\n"
+            "• Paste a link from <b>Pinterest, TikTok, Instagram, YouTube, or any recipe site</b> — the bot extracts ingredients, step-by-step instructions, and calculates calories & macros per 100 g and per serving.\n\n"
             "<b>2. Air Fryer Adaptation</b>\n"
             "• Tap <b>🍟 Adapt for air fryer</b> under any recipe (or switch to <b>🍟 Air Fryer</b> mode inside the Mini App) to get exact temperature (°C), cooking time, and flipping tips tailored to your air fryer profile.\n\n"
             "<b>3. Favorites & Custom Collections</b>\n"
@@ -4574,10 +3026,9 @@ def handle_help_menu(message: types.Message) -> None:
         ),
         "ru": (
             "ℹ️ <b>ЇжLab — подробная инструкция</b>\n\n"
-            "<b>1. Рецепты по названию, продуктам, ссылке или фото</b>\n"
+            "<b>1. Рецепты по названию, продуктам или ссылке</b>\n"
             "• Напишите название блюда (например: <i>«Курица терияки с рисом»</i>) или перечислите продукты, которые есть дома.\n"
-            "• Вставьте ссылку из <b>Facebook, Instagram, Threads, Pinterest, TikTok, YouTube, X, Telegram или любого сайта</b> — бот извлечёт ингредиенты, пошаговый рецепт и рассчитает КБЖУ на 100 г и на порцию.\n"
-            "• Отправьте <b>фото или файл</b> готового блюда, скриншот из соцсети или даже <b>фото листка бумаги с рукописным рецептом</b> — ИИ распознает текст и оформит рецепт!\n\n"
+            "• Вставьте ссылку из <b>Pinterest, TikTok, Instagram, YouTube или кулинарного сайта</b> — бот извлечёт ингредиенты, пошаговый рецепт и рассчитает КБЖУ на 100 г и на порцию.\n\n"
             "<b>2. Адаптация под аэрогриль</b>\n"
             "• Нажмите <b>🍟 Под мой аэрогриль</b> под любым рецептом (или переключите режим <b>🍟 Аэрогриль</b> в Mini App) — получите точную температуру (°C), время и советы для вашей модели.\n\n"
             "<b>3. Избранное и свои коллекции</b>\n"
@@ -4592,10 +3043,9 @@ def handle_help_menu(message: types.Message) -> None:
         ),
         "uk": (
             "ℹ️ <b>ЇжLab — детальна інструкція</b>\n\n"
-            "<b>1. Рецепти за назвою, продуктами, посиланням або фото</b>\n"
+            "<b>1. Рецепти за назвою, продуктами або посиланням</b>\n"
             "• Напишіть назву страви (наприклад: <i>«Курка теріякі з рисом»</i>) або перелічіть продукти, які є вдома.\n"
-            "• Вставте посилання з <b>Facebook, Instagram, Threads, Pinterest, TikTok, YouTube, X, Telegram або будь-якого сайту</b> — бот витягне інгредієнти, покроковий рецепт та розрахує КБЖВ на 100 г і на порцію.\n"
-            "• Надішліть <b>фото або файл</b> готової страви, скріншот із соцмереж чи навіть <b>фото аркуша паперу з рукописним рецептом</b> — ШІ розпізнає запис і сформує рецепт!\n\n"
+            "• Вставте посилання з <b>Pinterest, TikTok, Instagram, YouTube або кулінарного сайту</b> — бот витягне інгредієнти, покроковий рецепт та розрахує КБЖВ на 100 г і на порцію.\n\n"
             "<b>2. Адаптація під аерогриль</b>\n"
             "• Натисніть <b>🍟 Під мій аерогриль</b> під будь-яким рецептом (або увімкніть перемикач <b>🍟 Аерогриль</b> у Mini App) — отримайте точну температуру (°C), час і поради для вашої моделі.\n\n"
             "<b>3. Улюблене та власні колекції</b>\n"
@@ -4754,13 +3204,13 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
         col_id_str = call.data.replace("coldel_", "", 1)
         if col_id_str.isdigit():
             delete_user_collection(uid, int(col_id_str))
-            done_msg = {
-                "en": "🗑 Collection deleted (recipes kept in your main history).",
-                "ru": "🗑 Коллекция удалена (рецепты остались в общей истории).",
-                "uk": "🗑 Колекцію видалено (рецепти залишилися в заганій історії).",
-            }[lang]
-            bot.answer_callback_query(call.id, "🗑")
-            bot.send_message(call.message.chat.id, done_msg, reply_markup=build_collections_keyboard(uid, lang))
+        done_msg = {
+            "en": "🗑 Collection deleted (recipes kept in your main history).",
+            "ru": "🗑 Коллекция удалена (рецепты остались в общей истории).",
+            "uk": "🗑 Колекцію видалено (рецепти залишилися в загальній історії).",
+        }[lang]
+        bot.answer_callback_query(call.id, "🗑")
+        bot.send_message(call.message.chat.id, done_msg, reply_markup=build_collections_keyboard(uid, lang))
         return
 
     if call.data.startswith("colrm_"):
@@ -5095,23 +3545,14 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
             return
         city = user["city"]
         ings = recipe.get("ingredients", [])
-        cat_order = ["veg", "fruit", "meat", "dairy", "pantry", "spices", "other"]
-        grouped: Dict[str, Tuple[str, List[str]]] = {}
+        item_blocks = []
         for ing in ings:
             name = ing.get("name", "")
-            disp_name = decorate_ingredient_with_emoji(name, ing.get("emoji", ""))
+            disp_name = decorate_ingredient_with_emoji(name)
             amount = ing.get("amount", "")
+            links_html = format_ingredient_store_links_html(name, city, lang=lang)
             amt_part = f" — {amount}" if amount else ""
-            cat_key, cat_title = categorize_ingredient(name, lang=lang)
-            if cat_key not in grouped:
-                grouped[cat_key] = (cat_title, [])
-            grouped[cat_key][1].append(f"◻️ {html_lib.escape(disp_name)}{html_lib.escape(amt_part)}")
-
-        section_blocks = []
-        for ck in cat_order:
-            if ck in grouped and grouped[ck][1]:
-                cat_title, lines_list = grouped[ck]
-                section_blocks.append(f"<b>{html_lib.escape(cat_title)}:</b>\n" + "\n".join(lines_list))
+            item_blocks.append(f"◻️ {html_lib.escape(disp_name)}{html_lib.escape(amt_part)}\n{links_html}")
 
         city_stores_data = build_city_stores(city, lang=lang)
         general_links = " · ".join(
@@ -5119,26 +3560,22 @@ def handle_recipe_callbacks(call: types.CallbackQuery) -> None:
         )
 
         if lang == "en":
-            header = f"🛍 <b>Shopping List — {html_lib.escape(recipe['title'])} ({recipe['servings']} serv.):</b>\n📍 City: <b>{html_lib.escape(city)}</b>\n\n"
-            footer = f"\n\n🔎 <b>Where to buy in {html_lib.escape(city)}:</b>\n• {general_links}"
+            header = f"🛍 <b>Shopping List — {recipe['title']} ({recipe['servings']} serv.):</b>\n📍 City: <b>{city}</b>\n\n"
+            footer = f"\n\n🔎 <b>Quick store & map search in {city}:</b>\n• {general_links}"
         elif lang == "ru":
-            header = f"🛍 <b>Список покупок — {html_lib.escape(recipe['title'])} ({recipe['servings']} порц.):</b>\n📍 Город: <b>{html_lib.escape(city)}</b>\n\n"
-            footer = f"\n\n🔎 <b>Где купить в г. {html_lib.escape(city)}:</b>\n• {general_links}"
+            header = f"🛍 <b>Список покупок — {recipe['title']} ({recipe['servings']} порц.):</b>\n📍 Город: <b>{city}</b>\n\n"
+            footer = f"\n\n🔎 <b>Быстрый поиск магазинов и рынков ({city}):</b>\n• {general_links}"
         else:
-            header = f"🛍 <b>Список покупок — {html_lib.escape(recipe['title'])} ({recipe['servings']} порц.):</b>\n📍 Місто: <b>{html_lib.escape(city)}</b>\n\n"
-            footer = f"\n\n🔎 <b>Де купити у м. {html_lib.escape(city)}:</b>\n• {general_links}"
-
-        kb_shop = types.InlineKeyboardMarkup()
-        open_txt = {"en": "📱 Interactive Checklist in App", "ru": "📱 Интерактивный чек-лист", "uk": "📱 Інтерактивний чек-лист"}[lang]
-        kb_shop.row(types.InlineKeyboardButton(open_txt, web_app=types.WebAppInfo(url=build_user_webapp_url(user["telegram_id"]))))
+            header = f"🛍 <b>Список покупок — {recipe['title']} ({recipe['servings']} порц.):</b>\n📍 Місто: <b>{city}</b>\n\n"
+            footer = f"\n\n🔎 <b>Швидкий пошук магазинів і ринків ({city}):</b>\n• {general_links}"
 
         bot.answer_callback_query(call.id)
         bot.send_message(
             call.message.chat.id,
-            header + "\n\n".join(section_blocks) + footer,
+            header + "\n".join(item_blocks) + footer,
             disable_web_page_preview=True,
-            reply_markup=kb_shop,
         )
+
 
 @bot.callback_query_handler(func=lambda c: c.data in ("edit_name", "edit_city", "cancel_edit"))
 def handle_profile_callbacks(call: types.CallbackQuery) -> None:
@@ -5249,27 +3686,16 @@ def handle_successful_payment(message: types.Message) -> None:
     bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
 
 
-def _process_image_bytes_for_recipe(
-    chat_id: int,
-    user: Dict[str, Any],
-    img_bytes: bytes,
-    mime_type: str,
-    caption_text: str,
-) -> None:
+@bot.message_handler(content_types=["photo"])
+def handle_photo_recipe_request(message: types.Message) -> None:
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     lang = user["lang"]
-    if not user_has_premium(user):
-        feat = {"uk": "Рецепт по фото", "ru": "Рецепт по фото", "en": "Photo-to-Recipe"}[lang]
-        bot.send_message(
-            chat_id,
-            format_premium_required_msg(lang, feat),
-            reply_markup=premium_keyboard(lang),
-        )
-        return
+    caption_text = (message.caption or "").strip()
 
     allowed, quota_info = consume_weekly_generation(user)
     if not allowed:
         bot.send_message(
-            chat_id,
+            message.chat.id,
             format_quota_reminder_html(quota_info, lang, exhausted=True),
             reply_markup=premium_keyboard(lang),
         )
@@ -5277,89 +3703,54 @@ def _process_image_bytes_for_recipe(
 
     fact = get_random_culinary_fact(lang, scope_key=f"u_{user['telegram_id']}")
     wait_msg = {
-        "en": f"⏳ Reading recipe from photo/note & calculating macros...\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
-        "ru": f"⏳ Читаю рецепт с фото/листка и считаю КБЖУ...\n\n💡 <b>Знаете ли вы?</b>\n<i>{fact}</i>",
-        "uk": f"⏳ Читаю рецепт з фото/аркуша та рахую КБЖВ...\n\n💡 <b>Чи знали ви?</b>\n<i>{fact}</i>",
+        "en": f"⏳ Analyzing photo/screenshot & calculating macros...\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
+        "ru": f"⏳ Анализирую фото/скриншот и считаю КБЖУ...\n\n💡 <b>Знаете ли вы?</b>\n<i>{fact}</i>",
+        "uk": f"⏳ Аналізую фото/скриншот та рахую КБЖВ...\n\n💡 <b>Чи знали ви?</b>\n<i>{fact}</i>",
     }[lang]
-    wait_sent = bot.send_message(chat_id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+    bot.send_message(message.chat.id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
 
     try:
+        largest_photo = message.photo[-1]
+        file_info = bot.get_file(largest_photo.file_id)
+        img_bytes = bot.download_file(file_info.file_path)
         recipe = analyze_image_recipe_structured(
             image_bytes=img_bytes,
-            mime_type=mime_type,
+            mime_type="image/jpeg",
             caption_text=caption_text,
             lang=lang,
             active_af=get_active_airfryer(user["telegram_id"]),
         )
-        recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
-        set_active_recipe_for_user(user["telegram_id"], recipe_uid)
+    except Exception as exc:
+        if not quota_info.get("is_premium"):
+            update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
+        bot.send_message(message.chat.id, format_generation_error(exc, lang))
+        return
 
-        msg_body = format_recipe_message_html(recipe, lang)
-        quota_note = format_quota_reminder_html(quota_info, lang, exhausted=False)
-        if quota_note:
-            msg_body += f"\n\n{quota_note}"
-        if len(msg_body) > 4000:
-            msg_body = msg_body[:3990] + "..."
+    recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
+    set_active_recipe_for_user(user["telegram_id"], recipe_uid)
 
-        try:
-            bot.delete_message(chat_id, wait_sent.message_id)
-        except Exception:
-            pass
+    msg_body = format_recipe_message_html(recipe, lang)
+    quota_note = format_quota_reminder_html(quota_info, lang, exhausted=False)
+    if quota_note:
+        msg_body += f"\n\n{quota_note}"
 
-        kb = recipe_actions_keyboard(
+    bot.send_message(
+        message.chat.id,
+        msg_body,
+        reply_markup=recipe_actions_keyboard(
             recipe_uid,
             recipe.get("source_url", ""),
             lang,
-            is_premium=True,
+            is_premium=user_has_premium(user),
             is_favorite=False,
-        )
-        try:
-            bot.send_message(chat_id, msg_body, reply_markup=kb, disable_web_page_preview=True)
-        except Exception:
-            plain_body = re.sub(r"<[^>]+>", "", msg_body)
-            bot.send_message(chat_id, plain_body[:4000], reply_markup=kb, parse_mode=None, disable_web_page_preview=True)
-    except Exception as exc:
-        try:
-            bot.delete_message(chat_id, wait_sent.message_id)
-        except Exception:
-            pass
-        if not quota_info.get("is_premium"):
-            update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
-        bot.send_message(chat_id, format_generation_error(exc, lang), reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
-        return
-
-
-@bot.message_handler(content_types=["photo"])
-def handle_photo_recipe_request(message: types.Message) -> None:
-    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
-    caption_text = (message.caption or "").strip()
-    largest_photo = message.photo[-1]
-    file_info = bot.get_file(largest_photo.file_id)
-    img_bytes = bot.download_file(file_info.file_path)
-    _process_image_bytes_for_recipe(message.chat.id, user, img_bytes, "image/jpeg", caption_text)
-
-
-@bot.message_handler(content_types=["document"])
-def handle_document_image_recipe_request(message: types.Message) -> None:
-    doc = message.document
-    if not doc:
-        return
-    mime = (doc.mime_type or "").lower()
-    fname = (doc.file_name or "").lower()
-    is_img = mime.startswith("image/") or fname.endswith((".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"))
-    if not is_img:
-        return
-    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
-    caption_text = (message.caption or "").strip()
-    file_info = bot.get_file(doc.file_id)
-    img_bytes = bot.download_file(file_info.file_path)
-    _process_image_bytes_for_recipe(message.chat.id, user, img_bytes, mime or "image/jpeg", caption_text)
+        ),
+        disable_web_page_preview=True,
+    )
 
 
 @bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
 def handle_pending_input_or_recipe(message: types.Message) -> None:
-    print(f"[TG_MSG] uid={getattr(message.from_user, 'id', 0)} text={(message.text or '')[:60]!r}")
-    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
+    user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code)
     pending = user.get("pending_action")
     text_val = (message.text or "").strip()
     lang = user["lang"]
@@ -5475,137 +3866,41 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
         return
 
     fact = get_random_culinary_fact(lang, scope_key=f"u_{user['telegram_id']}")
-    fact_block = {
-        "en": f"\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
-        "ru": f"\n\n💡 <b>Знаете ли вы?</b>\n<i>{fact}</i>",
-        "uk": f"\n\n💡 <b>Чи знали ви?</b>\n<i>{fact}</i>",
+    wait_msg = {
+        "en": f"⏳ Generating recipe & macros...\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
+        "ru": f"⏳ Генерирую рецепт и расчёт КБЖУ...\n\n💡 <b>Знаете ли вы?</b>\n<i>{fact}</i>",
+        "uk": f"⏳ Генерую рецепт та розрахунок КБЖВ...\n\n💡 <b>Чи знали ви?</b>\n<i>{fact}</i>",
     }[lang]
-    stage_texts = {
-        "init": {
-            "en": "⏳ Opening link & reading recipe...",
-            "ru": "⏳ Открываю ссылку и читаю рецепт...",
-            "uk": "⏳ Відкриваю посилання та читаю рецепт...",
-        }[lang],
-        "extract": {
-            "en": "🔍 Extracting post text & video transcript...",
-            "ru": "🔍 Извлекаю текст и озвучку видео...",
-            "uk": "🔍 Дістаю текст та озвучку з відео...",
-        }[lang],
-        "video": {
-            "en": "🎬 Watching video to extract ingredients...",
-            "ru": "🎬 Смотрю видео и считываю ингредиенты...",
-            "uk": "🎬 Переглядаю відео, щоб зчитати інгредієнти...",
-        }[lang],
-        "ai": {
-            "en": "🤖 Building recipe & calculating macros...",
-            "ru": "🤖 Формирую рецепт и считаю КБЖУ...",
-            "uk": "🤖 Формую рецепт та рахую КБЖВ...",
-        }[lang],
-    }
-    wait_sent = bot.send_message(
+    bot.send_message(message.chat.id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+
+    try:
+        recipe = generate_recipe_structured(text_val, lang=lang, active_af=get_active_airfryer(user["telegram_id"]))
+    except Exception as exc:
+        if not quota_info.get("is_premium"):
+            update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
+        bot.send_message(message.chat.id, format_generation_error(exc, lang))
+        return
+
+    recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
+    set_active_recipe_for_user(user["telegram_id"], recipe_uid)
+
+    msg_body = format_recipe_message_html(recipe, lang)
+    quota_note = format_quota_reminder_html(quota_info, lang, exhausted=False)
+    if quota_note:
+        msg_body += f"\n\n{quota_note}"
+
+    bot.send_message(
         message.chat.id,
-        stage_texts["init"] + fact_block,
-        reply_markup=main_menu_keyboard(lang, user["telegram_id"]),
+        msg_body,
+        reply_markup=recipe_actions_keyboard(
+            recipe_uid,
+            recipe.get("source_url", ""),
+            lang,
+            is_premium=user_has_premium(user),
+            is_favorite=False,
+        ),
+        disable_web_page_preview=True,
     )
-    print(f"[TG_WAIT_SENT] uid={user['telegram_id']} msg_id={wait_sent.message_id}")
-
-    def _run_recipe_job() -> None:
-        t_gen_start = time.monotonic()
-        last_edit_ts = [t_gen_start]
-        last_stage = ["init"]
-
-        progress_done = [False]
-
-        def _on_progress(stage_key: str) -> None:
-            if progress_done[0] or stage_key == last_stage[0] or stage_key not in stage_texts:
-                return
-            now_m = time.monotonic()
-            if (now_m - last_edit_ts[0]) < 0.25:
-                return
-            last_stage[0] = stage_key
-            last_edit_ts[0] = now_m
-            txt_stage = stage_texts[stage_key] + fact_block
-
-            def _do_edit() -> None:
-                if progress_done[0]:
-                    return
-                try:
-                    bot.edit_message_text(
-                        txt_stage,
-                        chat_id=message.chat.id,
-                        message_id=wait_sent.message_id,
-                    )
-                except Exception:
-                    pass
-
-            threading.Thread(target=_do_edit, daemon=True).start()
-
-        try:
-            recipe = generate_recipe_structured(
-                text_val,
-                lang=lang,
-                active_af=get_active_airfryer(user["telegram_id"]),
-                progress_cb=_on_progress,
-            )
-            recipe_uid = save_recipe_for_user(user["telegram_id"], recipe, is_favorite=0)
-            set_active_recipe_for_user(user["telegram_id"], recipe_uid)
-
-            msg_body = format_recipe_message_html(recipe, lang)
-            quota_note = format_quota_reminder_html(quota_info, lang, exhausted=False)
-            if quota_note:
-                msg_body += f"\n\n{quota_note}"
-            if len(msg_body) > 4000:
-                msg_body = msg_body[:3990] + "..."
-
-            kb = recipe_actions_keyboard(
-                recipe_uid,
-                recipe.get("source_url", ""),
-                lang,
-                is_premium=user_has_premium(user),
-                is_favorite=False,
-            )
-            progress_done[0] = True
-            try:
-                bot.delete_message(message.chat.id, wait_sent.message_id)
-            except Exception:
-                pass
-            print(f"[RECIPE] Generated in {time.monotonic() - t_gen_start:.2f}s for uid={user['telegram_id']}")
-            try:
-                bot.send_message(
-                    message.chat.id,
-                    msg_body,
-                    reply_markup=kb,
-                    disable_web_page_preview=True,
-                )
-            except Exception:
-                plain_body = re.sub(r"<[^>]+>", "", msg_body)
-                bot.send_message(
-                    message.chat.id,
-                    plain_body[:4000],
-                    reply_markup=kb,
-                    parse_mode=None,
-                    disable_web_page_preview=True,
-                )
-        except Exception as exc:
-            progress_done[0] = True
-            try:
-                bot.delete_message(message.chat.id, wait_sent.message_id)
-            except Exception:
-                pass
-            print(f"[RECIPE_ERR] {time.monotonic() - t_gen_start:.2f}s uid={user['telegram_id']} err={exc}")
-            if not quota_info.get("is_premium"):
-                update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
-            try:
-                bot.send_message(
-                    message.chat.id,
-                    format_generation_error(exc, lang),
-                    reply_markup=main_menu_keyboard(lang, user["telegram_id"]),
-                )
-            except Exception:
-                pass
-
-    _RECIPE_EXECUTOR.submit(_run_recipe_job)
-    return
 
 
 # ==============================================================================
@@ -6185,92 +4480,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
       border-color: #c85a32;
       color: #a8431f;
     }
-    .ing-emo-img {
-      width: 20px;
-      height: 20px;
-      object-fit: contain;
-      vertical-align: -4px;
-      margin-right: 5px;
-      display: inline-block;
-    }
-    .shop-head-bar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-      margin-bottom: 10px;
-      flex-wrap: wrap;
-    }
-    .shop-progress-pill {
-      font-size: 12px;
-      font-weight: 700;
-      padding: 4px 10px;
-      border-radius: 999px;
-      background: #eef7f0;
-      color: #166534;
-      border: 1px solid #cce7d3;
-    }
-    .shop-tools-row {
-      display: flex;
-      gap: 6px;
-    }
-    .shop-mini-btn {
-      border: 1px solid #dfd7cb;
-      background: #fbf8f3;
-      color: #2b3038;
-      border-radius: 10px;
-      padding: 6px 10px;
-      font-size: 12px;
-      font-weight: 700;
-      cursor: pointer;
-    }
-    .shop-cat-group {
-      margin-bottom: 12px;
-    }
-    .shop-cat-title {
-      font-size: 13px;
-      font-weight: 800;
-      color: #7c4a2d;
-      margin-bottom: 6px;
-      padding-left: 2px;
-    }
-    .shop-check-item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 9px 11px;
-      border-radius: 12px;
-      border: 1px solid #ece4d8;
-      background: #fffdfa;
-      margin-bottom: 6px;
-      cursor: pointer;
-      transition: background 0.14s ease, opacity 0.14s ease;
-      user-select: none;
-    }
-    .shop-check-item.done {
-      background: #f3f7f4;
-      border-color: #d6e7da;
-      opacity: 0.65;
-    }
-    .shop-check-left {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 14px;
-      font-weight: 600;
-      color: #1c2026;
-    }
-    .shop-check-item.done .shop-check-name {
-      text-decoration: line-through;
-      color: #5b6370;
-    }
-    .shop-check-amt {
-      font-size: 13px;
-      font-weight: 700;
-      color: #5b6370;
-      white-space: nowrap;
-    }
     .fb-textarea {
       width: 100%;
       padding: 11px 12px;
@@ -6327,13 +4536,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
   <div id="tab-recipes">
     <div class="card">
-      <div id="lbl-new-recipe-title" style="font-weight:700; margin-bottom:6px;">✨ Новий рецепт, посилання або фото</div>
+      <div id="lbl-new-recipe-title" style="font-weight:700; margin-bottom:6px;">✨ Новий рецепт або посилання</div>
       <div class="row">
         <div class="col">
-          <input id="inp-recipe-prompt" type="text" placeholder="Назва страви або посилання (Facebook, Instagram, TikTok...)" />
+          <input id="inp-recipe-prompt" type="text" placeholder="Назва страви або посилання на відео..." />
         </div>
-        <input id="inp-recipe-photo" type="file" accept="image/*" class="hidden" onchange="uploadRecipePhotoInApp(this)" />
-        <button id="btn-photo-recipe" class="action sec" title="Фото рецепта або аркуша паперу" onclick="document.getElementById('inp-recipe-photo').click()">📷</button>
         <button id="btn-create-recipe" class="action" onclick="createRecipeInApp()">Створити</button>
       </div>
       <div id="recipe-gen-status" class="muted" style="margin-top:6px;"></div>
@@ -6344,20 +4551,9 @@ MINI_APP_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="card hidden" id="active-recipe-shopping-box">
-      <div class="shop-head-bar">
-        <div style="font-weight:800; font-size:16px;" id="lbl-shop-checklist-title">🛍 Список покупок</div>
-        <div class="shop-tools-row">
-          <span class="shop-progress-pill" id="shop-progress-pill">0 / 0</span>
-          <button class="shop-mini-btn" onclick="copyShoppingList()" id="btn-shop-copy">📋 Копіювати</button>
-          <button class="shop-mini-btn" onclick="resetShoppingChecks()" id="btn-shop-reset">🔄 Скинути</button>
-        </div>
-      </div>
-      <div id="shop-checklist-container" style="margin-bottom:14px;"></div>
-      <div style="border-top:1px solid #eee6da; padding-top:10px;">
-        <div style="font-weight:700; margin-bottom:6px;"><span id="lbl-where-buy">🛒 Де купити продукти</span> (<span id="stores-city-title">—</span>)</div>
-        <div id="stores-hint" class="muted" style="margin-bottom:8px;"></div>
-        <div id="stores-list" class="row"></div>
-      </div>
+      <div style="font-weight:700; margin-bottom:6px;"><span id="lbl-where-buy">🛒 Де купити продукти</span> (<span id="stores-city-title">—</span>)</div>
+      <div id="stores-hint" class="muted" style="margin-bottom:8px;"></div>
+      <div id="stores-list" class="row"></div>
     </div>
   </div>
 
@@ -6513,8 +4709,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
         tabCollections: "📁 Колекції",
         tabAirfryers: "🍟 Аерогрилі",
         tabAccount: "👤 Акаунт",
-        newRecipeTitle: "✨ Новий рецепт, посилання або фото",
-        recipePlaceholder: "Назва страви або посилання (Facebook, Instagram, TikTok...)",
+        newRecipeTitle: "✨ Новий рецепт або посилання",
+        recipePlaceholder: "Назва страви або посилання на відео...",
         createBtn: "Створити",
         emptyActiveRecipe: "Згенеруйте новий рецепт вище або оберіть рецепт із розділу «Колекції».",
         portionsTitle: "Порції",
@@ -6546,11 +4742,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
         startCooking: "Почати готувати",
         portionsCountLbl: "порцій",
         openSource: "🔗 Джерело",
-        shopTitle: "🛍 Список покупок",
-        shopBought: "Куплено: {done} / {total}",
-        shopCopy: "📋 Копіювати",
-        shopCopied: "✅ Скопійовано!",
-        shopReset: "🔄 Скинути",
         whereBuy: "🛒 Де купити продукти",
         storesHintUa: "Продуктові мережі та ринки на карті вашого міста в Україні:",
         storesHintWorld: "Місто за межами України ({city}) — Google Карти з найближчими супермаркетами та ринками:",
@@ -6577,7 +4768,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
         syncedStatus: "✅ Синхронізовано з ботом",
         savedStatus: "✅ Ім'я та місто збережено",
         generatingStatus: "⏳ Генеруємо рецепт та розраховуємо КБЖВ...",
-        photoAnalyzingStatus: "⏳ Читаємо рецепт з фото/аркуша та рахуємо КБЖВ...",
         generatedStatus: "✅ Рецепт готовий!",
         kcalUnit: "ккал",
         mgUnit: "мг",
@@ -6591,8 +4781,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
         tabCollections: "📁 Collections",
         tabAirfryers: "🍟 Air Fryers",
         tabAccount: "👤 Account",
-        newRecipeTitle: "✨ New recipe, link, or photo",
-        recipePlaceholder: "Dish name or URL (Facebook, Instagram, TikTok...)",
+        newRecipeTitle: "✨ New recipe or link",
+        recipePlaceholder: "Dish name or video/recipe URL...",
         createBtn: "Create",
         emptyActiveRecipe: "Generate a new recipe above or pick a recipe from Collections.",
         portionsTitle: "Servings",
@@ -6624,11 +4814,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
         startCooking: "Start cooking",
         portionsCountLbl: "servings",
         openSource: "🔗 Source",
-        shopTitle: "🛍 Shopping List",
-        shopBought: "Bought: {done} / {total}",
-        shopCopy: "📋 Copy",
-        shopCopied: "✅ Copied!",
-        shopReset: "🔄 Reset",
         whereBuy: "🛒 Where to buy groceries",
         storesHintUa: "Grocery chains and markets on your city map in Ukraine:",
         storesHintWorld: "City outside Ukraine ({city}) — Google Maps with nearby supermarkets and markets:",
@@ -6655,7 +4840,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
         syncedStatus: "✅ Synced with bot",
         savedStatus: "✅ Name and city saved",
         generatingStatus: "⏳ Generating recipe & macros...",
-        photoAnalyzingStatus: "⏳ Reading recipe from photo/note & calculating macros...",
         generatedStatus: "✅ Recipe ready!",
         kcalUnit: "kcal",
         mgUnit: "mg",
@@ -6669,8 +4853,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
         tabCollections: "📁 Коллекции",
         tabAirfryers: "🍟 Аэрогрили",
         tabAccount: "👤 Аккаунт",
-        newRecipeTitle: "✨ Новый рецепт, ссылка или фото",
-        recipePlaceholder: "Название блюда или ссылка (Facebook, Instagram, TikTok...)",
+        newRecipeTitle: "✨ Новый рецепт или ссылка",
+        recipePlaceholder: "Название блюда или ссылка на видео...",
         createBtn: "Создать",
         emptyActiveRecipe: "Сгенерируйте новый рецепт выше или выберите рецепт из раздела «Коллекции».",
         portionsTitle: "Порции",
@@ -6702,11 +4886,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
         startCooking: "Начать готовить",
         portionsCountLbl: "порций",
         openSource: "🔗 Источник",
-        shopTitle: "🛍 Список покупок",
-        shopBought: "Куплено: {done} / {total}",
-        shopCopy: "📋 Копировать",
-        shopCopied: "✅ Скопировано!",
-        shopReset: "🔄 Сбросить",
         whereBuy: "🛒 Где купить продукты",
         storesHintUa: "Продуктовые сети и рынки на карте вашего города в Украине:",
         storesHintWorld: "Город за пределами Украины ({city}) — Google Карты с ближайшими супермаркетами и рынками:",
@@ -6733,7 +4912,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
         syncedStatus: "✅ Синхронизировано с ботом",
         savedStatus: "✅ Имя и город сохранены",
         generatingStatus: "⏳ Генерируем рецепт и рассчитываем КБЖУ...",
-        photoAnalyzingStatus: "⏳ Читаем рецепт с фото/листка и считаем КБЖУ...",
         generatedStatus: "✅ Рецепт готов!",
         kcalUnit: "ккал",
         mgUnit: "мг",
@@ -6996,55 +5174,15 @@ MINI_APP_HTML = """<!DOCTYPE html>
       renderAirfryersList([]);
     }
 
-    function getOrCreateGuestId() {
-      try {
-        let gid = localStorage.getItem("ijlab_guest_id");
-        if (!gid) {
-          gid = "g_" + Math.random().toString(36).slice(2) + "_" + Date.now().toString(36);
-          localStorage.setItem("ijlab_guest_id", gid);
-        }
-        return gid;
-      } catch (e) {
-        return "g_fallback_session";
-      }
-    }
-
-    function _extractUidFromInitDataStr(rawInit) {
-      if (!rawInit) return 0;
-      try {
-        const sp = new URLSearchParams(rawInit);
-        const uRaw = sp.get("user");
-        if (uRaw) {
-          const uObj = JSON.parse(uRaw);
-          if (uObj && uObj.id && Number(uObj.id) > 0) return Number(uObj.id);
-        }
-      } catch (e) {}
-      return 0;
-    }
-
-    function _extractUidFromTokenStr(tok) {
-      if (!tok || !tok.includes(".")) return 0;
-      const part = tok.split(".")[0];
-      return /^\\d+$/.test(part) ? Number(part) : 0;
-    }
-
-    function _savePersistentAuth(uid, userToken, initData) {
-      try {
-        if (uid && uid > 0) localStorage.setItem("ijlab_tg_uid", String(uid));
-        if (userToken && userToken.includes(".")) localStorage.setItem("ijlab_user_token", String(userToken));
-        if (initData) sessionStorage.setItem("ijlab_init_data", String(initData));
-      } catch (e) {}
-    }
-
     function getAuthContext() {
       const liveTg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : tg;
       let initData = (liveTg && liveTg.initData) ? String(liveTg.initData) : "";
-      let tgUid = 0;
+      let uid = 0;
       let firstName = "";
       let langCode = "";
 
       if (liveTg && liveTg.initDataUnsafe && liveTg.initDataUnsafe.user && liveTg.initDataUnsafe.user.id) {
-        tgUid = Number(liveTg.initDataUnsafe.user.id);
+        uid = Number(liveTg.initDataUnsafe.user.id);
         firstName = String(liveTg.initDataUnsafe.user.first_name || "");
         langCode = String(liveTg.initDataUnsafe.user.language_code || "");
       }
@@ -7053,21 +5191,15 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (!initData && hashParams.tgWebAppData) {
         initData = String(hashParams.tgWebAppData);
       }
-      if (!initData) {
-        try {
-          const cachedInit = sessionStorage.getItem("ijlab_init_data") || "";
-          if (cachedInit) initData = cachedInit;
-        } catch (e) {}
-      }
 
-      if (!tgUid && initData) {
-        tgUid = _extractUidFromInitDataStr(initData);
+      if (!uid && initData) {
         try {
           const sp = new URLSearchParams(initData);
           const uRaw = sp.get("user");
           if (uRaw) {
             const uObj = JSON.parse(uRaw);
-            if (uObj) {
+            if (uObj && uObj.id) {
+              uid = Number(uObj.id);
               firstName = firstName || String(uObj.first_name || "");
               langCode = langCode || String(uObj.language_code || "");
             }
@@ -7075,78 +5207,17 @@ MINI_APP_HTML = """<!DOCTYPE html>
         } catch (e) {}
       }
 
-      const urlSearch = new URLSearchParams(window.location.search || "");
-      let userToken = (urlSearch.get("t") || hashParams.t || "").trim();
-      const queryUid = (urlSearch.get("uid") || hashParams.uid || "").trim();
-      const startParam = (
-        (liveTg && liveTg.initDataUnsafe && liveTg.initDataUnsafe.start_param)
-        || urlSearch.get("tgWebAppStartParam")
-        || hashParams.tgWebAppStartParam
-        || ""
-      ).trim();
-
-      if (!userToken && startParam && startParam.startsWith("u_")) {
-        const rawTok = startParam.slice(2).replace("_", ".");
-        if (_extractUidFromTokenStr(rawTok) > 0) {
-          userToken = rawTok;
-        }
-      }
-
-      let storedToken = "";
-      let storedUid = 0;
-      try {
-        storedToken = (localStorage.getItem("ijlab_user_token") || "").trim();
-        const rawStoredUid = (localStorage.getItem("ijlab_tg_uid") || "").trim();
-        if (/^\\d+$/.test(rawStoredUid)) storedUid = Number(rawStoredUid);
-      } catch (e) {}
-
-      let uid = 0;
-      if (tgUid > 0) {
-        uid = tgUid;
-        if (userToken && _extractUidFromTokenStr(userToken) !== tgUid) {
-          userToken = "";
-        }
-        if (storedToken && _extractUidFromTokenStr(storedToken) !== tgUid) {
-          storedToken = "";
-          try { localStorage.removeItem("ijlab_user_token"); } catch (e) {}
-        }
-      } else if (userToken && _extractUidFromTokenStr(userToken) > 0) {
-        uid = _extractUidFromTokenStr(userToken);
-      } else if (queryUid && /^\\d+$/.test(queryUid) && Number(queryUid) > 0) {
-        uid = Number(queryUid);
-      } else if (storedToken && _extractUidFromTokenStr(storedToken) > 0) {
-        userToken = storedToken;
-        uid = _extractUidFromTokenStr(storedToken);
-      } else if (storedUid > 0) {
-        uid = storedUid;
-      }
-
-      if (!userToken && storedToken && (!uid || _extractUidFromTokenStr(storedToken) === uid)) {
-        userToken = storedToken;
-      }
-
       if ((uid && currentSessionUid && uid !== currentSessionUid) || (initData && currentInitDataRaw && initData !== currentInitDataRaw)) {
         resetSessionState();
       }
-      if (uid > 0) {
+      if (uid) {
         currentSessionUid = uid;
       }
       if (initData) {
         currentInitDataRaw = initData;
       }
 
-      _savePersistentAuth(uid, userToken, initData);
-
-      const gid = (!initData && !userToken && !uid) ? getOrCreateGuestId() : "";
-      return {
-        initData,
-        userToken,
-        uid,
-        gid,
-        firstName,
-        langCode,
-        urlHash: window.location.hash || ""
-      };
+      return { initData, uid, firstName, langCode, urlHash: window.location.hash || "" };
     }
 
     function switchTab(tabName) {
@@ -7201,19 +5272,19 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (Number.isNaN(n)) return "0";
       if (decimals === 0) return String(Math.round(n));
       const fixed = n.toFixed(decimals);
-      return fixed.replace(/\\.0$/, "");
+      return fixed.replace(/\.0$/, "");
     }
 
     function scaleAmountString(rawAmt, ratio) {
       const s = String(rawAmt || "").trim();
       if (!s || ratio === 1) return s;
-      return s.replace(/(\\d+(?:[.,]\\d+)?)/g, (m) => {
+      return s.replace(/(\d+(?:[.,]\d+)?)/g, (m) => {
         const num = parseFloat(m.replace(",", "."));
         if (Number.isNaN(num)) return m;
         const scaled = num * ratio;
         const formatted = Math.abs(scaled - Math.round(scaled)) < 0.05
           ? String(Math.round(scaled))
-          : scaled.toFixed(1).replace(/\\.0$/, "");
+          : scaled.toFixed(1).replace(/\.0$/, "");
         return m.includes(",") ? formatted.replace(".", ",") : formatted;
       });
     }
@@ -7223,8 +5294,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (nextVal !== displayServings) {
         displayServings = nextVal;
         renderSingleActiveRecipe(activeRecipe);
-      const _sc = document.getElementById('active-recipe-shopping-box');
-      if (_sc && !_sc.classList.contains('hidden')) renderShoppingChecklist();
       }
     }
 
@@ -7235,194 +5304,12 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (btn) btn.textContent = t("addedWeekMenu");
     }
 
-    function getShopCheckedMap(recipeUid) {
-      try {
-        return JSON.parse(localStorage.getItem("yizhlab_shop_" + recipeUid) || "{}") || {};
-      } catch (e) {
-        return {};
-      }
-    }
-
-    function saveShopCheckedMap(recipeUid, mapObj) {
-      try {
-        localStorage.setItem("yizhlab_shop_" + recipeUid, JSON.stringify(mapObj));
-      } catch (e) {}
-    }
-
-    function categorizeIngJs(rawName) {
-      const low = String(rawName || "").toLowerCase().trim();
-      const titles = {
-        veg: { uk: "🥬 Овочі, зелень та гриби", ru: "🥬 Овощи, зелень и грибы", en: "🥬 Vegetables, Herbs & Mushrooms" },
-        fruit: { uk: "🍎 Фрукти, ягоди та горіхи", ru: "🍎 Фрукты, ягоды и орехи", en: "🍎 Fruits, Berries & Nuts" },
-        meat: { uk: "🥩 М'ясо, птиця та риба", ru: "🥩 Мясо, птица и рыба", en: "🥩 Meat, Poultry & Fish" },
-        dairy: { uk: "🥛 Молочні продукти та яйця", ru: "🥛 Молочные продукты и яйца", en: "🥛 Dairy & Eggs" },
-        pantry: { uk: "🌾 Бакалія, крупи та випічка", ru: "🌾 Бакалея, крупы и выпечка", en: "🌾 Pantry, Grains & Bakery" },
-        spices: { uk: "🧂 Соуси, олії та спеції", ru: "🧂 Соусы, масла и специи", en: "🧂 Sauces, Oils & Spices" },
-        other: { uk: "🧃 Напої та інше", ru: "🧃 Напитки и другое", en: "🧃 Drinks & Other" }
-      };
-      const pick = (k) => [k, (titles[k] && titles[k][currentLang]) || titles[k].uk];
-      if (/болгар.*перец|перец.*болгар|солодк.*перец|сладк.*перец|перец.*чилі|чили|гостр.*перец|остр.*перец|огір|огур|помідор|томат|черрі|черри|картопл|картошк|батат|моркв|морков|цибул|лук|часник|чеснок|капуст|брокол|броккол|баклажан|кабачок|кабачк|цукіні|цуккини|буряк|свекл|редис|зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|шпинат|рукол|салат|гриб|шампіньйон|шампиньон|печериц|глив|кукурудз|кукуруз|авокадо|імбир|имбирь|горох|квасол|фасол|tomato|potato|carrot|onion|garlic|cucumber|pepper|broccoli|cabbage|mushroom|spinach|herb|parsley|dill|avocado|corn|ginger|eggplant|zucchini|beet/.test(low)
-          && !/томатн.*паст|кетчуп|соус|олі|масл|сушен|мелен|молотий|молотый|горошком|паприк/.test(low)) {
-        return pick("veg");
-      }
-      if (/яйц|яєц|яїц|жовт|желт|молок|вершк|сливк|сметан|йогурт|кефір|кефир|ряжанк|сир|сыр|пармезан|моцарел|чеддер|фета|бринз|сулугуні|рікот|маскарпоне|творог|масло вершк|вершков.*масл|сливочн.*масл|морозив|egg|milk|cream|yogurt|kefir|cheese|butter|ricotta|feta|mozzarella/.test(low)
-          && !/кокосов.*молок|соєв.*молок|мигдал.*молок/.test(low)) {
-        return pick("dairy");
-      }
-      if (/куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|перепіл|перепел|голуб|фазан|цесарк|гуск|гусь|яловичин|говядин|телятин|свинин|баранин|кролик|індич|индейк|качк|утк|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|бекон|сало|ковбас|колбас|сосиск|шинка|ветчин|реберц|ребра|риб|рыб|лосос|сьомг|семг|тунец|тунц|форел|скумбр|оселед|хек|кревет|кальмар|міді|миди|устриц|краб|chicken|beef|pork|turkey|duck|meat|bacon|fish|salmon|tuna|shrimp|squid|ham|sausage/.test(low)) {
-        return pick("meat");
-      }
-      if (/яблук|яблок|груш|банан|апельсин|мандарин|лимон|лайм|персик|абрикос|слив|вишн|черешн|полуниц|клубник|малин|чорниц|черник|лохин|ожин|виноград|родзинк|изюм|ананас|манго|кокос|ківі|кавун|дин|горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|фундук|кеш'ю|фісташ|кунжут|насін|семеч|apple|pear|banana|orange|lemon|lime|berry|grape|pineapple|mango|coconut|kiwi|nut|almond|walnut|sesame/.test(low)
-          && !/олі|масл|оцет|уксус|сік|сок/.test(low)) {
-        return pick("fruit");
-      }
-      if (/олія|оливков|олив|подсолнеч|соняшник|масл|соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|томатн.*паст|песто|соєв|соев|сіль|соль|перець|перец|спец|приправ|паприк|карі|карри|куркум|коріандр|зіра|кумин|кориц|орігано|орегано|розмарин|тим'ян|лавровий|oil|olive|sauce|ketchup|mayo|mustard|vinegar|salt|pepper|spice|paprika|curry|oregano|cinnamon/.test(low)) {
-        return pick("spices");
-      }
-      if (/борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|цукор|сахар|пудр|мед|мёд|сироп|ваніл|шоколад|какао|рис|гречк|вівсян|овсян|кіноа|булгур|кускус|пшон|манк|круп|паста|макарон|спагет|локшин|лапш|хліб|хлеб|батон|багет|тост|лаваш|піта|тортиль|булк|сухар|тіст|тест|нут|сочевиц|flour|sugar|honey|chocolate|cocoa|rice|oat|pasta|spaghetti|noodle|bread|pita|tortilla|yeast/.test(low)) {
-        return pick("pantry");
-      }
-      return pick("other");
-    }
-
-    let CUSTOM_EMOJI_MAP = {};
-
-    function emojiToHexKeyJs(emo) {
-      const clean = String(emo || "").replace(/\uFE0F/g, "").trim();
-      if (!clean) return "";
-      return Array.from(clean).map(ch => ch.codePointAt(0).toString(16)).join("-");
-    }
-
-    function renderIngHtmlJs(rawName, aiEmoji = "") {
-      const decorated = decorateIngJs(rawName, aiEmoji);
-      const sp = decorated.indexOf(" ");
-      if (sp <= 0) return esc(decorated);
-      const emo = decorated.slice(0, sp).trim();
-      const rest = decorated.slice(sp + 1);
-      const hexKey = emojiToHexKeyJs(emo);
-      const iconUrl = hexKey ? CUSTOM_EMOJI_MAP[hexKey] : "";
-      if (iconUrl) {
-        return `<img class="ing-emo-img" src="${esc(iconUrl)}" alt="${esc(emo)}" loading="lazy" onerror="this.replaceWith(document.createTextNode(this.alt + ' '))" />${esc(rest)}`;
-      }
-      return esc(decorated);
-    }
-
-    async function loadCustomEmojiPack() {
-      try {
-        const res = await fetch("/api/emoji_pack");
-        const data = await res.json();
-        if (data && data.ok && data.map) {
-          CUSTOM_EMOJI_MAP = data.map;
-          if (activeRecipe) {
-            renderSingleActiveRecipe(activeRecipe);
-            const sc = document.getElementById("active-recipe-shopping-box");
-            if (sc && !sc.classList.contains("hidden")) renderShoppingChecklist();
-          }
-        }
-      } catch (e) {}
-    }
-
-    function renderShoppingChecklist() {
-      const container = document.getElementById("shop-checklist-container");
-      const pill = document.getElementById("shop-progress-pill");
-      if (!container || !activeRecipe) return;
-      setTxt("lbl-shop-checklist-title", t("shopTitle"));
-      setTxt("btn-shop-copy", t("shopCopy"));
-      setTxt("btn-shop-reset", t("shopReset"));
-
-      const ings = activeRecipe.ingredients || [];
-      const baseServings = Math.max(1, Number(activeRecipe.servings || 2));
-      const servCount = Math.max(1, Number(displayServings || baseServings));
-      const ratio = servCount / baseServings;
-      const checkedMap = getShopCheckedMap(activeRecipe.recipe_uid);
-
-      const catOrder = ["veg", "fruit", "meat", "dairy", "pantry", "spices", "other"];
-      const groups = {};
-      let doneCount = 0;
-
-      ings.forEach((ing, idx) => {
-        const keyId = String(idx);
-        const isDone = Boolean(checkedMap[keyId]);
-        if (isDone) doneCount += 1;
-        const [catKey, catTitle] = categorizeIngJs(ing.name || "");
-        if (!groups[catKey]) groups[catKey] = { title: catTitle, items: [] };
-        groups[catKey].items.push({
-          idx: keyId,
-          done: isDone,
-          dispHtml: renderIngHtmlJs(ing.name || "", ing.emoji || ""),
-          amt: scaleAmountString(ing.amount || "", ratio)
-        });
-      });
-
-      if (pill) {
-        pill.textContent = t("shopBought").replace("{done}", String(doneCount)).replace("{total}", String(ings.length));
-      }
-
-      container.innerHTML = catOrder
-        .filter(ck => groups[ck] && groups[ck].items.length)
-        .map(ck => {
-          const g = groups[ck];
-          const rows = g.items.map(it => `
-            <div class="shop-check-item ${it.done ? "done" : ""}" onclick="toggleShopCheck('${it.idx}')">
-              <div class="shop-check-left">
-                <span>${it.done ? "✅" : "◻️"}</span>
-                <span class="shop-check-name">${it.dispHtml}</span>
-              </div>
-              <span class="shop-check-amt">${esc(it.amt)}</span>
-            </div>
-          `).join("");
-          return `<div class="shop-cat-group"><div class="shop-cat-title">${esc(g.title)}</div>${rows}</div>`;
-        }).join("");
-    }
-
-    function toggleShopCheck(idxKey) {
-      if (!activeRecipe) return;
-      const m = getShopCheckedMap(activeRecipe.recipe_uid);
-      m[idxKey] = !m[idxKey];
-      saveShopCheckedMap(activeRecipe.recipe_uid, m);
-      renderShoppingChecklist();
-    }
-
-    function resetShoppingChecks() {
-      if (!activeRecipe) return;
-      saveShopCheckedMap(activeRecipe.recipe_uid, {});
-      renderShoppingChecklist();
-    }
-
-    async function copyShoppingList() {
-      if (!activeRecipe) return;
-      const ings = activeRecipe.ingredients || [];
-      const baseServings = Math.max(1, Number(activeRecipe.servings || 2));
-      const servCount = Math.max(1, Number(displayServings || baseServings));
-      const ratio = servCount / baseServings;
-      const catOrder = ["veg", "fruit", "meat", "dairy", "pantry", "spices", "other"];
-      const groups = {};
-      ings.forEach(ing => {
-        const [ck, ct] = categorizeIngJs(ing.name || "");
-        if (!groups[ck]) groups[ck] = { title: ct, lines: [] };
-        const amt = scaleAmountString(ing.amount || "", ratio);
-        groups[ck].lines.push(`◻️ ${decorateIngJs(ing.name || "", ing.emoji || "")}${amt ? " — " + amt : ""}`);
-      });
-      const nl = String.fromCharCode(10);
-      const text = `🛍 ${activeRecipe.title} (${servCount} ${t("portionsCountLbl")})` + nl + nl +
-        catOrder.filter(ck => groups[ck]).map(ck => `${groups[ck].title}:` + nl + groups[ck].lines.join(nl)).join(nl + nl);
-      try {
-        await navigator.clipboard.writeText(text);
-        const btn = document.getElementById("btn-shop-copy");
-        if (btn) {
-          btn.textContent = t("shopCopied");
-          setTimeout(() => { btn.textContent = t("shopCopy"); }, 1600);
-        }
-      } catch (e) {}
-    }
-
     function openShoppingForActiveRecipe() {
       const shopCard = document.getElementById("active-recipe-shopping-box");
       if (!shopCard) return;
-      renderShoppingChecklist();
       shopCard.classList.remove("hidden");
       if (lastStores) renderStores(lastStores);
-      shopCard.scrollIntoView({ behavior: "smooth", block: "start" });
+      shopCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
 
     function scrollToStepsSection() {
@@ -7471,93 +5358,54 @@ MINI_APP_HTML = """<!DOCTYPE html>
       }
     }
 
-    function decorateIngJs(rawName, aiEmoji = "") {
+        function decorateIngJs(rawName) {
       const clean = String(rawName || "").trim();
       if (!clean) return "";
       if (/^[\\u{1F300}-\\u{1FAFF}\\u2600-\\u27BF]/u.test(clean)) return clean;
       const low = clean.toLowerCase();
       const rules = [
-        [/яйц|яєц|яїц|жовт|желт|яєчн.*біл|яичн.*бел|egg/, "🥚"],
-        [/куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|голен|перепіл|перепел|голуб|фазан|цесарк|гуск|гусь|птиц|chicken|turkey|quail|pheasant|goose|індич|индейк|качк|утк|duck/, "🍗"],
-        [/бекон|сало|грудинк|подчерев|bacon|pancetta/, "🥓"],
-        [/реберц|ребра|рульк|шашлик|ribs/, "🍖"],
-        [/яловичин|говядин|телятин|свинин|баранин|кролик|м'яс|мяс|фарш|серц|печінк|печен|шлуноч|желудоч|язик|язык|ковбас|колбас|сосиск|шинка|ветчин|салямі|салями|стейк|beef|pork|lamb|veal|meat|steak|ham|sausage/, "🥩"],
-        [/кревет|раки|лангуст|shrimp|prawn/, "🍤"],
-        [/кальмар|восьминіг|осьминог|squid|octopus/, "🦑"],
-        [/міді|миди|устриц|гребінц|гребеш|mussel|oyster|scallop/, "🦪"],
-        [/краб|crab/, "🦀"],
-        [/лосос|сьомг|семг|риб|рыб|тунец|тунц|форел|скумбр|оселед|сельд|хек|тріск|треск|дорадо|сібас|сибас|судак|філе риб|fish|salmon|tuna|cod|trout/, "🐟"],
-        [/масло вершк|вершков.*масл|сливочн.*масл|топлене масл|гхі|butter|ghee/, "🧈"],
-        [/сир|сыр|пармезан|моцарел|чеддер|фета|бринз|сулугуні|сулугуни|рікот|рикот|маскарпоне|крем-сир|філадельф|творог|cheese|parmesan|mozzarella|feta|ricotta|cottage/, "🧀"],
-        [/морозив|морожен|ice cream/, "🍨"],
-        [/молок|вершк|сливк|сметан|йогурт|кефір|кефир|ряжанк|простокваш|milk|cream|yogurt|kefir/, "🥛"],
-        [/олив|маслин|olive/, "🫒"],
-        [/олія|подсолнеч|соняшник|растительн|кукурудзян.*олі|кокосов.*олі|кунжутн.*олі|oil/, "🌻"],
+        [/куриц|курк|філе куряч|филе кури|chicken|грудк|стегн|бедр|крил|крыл/, "🍗"],
+        [/яловичин|говядин|свинин|м'яс|мяс|фарш|бекон|ковбас|колбас|шинка|ветчин|индейк|індич|beef|pork|meat|bacon/, "🥩"],
+        [/лосос|риб|рыб|тунец|тунц|кревет|кальмар|мид|міді|форел|скумбр|fish|salmon|shrimp|tuna/, "🐟"],
+        [/яйц|яєц|egg|жовт|желт|білок|белок/, "🥚"],
+        [/молок|вершк|сливк|сметан|йогурт|кефір|кефир|milk|cream|yogurt/, "🥛"],
+        [/сир|сыр|пармезан|моцарел|чеддер|фета|творог|cheese|parmesan|mozzarella/, "🧀"],
+        [/масло вершк|сливочн.*масл|butter/, "🧈"],
+        [/олія|масло олив|оливков|растительн|соняшник|подсолнеч|oil|olive/, "🫒"],
         [/часник|чеснок|garlic/, "🧄"],
-        [/цибул|лук|шалот|порей|onion|shallot|leek/, "🧅"],
+        [/цибул|лук|onion|шалот/, "🧅"],
         [/помідор|томат|черрі|черри|tomato/, "🍅"],
         [/картопл|картошк|potato/, "🥔"],
-        [/батат|sweet potato/, "🍠"],
         [/моркв|морков|carrot/, "🥕"],
-        [/болгар.*перец|перец.*болгар|солодк.*перец|сладк.*перец|паприка свіж|bell pepper/, "🫑"],
-        [/чилі|чили|перец.*чилі|гостр.*перец|остр.*перец|халапень|chili|jalapeno|cayenne/, "🌶️"],
-        [/огір|огур|кабачок|кабачк|цукіні|цуккини|cucumber|zucchini/, "🥒"],
-        [/баклажан|eggplant|aubergine/, "🍆"],
-        [/брокол|броккол|цвітн.*капуст|цветн.*капуст|broccoli|cauliflower/, "🥦"],
-        [/капуст|шпинат|рукол|айсберг|листя салат|листья салат|пекінськ|салатн|латук|щавель|cabbage|spinach|lettuce|arugula|kale/, "🥬"],
-        [/зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|м'ят|мят|розмарин|тим'ян|чебрец|herb|parsley|dill|basil|cilantro|mint/, "🌿"],
-        [/гриб|шампіньйон|шампиньон|печериц|глив|вешенк|білі гриб|лисичк|mushroom/, "🍄"],
-        [/кукурудз|кукуруз|corn/, "🌽"],
-        [/авокадо|avocado/, "🥑"],
-        [/квасол|фасол|нут|сочевиц|чечевиц|боб|bean|chickpea|lentil/, "🫘"],
-        [/горох|горош|стручков|pea|edamame/, "🫛"],
-        [/імбир|имбирь|ginger/, "🫚"],
-        [/буряк|свекл|редис|редьк|ріп|реп|beet|radish/, "🥗"],
-        [/лимон|лайм|цедр|lemon|lime/, "🍋"],
-        [/апельсин|мандарин|грейпфрут|orange|mandarin|tangerine/, "🍊"],
+        [/перец.*болгар|солодк.*перец|сладк.*перец|bell pepper|paprika/, "🫑"],
+        [/перец.*чилі|чили|гостр.*перец|остр.*перец|chili|jalapeno/, "🌶️"],
+        [/огір|огур|cucumber/, "🥒"],
+        [/капуст|брокол|броккол|цвітн.*капуст|цветн.*капуст|broccoli|cabbage/, "🥦"],
+        [/гриб|шампіньйон|шампиньон|глив|вешенк|білі гриб|mushroom/, "🍄"],
+        [/лимон|лайм|lemon|lime/, "🍋"],
+        [/апельсин|мандарин|orange/, "🍊"],
         [/яблук|яблок|apple/, "🍎"],
-        [/груш|pear/, "🍐"],
-        [/персик|абрикос|нектарин|слив|peach|apricot|plum/, "🍑"],
-        [/вишн|черешн|cherry/, "🍒"],
-        [/полуниц|клубник|малин|strawberr|raspberr/, "🍓"],
-        [/чорниц|черник|лохин|голубик|ожин|ежевик|смородин|журавлин|клюкв|blueberr|blackberr|cranberr/, "🫐"],
-        [/виноград|родзинк|изюм|grape|raisin/, "🍇"],
         [/банан|banana/, "🍌"],
-        [/ананас|pineapple/, "🍍"],
-        [/манго|mango/, "🥭"],
-        [/кокос|coconut/, "🥥"],
-        [/ківі|киви|kiwi/, "🥝"],
-        [/кавун|арбуз|watermelon/, "🍉"],
-        [/дин|melon/, "🍈"],
-        [/рис|гречк|вівсян|овсян|пластівц|хлопь|кіноа|киноа|булгур|кускус|пшон|манк|круп|rice|oat|quinoa|buckwheat|bulgur|couscous/, "🍚"],
-        [/паста|макарон|спагет|локшин|лапш|фетучін|пенне|тальятел|удон|рамен|pasta|spaghetti|noodle|macaroni/, "🍝"],
-        [/лаваш|піта|пита|тортиль|тако|корж|flatbread|pita|tortilla/, "🫓"],
-        [/круасан|листков.*тіст|слоен.*тест|croissant|puff pastry/, "🥐"],
-        [/млинц|блин|олад|pancake/, "🥞"],
-        [/хліб|хлеб|батон|багет|тост|булк|чіабат|bread|toast|baguette|bun/, "🍞"],
-        [/борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|сухар|тіст|тест|flour|starch|yeast|baking powder/, "🌾"],
-        [/мед|мёд|сироп|кленов|honey|syrup/, "🍯"],
-        [/цукор|сахар|пудр|ваніл|ванил|маршмел|sugar|vanilla/, "🍬"],
-        [/шоколад|какао|нутел|chocolate|cocoa/, "🍫"],
-        [/горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|кеш'ю|кешью|фісташ|пекан|кунжут|насін|семеч|льон|чіа|чиа|nut|almond|walnut|peanut|cashew|sesame|chia/, "🥜"],
-        [/соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|томатн.*паст|песто|соєв|соев|ворчестер|аджик|хрін|хрен|sauce|ketchup|mayo|mustard|vinegar|pesto|soy/, "🥫"],
-        [/сіль|соль|перець|перец|спец|приправ|паприк|карі|карри|куркум|коріандр|зіра|кумин|мускат|кориц|гвоздик|лавровий|орігано|орегано|прованськ|хмелі|salt|pepper|spice|paprika|curry|turmeric|cinnamon|oregano/, "🧂"],
-        [/бульйон|бульон|broth|stock/, "🥣"],
-        [/вод|water/, "💧"],
-        [/шампанськ|ігрист|игрист|просекко|champagne|prosecco|sparkling/, "🥂"],
-        [/горілк|водк|віскі|виски|текіл|текил|джин|бренді|бренди|вермут|апероль|лікер|ликер|самогон|бурбон|vodka|whiskey|whisky|tequila|gin|vermouth|bourbon|liqueur/, "🥃"],
-        [/вино|коньяк|ром|портвейн|мадера|херес|wine|rum|brandy/, "🍷"],
-        [/пиво|сидр|\bель\b|beer|cider|\bale\b/, "🍺"],
-        [/кава|кофе|еспресо|coffee|espresso/, "☕"],
-        [/чай|матча|tea|matcha/, "🍵"],
-        [/сік|сок|фреш|juice/, "🧃"]
+        [/полуниц|клубник|ягод|малин|чорниц|черник|вишн|strawberr|berr/, "🍓"],
+        [/авокадо|avocado/, "🥑"],
+        [/зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|шпинат|рукол|салат|herb|parsley|basil|spinach/, "🌿"],
+        [/рис|гречк|вівсян|овсян|круп|кіноа|киноа|rice|oat|quinoa|buckwheat/, "🍚"],
+        [/паста|макарон|спагет|локшин|лапш|pasta|spaghetti|noodle/, "🍝"],
+        [/хліб|хлеб|батон|багет|тост|лаваш|булк|bread|toast|baguette/, "🍞"],
+        [/борошн|мука|крохмал|крахмал|розпушувач|разрыхлител|дріждж|дрожж|flour|yeast/, "🌾"],
+        [/цукор|сахар|мед|мёд|сироп|sugar|honey|syrup/, "🍯"],
+        [/шоколад|какао|chocolate|cocoa/, "🍫"],
+        [/горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|насін|семеч|кунжут|nut|almond|walnut|sesame/, "🥜"],
+        [/соєв|соев|соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|sauce|soy|mustard|vinegar/, "🥫"],
+        [/сіль|соль|перець|перец|спец|паприк|карі|карри|орігано|орегано|тим'ян|тимьян|розмарин|salt|pepper|spice/, "🧂"],
+        [/вод|бульйон|бульон|water|broth|stock/, "💧"],
+        [/вино|wine/, "🍷"],
+        [/кава|кофе|coffee/, "☕"]
       ];
       for (const [pat, emo] of rules) {
         if (pat.test(low)) return `${emo} ${clean}`;
       }
-      const aiEm = String(aiEmoji || "").trim();
-      if (aiEm && /^[\\u{1F300}-\\u{1FAFF}\\u2600-\\u27BF]/u.test(aiEm)) return `${aiEm} ${clean}`;
-      return `🍽️ ${clean}`;
+      return `🥗 ${clean}`;
     }
 
     function formatStepHtmlJs(rawStep) {
@@ -7570,7 +5418,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         [/розігрій|разогрей|нагрій|нагрей|сковород|обсмаж|обжар|підсмаж|поджар|тушку|туш|fry|sear|saute|pan|skillet/, "🍳"],
         [/варіть|варит|відвар|отвар|закип|кип'ят|кипят|каструл|кастрюл|boil|simmer|pot/, "🍲"],
         [/духовк|запік|запек|випік|выпек|oven|bake|roast/, "♨️"],
-        [/аерогрил|аэрогрил|кошик|корзин|air\\s*fryer|basket|прех|прогр/, "🍟"],
+        [/аерогрил|аэрогрил|кошик|корзин|air\s*fryer|basket|прех|прогр/, "🍟"],
         [/подав|подай|прикрас|украс|виклад|вылож|посип|посып|охолод|охлад|serve|garnish|plate/, "🍽️"]
       ];
       let emo = "👨‍🍳";
@@ -7582,7 +5430,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       }
       const hasLeadEmo = /^[\\u{1F300}-\\u{1FAFF}\\u2600-\\u27BF]/u.test(clean);
       const prefix = hasLeadEmo ? "" : `${emo} `;
-      const m = clean.match(/^([^,:;.!?—–-]{3,42}?)([,:;.!?—–-]\\s*|\\s+)(.+)$/);
+      const m = clean.match(/^([^,:;.!?—–-]{3,42}?)([,:;.!?—–-]\s*|\s+)(.+)$/);
       if (m) {
         return `${prefix}<strong>${esc(m[1].trim())}</strong>${esc(m[2] + m[3])}`;
       }
@@ -7636,7 +5484,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const ings = rec.ingredients || [];
       const ingRowsHtml = ings.map(i => `
         <div class="ing-row-item">
-          <span>${renderIngHtmlJs(i.name, i.emoji || "")}</span>
+          <span>${esc(decorateIngJs(i.name))}</span>
           <span class="ing-amt-val">${esc(scaleAmountString(i.amount || "", ratio))}</span>
         </div>
       `).join("");
@@ -7647,23 +5495,14 @@ MINI_APP_HTML = """<!DOCTYPE html>
         ? rec.airfryer_steps
         : (rec.steps || []);
 
-      function cleanAirfryerTextJs(raw) {
-        return String(raw || "")
-          .replace(/<br\\s*\\/?>/gi, " ")
-          .replace(/<\\/?(b|strong|i|em|u|span|p|div)[^>]*>/gi, "")
-          .replace(/&lt;\\/?(b|strong|i|em|u|span|p|div)[^&]*&gt;/gi, "")
-          .replace(/\\s{2,}/g, " ")
-          .trim();
-      }
-
       const stepsHtml = activeSteps.map((st, idx) => {
         const cleanStep = cookingMode === "airfryer" ? cleanAirfryerTextJs(st) : st;
         return `
-          <div class="step-card-box">
-            <span class="step-num-badge">${idx + 1}</span>
-            <div>${formatStepHtmlJs(cleanStep)}</div>
-          </div>
-        `;
+        <div class="step-card-box">
+          <span class="step-num-badge">${idx + 1}</span>
+          <div>${formatStepHtmlJs(cleanStep)}</div>
+        </div>
+      `;
       }).join("");
 
       const srcLinkHtml = rec.source_url
@@ -7674,6 +5513,14 @@ MINI_APP_HTML = """<!DOCTYPE html>
         ? `<div class="recipe-pill" style="background:#fff8eb;border:1px solid #f3dfb9;color:#5c3d0c;margin-top:10px;"><strong>${esc(t("chefTipTitle"))}:</strong> ${esc(rec.chef_tip)}</div>`
         : "";
 
+      function cleanAirfryerTextJs(raw) {
+        return String(raw || "")
+          .replace(/<br\s*\/?>/gi, " ")
+          .replace(/<\/?(b|strong|i|em|u|span|p|div)[^>]*>/gi, "")
+          .replace(/&lt;\/?(b|strong|i|em|u|span|p|div)[^&]*&gt;/gi, "")
+          .replace(/\s{2,}/g, " ")
+          .trim();
+      }
       const airTipHtml = (cookingMode === "airfryer" && rec.airfryer_tip)
         ? `<div class="recipe-pill">🍟 ${esc(cleanAirfryerTextJs(rec.airfryer_tip))}</div>`
         : "";
@@ -8240,18 +6087,12 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const ctx = getAuthContext();
       const headers = { "Content-Type": "application/json" };
       if (ctx.initData) headers["X-Telegram-Init-Data"] = ctx.initData;
-      if (ctx.userToken) headers["X-User-Token"] = ctx.userToken;
-      if (ctx.uid) headers["X-Telegram-User-Id"] = String(ctx.uid);
-      if (ctx.gid) headers["X-Guest-Id"] = ctx.gid;
       if (ctx.urlHash) headers["X-Telegram-Hash"] = ctx.urlHash;
 
       let fullUrl = url;
       if (method === "GET") {
         const q = [];
         if (ctx.initData) q.push("initData=" + encodeURIComponent(ctx.initData));
-        if (ctx.userToken) q.push("t=" + encodeURIComponent(ctx.userToken));
-        if (ctx.uid) q.push("uid=" + encodeURIComponent(String(ctx.uid)));
-        if (ctx.gid) q.push("gid=" + encodeURIComponent(ctx.gid));
         if (q.length) fullUrl += (url.includes("?") ? "&" : "?") + q.join("&");
       }
 
@@ -8260,9 +6101,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
         opts.body = JSON.stringify({
           ...(payload || {}),
           initData: ctx.initData || undefined,
-          userToken: ctx.userToken || undefined,
-          uid: ctx.uid || undefined,
-          gid: ctx.gid || undefined,
           first_name: ctx.firstName || undefined,
           language_code: ctx.langCode || undefined,
           urlHash: ctx.urlHash || undefined
@@ -8275,29 +6113,9 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
     let refreshSeq = 0;
 
-    let authRetryCount = 0;
-
-    let _refreshPromise = null;
-    let _lastRefreshTs = 0;
-    async function refreshAccount(force = false) {
-      const now = Date.now();
-      if (_refreshPromise) return _refreshPromise;
-      if (!force && lastUser && (now - _lastRefreshTs) < 2500) return;
-      _refreshPromise = _refreshAccountImpl().finally(() => {
-        _lastRefreshTs = Date.now();
-        _refreshPromise = null;
-      });
-      return _refreshPromise;
-    }
-
-    async function _refreshAccountImpl() {
+    async function refreshAccount() {
       const reqSeq = ++refreshSeq;
       const reqCtx = getAuthContext();
-      if (!reqCtx.initData && !reqCtx.userToken && !reqCtx.uid && authRetryCount < 2) {
-        authRetryCount += 1;
-        setTimeout(refreshAccount, 180);
-        return;
-      }
       try {
         const data = await callApi("/api/user/profile", "GET", null);
         if (reqSeq !== refreshSeq) return;
@@ -8309,19 +6127,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
           return;
         }
         if (data && data.ok && data.user) {
-          authRetryCount = 0;
-          if (data.signed_token) {
-            _savePersistentAuth(Number(data.user.telegram_id || 0), String(data.signed_token), "");
-            try {
-              const curUrl = new URL(window.location.href);
-              if (curUrl.searchParams.has("t")) {
-                curUrl.searchParams.delete("t");
-                window.history.replaceState({}, "", curUrl.toString());
-              }
-            } catch (e) {}
-          } else if (data.user.telegram_id) {
-            _savePersistentAuth(Number(data.user.telegram_id), "", "");
-          }
           renderProfile(data.user, data.city_stores, data.recipes, data.collections, data.quota);
           const chosenRec = data.active_recipe || (data.recipes && data.recipes[0]) || null;
           if (chosenRec) {
@@ -8335,17 +6140,9 @@ MINI_APP_HTML = """<!DOCTYPE html>
           }
           if (data.airfryers) renderAirfryersList(data.airfryers);
         } else {
-          const errMsg = (data && data.error) || "Відкрийте Mini App через кнопку в чаті Telegram";
-          setTxt("status-text", errMsg);
-          setTxt("active-recipe-container", errMsg);
-          setTxt("collections-feed", errMsg);
-          setTxt("airfryers-feed", errMsg);
+          setTxt("status-text", (data && data.error) || "Error");
         }
-      } catch (e) {
-        const netErr = "Помилка з'єднання із сервером. Оновіть сторінку.";
-        setTxt("status-text", netErr);
-        setTxt("active-recipe-container", netErr);
-      }
+      } catch (e) {}
     }
 
     async function createCollectionInApp() {
@@ -8404,51 +6201,6 @@ MINI_APP_HTML = """<!DOCTYPE html>
       } catch (e) {}
     }
 
-    function uploadRecipePhotoInApp(inputEl) {
-      if (!inputEl || !inputEl.files || !inputEl.files[0]) return;
-      const file = inputEl.files[0];
-      const promptInp = document.getElementById("inp-recipe-prompt");
-      const statusEl = document.getElementById("recipe-gen-status");
-      const noteTxt = promptInp ? promptInp.value.trim() : "";
-      if (statusEl) {
-        statusEl.classList.remove("err-text");
-        statusEl.textContent = t("photoAnalyzingStatus");
-      }
-      const reader = new FileReader();
-      reader.onload = async function (ev) {
-        try {
-          const dataUrl = String((ev && ev.target && ev.target.result) || "");
-          const data = await callApi("/api/recipes/generate", "POST", {
-            prompt: noteTxt,
-            image_base64: dataUrl,
-            image_mime: file.type || "image/jpeg"
-          });
-          if (data && data.ok) {
-            if (promptInp) promptInp.value = "";
-            const remTxt = (data.quota && !data.quota.is_premium) ? ` (${data.quota.remaining}/${data.quota.limit})` : "";
-            if (statusEl) statusEl.textContent = t("generatedStatus") + remTxt;
-            if (data.active_recipe) {
-              cookingMode = "standard";
-              displayServings = Number(data.active_recipe.servings || 2);
-              renderSingleActiveRecipe(data.active_recipe);
-            }
-            refreshAccount();
-          } else if (statusEl) {
-            statusEl.classList.add("err-text");
-            statusEl.textContent = (data && data.error) || "Error";
-          }
-        } catch (err) {
-          if (statusEl) {
-            statusEl.classList.add("err-text");
-            statusEl.textContent = "Error";
-          }
-        } finally {
-          inputEl.value = "";
-        }
-      };
-      reader.readAsDataURL(file);
-    }
-
     async function toggleFavoriteInApp(recipeUid) {
       try {
         const data = await callApi("/api/recipes/favorite", "POST", { recipe_uid: recipeUid });
@@ -8482,6 +6234,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         }
       } catch (e) {}
     }
+
 
     const _stepTimersState = {};
     let _cookSessionTimer = { seconds: 0, remaining: 0, running: false, interval: null };
@@ -8520,7 +6273,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
 
     function _extractMinutesList(text) {
       const out = [];
-      const reTime = /(\\d+)(?:\\s*[–-]\\s*(\\d+))?\\s*(?:хв|мин|min)/gi;
+      const reTime = /(\d+)(?:\s*[–-]\s*(\d+))?\s*(?:хв|мин|min)/gi;
       let m;
       while ((m = reTime.exec(String(text || ""))) !== null) {
         const val = parseInt(m[2] || m[1], 10);
@@ -8668,21 +6421,20 @@ MINI_APP_HTML = """<!DOCTYPE html>
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         getAuthContext();
-        refreshAccount(false);
+        refreshAccount();
       }
     });
     window.addEventListener("focus", () => {
       getAuthContext();
-      refreshAccount(false);
+      refreshAccount();
     });
     window.addEventListener("pageshow", () => {
       getAuthContext();
-      refreshAccount(false);
+      refreshAccount();
     });
 
-    loadCustomEmojiPack();
-    refreshAccount(true);
-    setTimeout(() => { if (!lastUser) refreshAccount(true); }, 1400);
+    refreshAccount();
+    setTimeout(refreshAccount, 600);
   </script>
 </body>
 </html>
@@ -8713,7 +6465,7 @@ def serve_miniapp():
 def get_user_recipes_list(telegram_id: int) -> List[Dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM recipes WHERE telegram_id = ? ORDER BY id DESC LIMIT 500",
+            "SELECT * FROM recipes WHERE telegram_id = ? ORDER BY id DESC LIMIT 25",
             (telegram_id,),
         ).fetchall()
     result = []
@@ -8760,96 +6512,6 @@ def get_active_recipe_for_user(telegram_id: int) -> Optional[Dict[str, Any]]:
     return all_recs[0]
 
 
-_CUSTOM_EMOJI_PACK_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
-_CUSTOM_EMOJI_BYTES_CACHE: Dict[str, Tuple[bytes, str]] = {}
-_CUSTOM_EMOJI_LOCK = threading.Lock()
-
-
-def _emoji_to_hex_key(emo: str) -> str:
-    clean = str(emo or "").replace("\ufe0f", "").strip()
-    if not clean:
-        return ""
-    return "-".join(f"{ord(ch):x}" for ch in clean)
-
-
-def get_nutrition_emoji_pack_map(pack_name: str = "NutritionFood") -> Dict[str, str]:
-    now = time.time()
-    with _CUSTOM_EMOJI_LOCK:
-        cached_map = _CUSTOM_EMOJI_PACK_CACHE.get("map") or {}
-        if cached_map and (now - float(_CUSTOM_EMOJI_PACK_CACHE.get("ts") or 0.0)) < 86400:
-            return cached_map
-    try:
-        ss = bot.get_sticker_set(pack_name)
-        new_map: Dict[str, str] = {}
-        for st in (getattr(ss, "stickers", None) or []):
-            emo = (getattr(st, "emoji", None) or "").strip()
-            if not emo:
-                continue
-            hk = _emoji_to_hex_key(emo)
-            if not hk or hk in new_map:
-                continue
-            is_anim = bool(getattr(st, "is_animated", False))
-            is_vid = bool(getattr(st, "is_video", False))
-            fid = None
-            if not is_anim and not is_vid:
-                fid = getattr(st, "file_id", None)
-            else:
-                thumb = getattr(st, "thumbnail", None) or getattr(st, "thumb", None)
-                if thumb:
-                    fid = getattr(thumb, "file_id", None)
-            if fid:
-                new_map[hk] = str(fid)
-        with _CUSTOM_EMOJI_LOCK:
-            _CUSTOM_EMOJI_PACK_CACHE["ts"] = time.time()
-            _CUSTOM_EMOJI_PACK_CACHE["map"] = new_map
-        return new_map
-    except Exception as exc:
-        logger.warning("Failed to load sticker set %s: %s", pack_name, exc)
-        return _CUSTOM_EMOJI_PACK_CACHE.get("map") or {}
-
-
-@app.route("/api/emoji_pack", methods=["GET"])
-def api_emoji_pack():
-    pack_map = get_nutrition_emoji_pack_map("NutritionFood")
-    resp = jsonify({
-        "ok": True,
-        "pack": "NutritionFood",
-        "map": {hk: f"/api/emoji_icon/{hk}" for hk in pack_map},
-    })
-    resp.headers["Cache-Control"] = "public, max-age=3600"
-    return resp
-
-
-@app.route("/api/emoji_icon/<hex_key>", methods=["GET"])
-def api_emoji_icon(hex_key: str):
-    if not re.fullmatch(r"[0-9a-f\-]{1,40}", hex_key or ""):
-        return Response(status=404)
-    cached = _CUSTOM_EMOJI_BYTES_CACHE.get(hex_key)
-    if not cached:
-        pack_map = get_nutrition_emoji_pack_map("NutritionFood")
-        fid = pack_map.get(hex_key)
-        if not fid:
-            return Response(status=404)
-        try:
-            finfo = bot.get_file(fid)
-            raw_bytes = bot.download_file(finfo.file_path)
-            fpath = str(getattr(finfo, "file_path", "") or "").lower()
-            if fpath.endswith(".png"):
-                mime = "image/png"
-            elif fpath.endswith(".jpg") or fpath.endswith(".jpeg"):
-                mime = "image/jpeg"
-            else:
-                mime = "image/webp"
-            cached = (raw_bytes, mime)
-            if len(_CUSTOM_EMOJI_BYTES_CACHE) > 150:
-                _CUSTOM_EMOJI_BYTES_CACHE.clear()
-            _CUSTOM_EMOJI_BYTES_CACHE[hex_key] = cached
-        except Exception as exc:
-            logger.warning("Failed to download emoji icon %s: %s", hex_key, exc)
-            return Response(status=404)
-    return Response(cached[0], mimetype=cached[1], headers={"Cache-Control": "public, max-age=604800"})
-
-
 @app.route("/api/stores", methods=["GET"])
 def api_stores():
     user, err = extract_authed_user()
@@ -8875,10 +6537,6 @@ def api_generate_recipe():
     image_mime = str(body.get("image_mime") or "image/jpeg").strip()
     if not prompt and not image_b64:
         return jsonify({"ok": False, "error": "Enter a dish, URL, or attach an image"}), 400
-    if image_b64 and not user_has_premium(user):
-        feat = {"uk": "Рецепт по фото", "ru": "Рецепт по фото", "en": "Photo-to-Recipe"}.get(user["lang"], "Photo-to-Recipe")
-        clean_prem_err = re.sub(r"<[^>]+>", "", format_premium_required_msg(user["lang"], feat))
-        return jsonify({"ok": False, "error": clean_prem_err, "premium_required": True}), 403
 
     allowed, quota_info = consume_weekly_generation(user)
     if not allowed:
@@ -9152,8 +6810,6 @@ def api_user_profile():
     return jsonify({
         "ok": True,
         "user": _user_payload(user),
-        "signed_token": make_signed_user_token(user["telegram_id"]),
-        "personal_webapp_url": build_user_webapp_url(user["telegram_id"]),
         "quota": quota_obj,
         "city_stores": build_city_stores(user["city"], lang=user["lang"]),
         "active_recipe": get_active_recipe_for_user(user["telegram_id"]),
@@ -9214,6 +6870,7 @@ def api_premium_invoice():
         return jsonify({"ok": False, "error": f"Failed to send invoice: {exc}"}), 500
 
     return jsonify({"ok": True, "days": days, "stars": stars})
+
 
 
 @app.route("/api/feedback", methods=["POST"])
@@ -9282,74 +6939,6 @@ def healthcheck():
 # ==============================================================================
 # Запуск Flask + Telegram Polling
 # ==============================================================================
-
-def _init_url_recipe_cache_table() -> None:
-    with get_conn() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS url_recipe_cache (
-                cache_key TEXT PRIMARY KEY,
-                recipe_json TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            )
-            """
-        )
-        conn.commit()
-
-
-def _normalize_cache_url(url: str) -> str:
-    if not url:
-        return ""
-    u = url.strip()
-    try:
-        p = urlparse(u)
-        host = (p.netloc or "").lower()
-        # Для Instagram/TikTok/Facebook прибираємо трекінгові параметри типу hvrq, gwpx, igsh, fbclid
-        if any(sn in host for sn in ("instagram.com", "facebook.com", "tiktok.com")):
-            return f"{p.scheme.lower()}://{host}{p.path.rstrip('/')}"
-    except Exception:
-        pass
-    return u.split("#", 1)[0].rstrip("/")
-
-
-def get_cached_url_recipe(source_url: str, lang: str) -> Optional[Dict[str, Any]]:
-    norm_u = _normalize_cache_url(source_url)
-    if not norm_u:
-        return None
-    ckey = hashlib.sha256(f"{norm_u}|{lang}".encode("utf-8")).hexdigest()
-    now_ts = int(time.time())
-    try:
-        _init_url_recipe_cache_table()
-        with get_conn() as conn:
-            row = conn.execute(
-                "SELECT recipe_json, created_at FROM url_recipe_cache WHERE cache_key = ?",
-                (ckey,),
-            ).fetchone()
-            if row and (now_ts - int(row["created_at"] or 0)) < 14 * 86400:
-                data = json.loads(row["recipe_json"])
-                if isinstance(data, dict) and data.get("title"):
-                    return data
-    except Exception:
-        pass
-    return None
-
-
-def save_cached_url_recipe(source_url: str, lang: str, recipe: Dict[str, Any]) -> None:
-    norm_u = _normalize_cache_url(source_url)
-    if not norm_u or not recipe:
-        return
-    ckey = hashlib.sha256(f"{norm_u}|{lang}".encode("utf-8")).hexdigest()
-    try:
-        _init_url_recipe_cache_table()
-        with get_conn() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO url_recipe_cache (cache_key, recipe_json, created_at) VALUES (?, ?, ?)",
-                (ckey, json.dumps(recipe, ensure_ascii=False), int(time.time())),
-            )
-            conn.commit()
-    except Exception:
-        pass
-
 
 def _init_bot_timers_table() -> None:
     with get_conn() as conn:
@@ -9428,103 +7017,16 @@ def _bot_timers_loop() -> None:
         time.sleep(5)
 
 
-_WEBHOOK_SECRET = hashlib.sha256((BOT_TOKEN or "ijlab").encode("utf-8")).hexdigest()[:24]
-
-
-@app.route("/health", methods=["GET"])
-def api_health():
-    return jsonify({"ok": True}), 200
-
-
-_SEEN_UPDATE_LOCK = threading.Lock()
-_SEEN_UPDATE_IDS: Dict[int, float] = {}
-
-
-@app.route(f"/tg_webhook/{_WEBHOOK_SECRET}", methods=["POST"])
-def telegram_webhook_handler():
-    raw_json = request.get_data(as_text=True)
-    if not raw_json:
-        return "empty", 400
-    try:
-        upd = types.Update.de_json(raw_json)
-        if upd:
-            uid_upd = getattr(upd, "update_id", None)
-            if uid_upd is not None:
-                now_ts = time.monotonic()
-                with _SEEN_UPDATE_LOCK:
-                    if uid_upd in _SEEN_UPDATE_IDS:
-                        return "OK", 200
-                    if len(_SEEN_UPDATE_IDS) > 500:
-                        cutoff = now_ts - 300.0
-                        stale = [k for k, v in _SEEN_UPDATE_IDS.items() if v < cutoff]
-                        for k in stale[:250]:
-                            _SEEN_UPDATE_IDS.pop(k, None)
-                        if len(_SEEN_UPDATE_IDS) > 500:
-                            _SEEN_UPDATE_IDS.clear()
-                    _SEEN_UPDATE_IDS[uid_upd] = now_ts
-            threading.Thread(target=bot.process_new_updates, args=([upd],), daemon=True).start()
-    except Exception as wh_exc:
-        print(f"[WEBHOOK_ERR] {wh_exc}")
-    return "OK", 200
-
-
 def run_bot_polling() -> None:
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
         print("WARNING: BOT_TOKEN is not set. Telegram polling skipped.")
         return
-    def _bg_setup() -> None:
-        try:
-            bot.set_chat_menu_button(
-                menu_button=types.MenuButtonWebApp(
-                    type="web_app",
-                    text="📱 ЇжLab",
-                    web_app=types.WebAppInfo(url=WEBAPP_FULL_URL),
-                )
-            )
-            bot.set_my_commands([
-                types.BotCommand("start", "Запустити бота"),
-                types.BotCommand("menu", "Показати кнопки меню"),
-                types.BotCommand("favorites", "Улюблені рецепти"),
-                types.BotCommand("collections", "Колекції"),
-                types.BotCommand("premium", "ЇжLab Преміум"),
-                types.BotCommand("timer", "Таймер готування"),
-                types.BotCommand("help", "Допомога"),
-            ])
-        except Exception as setup_exc:
-            print(f"[POLL_SETUP_WARN] {setup_exc}")
-        try:
-            get_nutrition_emoji_pack_map("NutritionFood")
-        except Exception:
-            pass
-
-    threading.Thread(target=_bg_setup, daemon=True).start()
-
-    if WEBAPP_BASE_URL.startswith("https://"):
-        time.sleep(1.5)
-        wh_url = f"{WEBAPP_BASE_URL}/tg_webhook/{_WEBHOOK_SECRET}"
-        try:
-            bot.set_webhook(
-                url=wh_url,
-                drop_pending_updates=False,
-                allowed_updates=["message", "callback_query", "pre_checkout_query"],
-            )
-            print(f"[WEBHOOK] Active at {WEBAPP_BASE_URL}/tg_webhook/***")
-            return
-        except Exception as wh_set_exc:
-            print(f"[WEBHOOK_SETUP_WARN] {wh_set_exc} — falling back to polling")
-
-    time.sleep(1.0)
     try:
-        bot.remove_webhook(drop_pending_updates=False)
+        bot.remove_webhook()
     except Exception:
         pass
-    while True:
-        try:
-            print("Starting Telegram Bot polling...")
-            bot.infinity_polling(timeout=10, long_polling_timeout=10, skip_pending=False)
-        except Exception as poll_exc:
-            print(f"[POLL_ERR] {poll_exc} — restarting in 2s...")
-            time.sleep(2.0)
+    print("Starting Telegram Bot polling...")
+    bot.infinity_polling(timeout=20, long_polling_timeout=20, skip_pending=True)
 
 
 init_db()
@@ -9535,9 +7037,4 @@ if __name__ == "__main__":
     t = threading.Thread(target=run_bot_polling, daemon=True)
     t.start()
     port = int(os.getenv("PORT", "8080"))
-    try:
-        from waitress import serve as _waitress_serve  # type: ignore
-        print(f"Serving Flask via Waitress WSGI on 0.0.0.0:{port}")
-        _waitress_serve(app, host="0.0.0.0", port=port, threads=16)
-    except ImportError:
-        app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
+    app.run(host="0.0.0.0", port=port)

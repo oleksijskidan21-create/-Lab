@@ -8215,6 +8215,32 @@ MINI_APP_HTML = """<!DOCTYPE html>
       return out.slice(0, 3);
     }
 
+    function _syncServerTimerStart(timerKey, seconds, label) {
+      try {
+        callApi("/api/timer/start", "POST", {
+          timer_key: String(timerKey || "cook_session"),
+          seconds: Math.max(5, Math.round(Number(seconds || 0))),
+          label: String(label || "").slice(0, 120)
+        }).then((res) => {
+          if (res && res.ok) {
+            const box = document.getElementById("ijlab-timer-tg-hint");
+            if (box) {
+              box.textContent = currentLang === "en" ? "🔔 Notification will arrive in Telegram" : "🔔 Сповіщення прийде в Telegram";
+              box.style.display = "block";
+            }
+          }
+        }).catch(() => {});
+      } catch (e) {}
+    }
+
+    function _syncServerTimerCancel(timerKey) {
+      try {
+        callApi("/api/timer/cancel", "POST", {
+          timer_key: String(timerKey || "")
+        }).catch(() => {});
+      } catch (e) {}
+    }
+
     function toggleStepTimer(key, minutes) {
       if (!_stepTimersState[key]) {
         _stepTimersState[key] = { total: minutes * 60, remaining: minutes * 60, running: false, interval: null };
@@ -8224,11 +8250,14 @@ MINI_APP_HTML = """<!DOCTYPE html>
         clearInterval(st.interval);
         st.interval = null;
         st.running = false;
+        _syncServerTimerCancel(key);
         updateWowTimerDom();
         return;
       }
       if (st.remaining <= 0) st.remaining = st.total;
       st.running = true;
+      const lbl = activeRecipe && activeRecipe.title ? activeRecipe.title : "";
+      _syncServerTimerStart(key, st.remaining, lbl);
       st.interval = setInterval(() => {
         st.remaining -= 1;
         if (st.remaining <= 0) {
@@ -8247,12 +8276,14 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const st = _stepTimersState[key];
       if (st && st.interval) clearInterval(st.interval);
       _stepTimersState[key] = { total: minutes * 60, remaining: minutes * 60, running: false, interval: null };
+      _syncServerTimerCancel(key);
       updateWowTimerDom();
     }
 
     function setCookSessionMinutes(mins) {
       if (_cookSessionTimer.interval) clearInterval(_cookSessionTimer.interval);
       _cookSessionTimer = { seconds: mins * 60, remaining: mins * 60, running: false, interval: null };
+      _syncServerTimerCancel("cook_session");
       updateWowTimerDom();
     }
 
@@ -8266,11 +8297,14 @@ MINI_APP_HTML = """<!DOCTYPE html>
         clearInterval(_cookSessionTimer.interval);
         _cookSessionTimer.interval = null;
         _cookSessionTimer.running = false;
+        _syncServerTimerCancel("cook_session");
         updateWowTimerDom();
         return;
       }
       if (_cookSessionTimer.remaining <= 0) _cookSessionTimer.remaining = _cookSessionTimer.seconds;
       _cookSessionTimer.running = true;
+      const lbl = activeRecipe && activeRecipe.title ? activeRecipe.title : "";
+      _syncServerTimerStart("cook_session", _cookSessionTimer.remaining, lbl);
       _cookSessionTimer.interval = setInterval(() => {
         _cookSessionTimer.remaining -= 1;
         if (_cookSessionTimer.remaining <= 0) {
@@ -8289,6 +8323,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       if (_cookSessionTimer.interval) clearInterval(_cookSessionTimer.interval);
       const sec = _cookSessionTimer.seconds || (10 * 60);
       _cookSessionTimer = { seconds: sec, remaining: sec, running: false, interval: null };
+      _syncServerTimerCancel("cook_session");
       updateWowTimerDom();
     }
 
@@ -8302,7 +8337,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         const tLbl = currentLang === "en" ? "Timer" : "Таймер";
         sessionBox.innerHTML = `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 12px;margin-bottom:10px;border-radius:12px;border:1px solid #e6dac8;background:#fffdf9;">
-            <div><strong>⏱ ${esc(tLbl)}:</strong> <span style="font-weight:800;font-size:15px;">${_fmtMmSs(curSec)}</span></div>
+            <div><strong>⏱ ${esc(tLbl)}:</strong> <span style="font-weight:800;font-size:15px;">${_fmtMmSs(curSec)}</span><div id="ijlab-timer-tg-hint" style="display:none;font-size:11px;color:#2e7d32;margin-top:2px;"></div></div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
               <button type="button" class="action" style="padding:6px 10px;font-size:12px;" onclick="setCookSessionMinutes(3)">3 ${currentLang === "en" ? "m" : "хв"}</button>
               <button type="button" class="action" style="padding:6px 10px;font-size:12px;" onclick="setCookSessionMinutes(10)">10 ${currentLang === "en" ? "m" : "хв"}</button>
@@ -9046,10 +9081,17 @@ def _init_bot_timers_table() -> None:
                 minutes INTEGER NOT NULL,
                 lang TEXT DEFAULT 'uk',
                 end_ts INTEGER NOT NULL,
-                notified INTEGER DEFAULT 0
+                notified INTEGER DEFAULT 0,
+                label TEXT DEFAULT '',
+                timer_key TEXT DEFAULT ''
             )
             """
         )
+        cols = _get_table_columns(conn, "bot_timers")
+        if "label" not in cols:
+            conn.execute("ALTER TABLE bot_timers ADD COLUMN label TEXT DEFAULT ''")
+        if "timer_key" not in cols:
+            conn.execute("ALTER TABLE bot_timers ADD COLUMN timer_key TEXT DEFAULT ''")
         conn.commit()
 
 
@@ -9082,6 +9124,70 @@ def handle_af_timer_callback(call: types.CallbackQuery) -> None:
     bot.send_message(call.message.chat.id, started_msg)
 
 
+@app.route("/api/timer/start", methods=["POST"])
+def api_timer_start():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    try:
+        raw_sec = int(body.get("seconds") or 0)
+    except Exception:
+        raw_sec = 0
+    if raw_sec <= 0:
+        try:
+            raw_sec = int(body.get("minutes") or 0) * 60
+        except Exception:
+            raw_sec = 0
+    if raw_sec <= 0:
+        return jsonify({"ok": False, "error": "Invalid duration"}), 400
+    secs = max(5, min(240 * 60, raw_sec))
+    mins = max(1, (secs + 59) // 60)
+    timer_key = str(body.get("timer_key") or "cook_session").strip()[:80]
+    label = str(body.get("label") or "").strip()[:120]
+    chat_id = int(user["telegram_id"])
+    lang = normalize_lang(user.get("lang"))
+    end_ts = int(time.time()) + secs
+    _init_bot_timers_table()
+    with get_conn() as conn:
+        if timer_key:
+            conn.execute(
+                "UPDATE bot_timers SET notified = 1 WHERE chat_id = ? AND timer_key = ? AND notified = 0",
+                (chat_id, timer_key),
+            )
+        cur = conn.execute(
+            "INSERT INTO bot_timers (chat_id, minutes, lang, end_ts, notified, label, timer_key) VALUES (?, ?, ?, ?, 0, ?, ?)",
+            (chat_id, mins, lang, end_ts, label, timer_key),
+        )
+        timer_id = cur.lastrowid
+        conn.commit()
+    return jsonify({"ok": True, "timer_id": timer_id, "end_ts": end_ts, "minutes": mins})
+
+
+@app.route("/api/timer/cancel", methods=["POST"])
+def api_timer_cancel():
+    user, err = extract_authed_user()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    timer_key = str(body.get("timer_key") or "").strip()[:80]
+    chat_id = int(user["telegram_id"])
+    _init_bot_timers_table()
+    with get_conn() as conn:
+        if timer_key:
+            conn.execute(
+                "UPDATE bot_timers SET notified = 1 WHERE chat_id = ? AND timer_key = ? AND notified = 0",
+                (chat_id, timer_key),
+            )
+        else:
+            conn.execute(
+                "UPDATE bot_timers SET notified = 1 WHERE chat_id = ? AND notified = 0",
+                (chat_id,),
+            )
+        conn.commit()
+    return jsonify({"ok": True})
+
+
 def _bot_timers_loop() -> None:
     _init_bot_timers_table()
     while True:
@@ -9089,15 +9195,17 @@ def _bot_timers_loop() -> None:
             now_ts = int(time.time())
             with get_conn() as conn:
                 due = conn.execute(
-                    "SELECT id, chat_id, minutes, lang FROM bot_timers WHERE notified = 0 AND end_ts <= ?",
+                    "SELECT id, chat_id, minutes, lang, label FROM bot_timers WHERE notified = 0 AND end_ts <= ?",
                     (now_ts,),
                 ).fetchall()
                 for row in due:
                     r_lang = normalize_lang(row["lang"])
                     r_mins = int(row["minutes"] or 1)
+                    r_label = str(row["label"] or "").strip()
+                    lbl_part = f" — <i>{html_lib.escape(r_label)}</i>" if r_label else ""
                     done_txt = {
-                        "en": f"⏰ <b>Time's up!</b> Your <b>{r_mins} min</b> timer has finished.",
-                        "uk": f"⏰ <b>Час вийшов!</b> Таймер на <b>{r_mins} хв</b> завершився.",
+                        "en": f"⏰ <b>Time's up!</b> Your <b>{r_mins} min</b> timer{lbl_part} has finished.",
+                        "uk": f"⏰ <b>Час вийшов!</b> Таймер на <b>{r_mins} хв</b>{lbl_part} завершився.",
                     }[r_lang]
                     try:
                         bot.send_message(row["chat_id"], done_txt)
@@ -9107,7 +9215,7 @@ def _bot_timers_loop() -> None:
                 conn.commit()
         except Exception:
             pass
-        time.sleep(5)
+        time.sleep(2)
 
 
 _WEBHOOK_SECRET = hashlib.sha256((BOT_TOKEN or "ijlab").encode("utf-8")).hexdigest()[:24]

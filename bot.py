@@ -4055,6 +4055,7 @@ def handle_menu_command(message: types.Message) -> None:
     lang = user["lang"]
     txt = _pick_lang({
         "en": "📋 Main menu restored below:",
+        "pl": "📋 Menu główne poniżej:",
         "uk": "📋 Головне меню повернуто нижче:",
     }, lang)
     bot.send_message(message.chat.id, txt, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
@@ -4311,6 +4312,7 @@ def build_collections_keyboard(telegram_id: int, lang: str) -> types.InlineKeybo
         )
     create_lbl = _pick_lang({
         "en": "➕ Create new collection",
+        "pl": "➕ Utwórz nową kolekcję",
         "uk": "➕ Створити нову колекцію",
     }, lang)
     kb.row(types.InlineKeyboardButton(create_lbl, callback_data="col_create"))
@@ -4330,6 +4332,7 @@ def handle_collections_menu(message: types.Message) -> None:
     unit_lbl = {"en": "rec.", "pl": "przep.", "uk": "рец."}[lang]
     header_lbl = _pick_lang({
         "en": "📁 <b>Your recipe collections:</b>\nTap a collection to view its recipes or create a new folder:",
+        "pl": "📁 <b>Twoje kolekcje przepisów:</b>\nKliknij kolekcję, aby otworzyć przepisy lub utwórz nową:",
         "uk": "📁 <b>Ваші колекції рецептів:</b>\nНатисніть на колекцію, щоб відкрити рецепти, або створіть нову:",
     }, lang)
     lines = "\n".join(f"• <b>{c['name']}</b> — {c['count']} {unit_lbl}" for c in cols)
@@ -4351,6 +4354,7 @@ def build_airfryers_view(telegram_id: int, lang: str) -> Tuple[str, types.Inline
     else:
         header = _pick_lang({
             "en": "🍟 <b>Your air fryers</b> (✅ — active for recipe adaptation):",
+        "pl": "🍟 <b>Twoje frytkownice</b> (✅ — aktywna do dopasowania przepisów):",
             "uk": "🍟 <b>Ваші аерогрилі</b> (✅ — активний для адаптації рецептів):",
         }, lang)
         lines = []
@@ -4371,6 +4375,7 @@ def build_airfryers_view(telegram_id: int, lang: str) -> Tuple[str, types.Inline
 
     add_lbl = _pick_lang({
         "en": "➕ Add / Set air fryer",
+        "pl": "➕ Dodaj frytkownicę",
         "uk": "➕ Додати аерогриль",
     }, lang)
     kb.row(types.InlineKeyboardButton(add_lbl, callback_data="af_add"))
@@ -4391,7 +4396,7 @@ def handle_airfryers_menu(message: types.Message) -> None:
 
 @bot.message_handler(func=lambda m: m.text in (
     "👤 Профіль / Ім'я / Місто", "👤 Профіль / Місто",
-    "👤 Profile / Name / City", "👤 Профиль / Имя / Город"
+    "👤 Profile / Name / City", "👤 Profil / Imię / Miasto", "👤 Профиль / Имя / Город"
 ))
 def handle_profile_menu(message: types.Message) -> None:
     user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
@@ -4420,14 +4425,15 @@ def handle_premium_menu(message: types.Message) -> None:
 ))
 def handle_language_menu(message: types.Message) -> None:
     user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
-    prompt = {
+    prompt = _pick_lang({
         "en": f"Current language: <b>{LANG_LABELS[user['lang']]}</b>. Choose a language (syncs with Mini App):",
+        "pl": f"Aktualny język: <b>{LANG_LABELS[user['lang']]}</b>. Wybierz język (synchronizuje się z Mini App):",
         "uk": f"Поточна мова: <b>{LANG_LABELS[user['lang']]}</b>. Оберіть мову (синхронізується з Mini App):",
-    }[user["lang"]]
+    }, user["lang"])
     bot.send_message(message.chat.id, prompt, reply_markup=language_keyboard())
 
 
-@bot.message_handler(func=lambda m: m.text in ("ℹ️ Допомога", "ℹ️ Help", "ℹ️ Помощь"))
+@bot.message_handler(func=lambda m: m.text in ("ℹ️ Допомога", "ℹ️ Help", "ℹ️ Pomoc", "ℹ️ Помощь"))
 def handle_help_menu(message: types.Message) -> None:
     user = get_or_create_user(message.from_user.id, message.from_user.first_name or "", message.from_user.language_code, getattr(message.from_user, "username", "") or "")
     lang = user["lang"]
@@ -4655,6 +4661,7 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
         unit_lbl = {"en": "rec.", "pl": "przep.", "uk": "рец."}[lang]
         header_lbl = _pick_lang({
             "en": "📁 <b>Your recipe collections:</b>\nTap a collection to view its recipes or create a new folder:",
+        "pl": "📁 <b>Twoje kolekcje przepisów:</b>\nKliknij kolekcję, aby otworzyć przepisy lub utwórz nową:",
             "uk": "📁 <b>Ваші колекції рецептів:</b>\nНатисніть на колекцію, щоб відкрити рецепти, або створіть нову:",
         }, lang)
         lines = "\n".join(f"• <b>{c['name']}</b> — {c['count']} {unit_lbl}" for c in cols)
@@ -4780,6 +4787,7 @@ def handle_collection_callbacks(call: types.CallbackQuery) -> None:
         )
         new_btn = _pick_lang({
             "en": "➕ Create new collection",
+        "pl": "➕ Utwórz nową kolekcję",
             "uk": "➕ Створити нову колекцію",
         }, lang)
         kb.row(types.InlineKeyboardButton(new_btn, callback_data="col_create"))
@@ -5293,6 +5301,7 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
     fact = get_random_culinary_fact(lang, scope_key=f"u_{user['telegram_id']}")
     fact_block = _pick_lang({
         "en": f"\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
+        "pl": f"\n\n💡 <b>Czy wiesz, że?</b>\n<i>{fact}</i>",
         "uk": f"\n\n💡 <b>Чи знали ви?</b>\n<i>{fact}</i>",
     }, lang)
     stage_texts = {
@@ -6369,9 +6378,9 @@ MINI_APP_HTML = """<!DOCTYPE html>
   </div>
   <div class="top-bar">
     <div class="brand brand-logo-wrap">
-      <div id="ijlab-logo-badge">
+      <div id="ijlab-logo-badge" style="background:#000;padding:0;overflow:visible;">
         <span id="ijlab-logo-deco" aria-hidden="true"></span>
-        <span>🥙</span>
+        <img src="data:image/jpeg;base64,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" alt="ЇжLab" style="width:100%;height:100%;border-radius:50%;object-fit:cover;display:block;" />
       </div>
       <div class="brand-text-col">
         <span>ЇжLab</span>

@@ -2991,6 +2991,30 @@ CULINARY_FACTS = {
         "Rolling a lemon firmly on the counter before juicing helps release more juice.",
         "Softened butter for baking should yield gently to a finger press without looking melted or greasy.",
     ],
+    "pl": [
+        "Sól w wodzie do makaronu podnosi temperaturę wrzenia tylko o ułamek stopnia — dodaje się ją przede wszystkim dla smaku samego makaronu i sosu.",
+        "Skrobia z wody po gotowaniu makaronu działa jak naturalny emulgator i sprawia, że sos staje się jedwabisty oraz idealnie otula każdy kawałek.",
+        "Przed smażeniem mięso lub rybę warto osuszyć ręcznikiem papierowym: nadmiar wilgoci chłodzi patelnię i utrudnia uzyskanie chrupiącej skórki.",
+        "W frytkownicy beztłuszczowej gorące powietrze krąży znacznie szybciej niż w tradycyjnym piekarniku, dlatego temperaturę zwykle obniża się o 10–15 °C.",
+        "Całe przyprawy (kmin rzymski, kolendra, pieprz) uwalniają znacznie intensywniejszy aromat, jeśli podpraży się je przez 20–30 sekund na suchej patelni.",
+        "Kwas (sok z cytryny, jogurt, ocet lub pomidory) w marynacie zmiękcza włókna mięsa i pogłębia smak potrawy.",
+        "Zimne masło wmieszane do gorącego sosu pod koniec gotowania nadaje mu restauracyjny połysk i aksamitną konsystencję.",
+        "Twarde zioła (rozmaryn, tymianek) dodaje się na początku gotowania, a delikatne (bazylię, kolendrę, pietruszkę, koperek) — tuż przed podaniem.",
+        "Miód nie psuje się łatwo: przechowywany w szczelnie zamkniętym słoiku pozostaje świeży przez bardzo długi czas.",
+        "Ostrygi były kiedyś codziennym jedzeniem ubogich — w XIX wieku w Europie i Ameryce były tanie, a dopiero przełowienie uczyniło z nich luksus.",
+        "Pierwszy keczup wcale nie był pomidorowy: w Azji podobny sos robiono z ryb i przypraw, a później pojawiły się też wersje grzybowe.",
+        "Czekoladę początkowo pito, a nie jedzono — w dawnych kulturach kakao przygotowywano jako gorzkawy napój z przyprawami.",
+        "Z botanicznego punktu widzenia pistacje to nie orzechy, lecz nasiona ukryte wewnątrz pestki owocu.",
+        "Orzeszki ziemne z botanicznego punktu widzenia należą do roślin strączkowych, a nie do orzechów.",
+        "Z botanicznego punktu widzenia banany i pomidory są jagodami, natomiast truskawka — nie.",
+        "Karmelizacja zaczyna się zwykle w temperaturze 160–170 °C, gdy cukry rozkładają się, tworząc orzechowe i karmelowe nuty aromatyczne.",
+        "Schłodzone ciasto kruche lub francuskie zapobiega przedwczesnemu roztopieniu masła, dzięki czemu wypiek jest bardziej kruchy i listkujący.",
+        "Kawa chłonie zapachy jak gąbka, dlatego najlepiej przechowywać ją w szczelnym pojemniku z dala od intensywnych przypraw i cebuli.",
+        "Szczypta soli w kakao lub gorącej czekoladzie podkreśla słodycz i głębię smaku, nie czyniąc napoju słonym.",
+        "Pomidory lepiej przechowywać w temperaturze pokojowej niż w lodówce — niska temperatura osłabia ich aromat i psuje konsystencję.",
+        "Cytryna odda więcej soku, jeśli przed wyciśnięciem poturlasz ją po blacie, lekko dociskając dłonią.",
+        "Masło w temperaturze pokojowej do wypieków powinno być miękkie, ale nie roztopione — wtedy dobrze napowietrzy się podczas ucierania.",
+    ],
 }
 
 CULINARY_MYTHS = {
@@ -3013,6 +3037,16 @@ CULINARY_MYTHS = {
         "<b>Myth:</b> Garlic loses all benefits when cooked. <b>Fact:</b> Gentle cooking mellows and sweetens it while retaining beneficial compounds.",
         "<b>Myth:</b> Wooden cutting boards are inherently less hygienic than plastic ones. <b>Fact:</b> Knife grooves form on both over time, so thorough cleaning and replacing worn boards matter most.",
         "<b>Myth:</b> Meat should be sliced immediately after cooking. <b>Fact:</b> Resting meat briefly helps moisture redistribute so less juice runs out onto the board.",
+    ],
+    "pl": [
+        "<b>Mit:</b> Olej w wodzie zapobiega sklejaniu się makaronu. <b>Fakt:</b> Olej pływa po powierzchni i prawie nie dotyka makaronu podczas gotowania, a po odcedzeniu tworzy film, przez który sos gorzej się trzyma. Lepiej użyć dużego garnka, więcej wody i zamieszać na początku.",
+        "<b>Mit:</b> Podczas gotowania alkohol całkowicie odparowuje. <b>Fakt:</b> Nawet po długim duszeniu lub pieczeniu w potrawie pozostaje część alkoholu.",
+        "<b>Mit:</b> Obsmażanie mięsa «zamyka» soki w środku. <b>Fakt:</b> Zrumieniona skórka powstaje dzięki reakcji Maillarda i dodaje smaku oraz aromatu, ale nie działa jak szczelna blokada dla wilgoci.",
+        "<b>Mit:</b> Ugotowany makaron zawsze trzeba przepłukiwać zimną wodą. <b>Fakt:</b> Płukanie zmywa skrobię, która pomaga sosowi połączyć się z makaronem — warto to robić tylko do sałatek na zimno.",
+        "<b>Mit:</b> Brązowe jajka są zawsze zdrowsze od białych. <b>Fakt:</b> Kolor skorupki zależy od rasy kury, a wartość odżywcza przede wszystkim od jej diety.",
+        "<b>Mit:</b> Czosnek traci wszystkie właściwości podczas obróbki cieplnej. <b>Fakt:</b> Krótkie podgrzanie łagodzi jego smak i nadaje słodyczy, zachowując część cennych związków.",
+        "<b>Mit:</b> Drewniana deska jest zawsze mniej higieniczna niż plastikowa. <b>Fakt:</b> Na obu z czasem pojawiają się nacięcia od noża, więc najważniejsze jest dokładne mycie i wymiana zużytej deski.",
+        "<b>Mit:</b> Mięso po smażeniu lub pieczeniu należy kroić od razu. <b>Fakt:</b> Kilka minut odpoczynku pozwala sokom równomiernie się rozprowadzić i mniej z nich wypływa na deskę.",
     ],
 }
 
@@ -3455,7 +3489,7 @@ def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
     )
     chef_tip = str(recipe.get("chef_tip") or "").strip()
     chef_en = f"\n\n👨‍🍳 <b>Chef's Tip:</b> <i>{html_lib.escape(chef_tip)}</i>" if chef_tip else ""
-    chef_ru = f"\n\n👨‍🍳 <b>Совет от шефа:</b> <i>{html_lib.escape(chef_tip)}</i>" if chef_tip else ""
+    chef_pl = f"\n\n👨‍🍳 <b>Wskazówka szefa:</b> <i>{html_lib.escape(chef_tip)}</i>" if chef_tip else ""
     chef_uk = f"\n\n👨‍🍳 <b>Порада від шефа:</b> <i>{html_lib.escape(chef_tip)}</i>" if chef_tip else ""
 
     if lang == "en":
@@ -3467,6 +3501,16 @@ def format_recipe_message_html(recipe: Dict[str, Any], lang: str) -> str:
             f"(🥩 P: {nps.get('p', 20)} g, 🧈 F: {nps.get('f', 10)} g, 🌾 C: {nps.get('c', 25)} g)\n"
             f"⚖️ <b>Nutrition per 100 g:</b> {n100.get('kcal', 120)} kcal "
             f"(🥩 P: {n100.get('p', 8)} g, 🧈 F: {n100.get('f', 4)} g, 🌾 C: {n100.get('c', 10)} g)"
+        )
+    if lang == "pl":
+        return (
+            f"🍳 <b>{title}</b> ({servings} porcj.)\n\n"
+            f"<b>Składniki:</b>\n{ing_lines}\n\n"
+            f"<b>Przygotowanie:</b>\n{step_lines}{chef_pl}\n\n"
+            f"🔥 <b>Makro na porcję:</b> {nps.get('kcal', 300)} kcal (~{nps.get('weight_g', 250)} g) "
+            f"(🥩 B: {nps.get('p', 20)} g, 🧈 T: {nps.get('f', 10)} g, 🌾 W: {nps.get('c', 25)} g)\n"
+            f"⚖️ <b>Makro na 100 g:</b> {n100.get('kcal', 120)} kcal "
+            f"(🥩 B: {n100.get('p', 8)} g, 🧈 T: {n100.get('f', 4)} g, 🌾 W: {n100.get('c', 10)} g)"
         )
     return (
         f"🍳 <b>{title}</b> ({servings} порц.)\n\n"
@@ -3488,6 +3532,11 @@ def format_generation_error(err: Exception, lang: str) -> str:
                 "Facebook/Instagram blocked automated reading of the caption.\n\n"
                 "📸 Send a <b>screenshot or photo</b> of the recipe, or paste the dish name / ingredients in chat — and I'll generate the full recipe & macros right away!"
             ),
+            "pl": (
+                "🔒 <b>Ten post/wideo jest prywatny lub wymaga logowania.</b>\n"
+                "Sieć społecznościowa zablokowała automatyczny odczyt opisu bez logowania.\n\n"
+                "📸 Wyślij <b>zrzut ekranu lub zdjęcie</b> przepisu albo wklej tutaj tekst/nazwę dania — a od razu przygotuję przepis i makro!"
+            ),
             "uk": (
                 "🔒 <b>Публікація закрита або потребує входу в акаунт.</b>\n"
                 "Соцмережа обмежила автоматичне читання опису без авторизації.\n\n"
@@ -3497,10 +3546,12 @@ def format_generation_error(err: Exception, lang: str) -> str:
     if "MISSING_GEMINI_API_KEY" in msg:
         return _pick_lang({
             "en": "⚠️ Neither <b>GEMINI_API_KEY</b> nor <b>GROQ_API_KEY</b> is set in Railway Variables. Add at least one key in Railway → Variables and redeploy.",
+            "pl": "⚠️ Nie ustawiono klucza <b>GEMINI_API_KEY</b> ani <b>GROQ_API_KEY</b> w zmiennych Railway. Dodaj co najmniej jeden klucz w Railway → Variables.",
             "uk": "⚠️ Не задано ключ <b>GEMINI_API_KEY</b> або <b>GROQ_API_KEY</b> у змінних Railway. Додайте хоча б один ключ у Railway → Variables.",
         }, lang)
     return _pick_lang({
         "en": f"⚠️ Could not generate the recipe right now ({msg[:140]}). Please try again.",
+        "pl": f"⚠️ Nie udało się wygenerować przepisu ({msg[:140]}). Spróbuj ponownie.",
         "uk": f"⚠️ Не вдалося згенерувати рецепт ({msg[:140]}). Спробуйте ще раз.",
     }, lang)
 
@@ -3540,6 +3591,18 @@ def recipe_actions_keyboard(
         kb.row(types.InlineKeyboardButton(f"🍟 Adapt for air fryer{prem_lock}", callback_data=f"air_{recipe_uid}"))
         if clean_url:
             kb.row(types.InlineKeyboardButton("🔗 Open source", url=clean_url))
+    elif lang == "pl":
+        fav_lbl = "💔 Usuń z ulubionych" if is_favorite else "⭐ Do ulubionych"
+        kb.row(
+            types.InlineKeyboardButton(fav_lbl, callback_data=f"fav_{recipe_uid}"),
+            types.InlineKeyboardButton(f"📁 Do kolekcji{prem_lock}", callback_data=f"colpick_{recipe_uid}"),
+        )
+        if in_collection and is_premium:
+            kb.row(types.InlineKeyboardButton("❌ Usuń z kolekcji", callback_data=f"colrm_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton(f"🛍 Lista zakupów{prem_lock}", callback_data=f"shop_{recipe_uid}"))
+        kb.row(types.InlineKeyboardButton(f"🍟 Do frytkownicy{prem_lock}", callback_data=f"air_{recipe_uid}"))
+        if clean_url:
+            kb.row(types.InlineKeyboardButton("🔗 Otwórz źródło", url=clean_url))
     else:
         fav_lbl = "💔 Прибрати з улюбленого" if is_favorite else "⭐ В улюблене"
         kb.row(
@@ -3980,6 +4043,7 @@ def _render_favorites_list_message(telegram_id: int, lang: str, page: int = 0) -
 
     hint = _pick_lang({
         "en": "\nTap any recipe below to open it:",
+        "pl": "\nKliknij dowolny przepis poniżej, aby go otworzyć:",
         "uk": "\nНатисніть на рецепт нижче, щоб відкрити його:",
     }, lang)
     lines.append(hint)
@@ -4002,9 +4066,10 @@ def handle_timer_command(message: types.Message) -> None:
             mins = max(1, min(240, int(m.group(1))))
     kb = types.InlineKeyboardMarkup()
     app_url = build_user_webapp_url(user["telegram_id"])
-    kb.row(types.InlineKeyboardButton(_pick_lang({"en": f"⏱ Open Timer ({mins} min)", "uk": f"⏱ Відкрити таймер ({mins} хв)"}, lang), web_app=types.WebAppInfo(url=app_url)))
+    kb.row(types.InlineKeyboardButton(_pick_lang({"en": f"⏱ Open Timer ({mins} min)", "pl": f"⏱ Otwórz timer ({mins} min)", "uk": f"⏱ Відкрити таймер ({mins} хв)"}, lang), web_app=types.WebAppInfo(url=app_url)))
     msg = _pick_lang({
         "en": f"⏱ <b>Timer ready for {mins} min!</b> Open <b>ЇжLab App</b> to run the live ring timer with sound & vibration, or set any minutes via <code>/timer 15</code>.",
+        "pl": f"⏱ <b>Timer na {mins} min gotowy!</b> Otwórz <b>ЇжLab App</b>, aby uruchomić timer z dźwiękiem i wibracją, lub ustaw dowolny czas przez <code>/timer 15</code>.",
         "uk": f"⏱ <b>Таймер на {mins} хв готовий!</b> Відкрийте <b>ЇжLab App</b> для живого таймера з кільцем прогресу та звуковим сигналом або вкажіть хвилини через <code>/timer 15</code>.",
     }, lang)
     bot.send_message(message.chat.id, msg, reply_markup=kb)
@@ -4021,12 +4086,13 @@ def handle_start(message: types.Message) -> None:
     lang = user["lang"]
     text = _pick_lang({
         "en": f"Welcome to <b>ЇжLab</b>, {user['display_name']}! 🍳\nSend a dish name, paste a recipe link (Facebook, Instagram, TikTok, YouTube, any website), or send a photo (even a handwritten note).",
+        "pl": f"Witamy w <b>ЇжLab</b>, {user['display_name']}! 🍳\nWpisz nazwę dania, wklej link do przepisu (Facebook, Instagram, TikTok, YouTube, dowolna strona) lub wyślij zdjęcie (nawet odręcznej notatki).",
         "uk": f"Вітаємо у <b>ЇжLab</b>, {user['display_name']}! 🍳\nНапишіть назву страви, вставте посилання (Facebook, Instagram, TikTok, YouTube, будь-який сайт) або надішліть фото (навіть аркуша паперу з рецептом).",
     }, lang)
     inline_kb = types.InlineKeyboardMarkup()
     inline_kb.row(
         types.InlineKeyboardButton(
-            "📱 Відкрити ЇжLab App" if lang == "uk" else "📱 Open ЇжLab App",
+            _pick_lang({"en": "📱 Open ЇжLab App", "pl": "📱 Otwórz ЇжLab App", "uk": "📱 Відкрити ЇжLab App"}, lang),
             web_app=types.WebAppInfo(url=build_user_webapp_url(user["telegram_id"])),
         )
     )
@@ -4044,7 +4110,7 @@ def handle_start(message: types.Message) -> None:
         pass
     bot.send_message(
         message.chat.id,
-        "👇 Меню швидкого доступу:" if lang == "uk" else "👇 Quick menu:",
+        _pick_lang({"en": "👇 Quick menu:", "pl": "👇 Szybkie menu:", "uk": "👇 Меню швидкого доступу:"}, lang),
         reply_markup=main_menu_keyboard(lang, user["telegram_id"]),
     )
 
@@ -4457,6 +4523,24 @@ def handle_help_menu(message: types.Message) -> None:
             "• Open the visual app to browse recipes, switch standard/air-fryer cooking modes, manage collections, search nearby stores, and sync profile settings.\n\n"
             f"💡 <b>Culinary Tip of the Moment:</b>\n<i>{fact}</i>"
         ),
+        "pl": (
+            "ℹ️ <b>ЇжLab — pełna instrukcja obsługi</b>\n\n"
+            "<b>1. Przepisy z nazwy, składników, linku lub zdjęcia</b>\n"
+            "• Wpisz nazwę dania (np. <i>«Kurczak teriyaki z ryżem»</i>) lub wymień składniki, które masz w lodówce.\n"
+            "• Wklej link z <b>Facebooka, Instagrama, Threads, Pinteresta, TikToka, YouTube, X, Telegrama lub dowolnej strony</b> — bot wyodrębni składniki, instrukcję krok po kroku oraz policzy kalorie i makro na 100 g i na porcję.\n"
+            "• Wyślij <b>zdjęcie lub plik</b> gotowego dania, zrzut ekranu z sieci społecznościowych, a nawet <b>zdjęcie odręcznej notatki z przepisem</b> — AI odczyta i zapisze przepis!\n\n"
+            "<b>2. Adaptacja do frytkownicy beztłuszczowej</b>\n"
+            "• Kliknij <b>🍟 Do frytkownicy</b> pod dowolnym przepisem (lub przełącz tryb <b>🍟 Frytkownica</b> w Mini App), aby otrzymać dokładną temperaturę (°C), czas i wskazówki dopasowane do Twojego urządzenia.\n\n"
+            "<b>3. Ulubione i własne kolekcje</b>\n"
+            "• Zapisuj dania w <b>⭐ Ulubionych</b> lub porządkuj je w własnych <b>📁 Kolekcjach</b> (np. Śniadania, Obiad, Fit). Wszystko synchronizuje się z Mini App.\n\n"
+            "<b>4. Inteligentna lista zakupów dla Twojego miasta</b>\n"
+            "• Ustaw swoje <b>Miasto</b> w Profilu (Ukraina lub dowolne miejsce na świecie).\n"
+            "• W Ukrainie każdy składnik prowadzi bezpośrednio do <b>Silpo, VARUS, ATB i Map Google</b>.\n"
+            "• Za granicą (np. Warszawa, Nowy Jork) otwierają się <b>Mapy Google</b> z pobliskimi supermarketami i targami.\n\n"
+            "<b>5. Wizualna aplikacja Mini App (📱 ЇжLab App)</b>\n"
+            "• Wygodny interfejs z kartami przepisów, przełącznikiem trybu frytkownicy, kolekcjami, wyszukiwaniem sklepów w pobliżu oraz ustawieniami profilu.\n\n"
+            f"💡 <b>Ciekawostka kulinarna dnia:</b>\n<i>{fact}</i>"
+        ),
         "uk": (
             "ℹ️ <b>ЇжLab — детальна інструкція</b>\n\n"
             "<b>1. Рецепти за назвою, продуктами, посиланням або фото</b>\n"
@@ -4492,6 +4576,20 @@ def handle_help_menu(message: types.Message) -> None:
         help_kb.add(types.InlineKeyboardButton("💡 Send Idea / Suggestion", url=f"https://t.me/{dev_u}?text={idea_q}"))
         help_kb.add(types.InlineKeyboardButton("🐞 Report Technical Issue", url=f"https://t.me/{dev_u}?text={bug_q}"))
         help_kb.add(types.InlineKeyboardButton("💬 Ask a Question", url=f"https://t.me/{dev_u}?text={ask_q}"))
+    elif lang == "pl":
+        idea_q = quote("Cześć, ЇжLab! Mam pomysł / sugestię: ")
+        bug_q = quote("Cześć, ЇжLab! Znalazłem problem techniczny: ")
+        ask_q = quote("Cześć, ЇжLab! Mam pytanie: ")
+        extra_sec = (
+            "\n\n<b>6. Pomysły, sugestie i problemy techniczne</b>\n"
+            "• <b>💡 Pomysły i sugestie:</b> podziel się pomysłami na nowe dania, ustawienia frytkownicy lub ulepszenia Mini App.\n"
+            "• <b>🐞 Problemy techniczne:</b> zgłaszaj błędy, problemy z linkami lub synchronizacją.\n"
+            "• <b>💬 Pytania:</b> zapytaj o funkcje bota lub subskrypcję Premium.\n"
+            "Kliknij przycisk poniżej — otworzy się czat z gotowym początkiem wiadomości:"
+        )
+        help_kb.add(types.InlineKeyboardButton("💡 Wyślij pomysł / sugestię", url=f"https://t.me/{dev_u}?text={idea_q}"))
+        help_kb.add(types.InlineKeyboardButton("🐞 Zgłoś problem techniczny", url=f"https://t.me/{dev_u}?text={bug_q}"))
+        help_kb.add(types.InlineKeyboardButton("💬 Zadaj pytanie", url=f"https://t.me/{dev_u}?text={ask_q}"))
     else:
         idea_q = quote("Привіт, ЇжLab! Маю ідею / пропозицію: ")
         bug_q = quote("Привіт, ЇжLab! Виникла технічна проблема: ")
@@ -5076,6 +5174,7 @@ def handle_successful_payment(message: types.Message) -> None:
     lang = user["lang"]
     text = _pick_lang({
         "en": f"🎉 <b>ЇжLab Premium activated for {days} days!</b> Active until <b>{user['premium_until_iso']}</b>.",
+        "pl": f"🎉 <b>ЇжLab Premium aktywowano na {days} dni!</b> Ważne do <b>{user['premium_until_iso']}</b>.",
         "uk": f"🎉 <b>ЇжLab Преміум активовано на {days} днів!</b> Діє до <b>{user['premium_until_iso']}</b>.",
     }, lang)
     bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
@@ -5110,9 +5209,10 @@ def _process_image_bytes_for_recipe(
     fact = get_random_culinary_fact(lang, scope_key=f"u_{user['telegram_id']}")
     wait_msg = _pick_lang({
         "en": f"⏳ Reading recipe from photo/note & calculating macros...\n\n💡 <b>Did you know?</b>\n<i>{fact}</i>",
+        "pl": f"⏳ Odczytuję przepis ze zdjęcia/notatki i liczę makro...\n\n💡 <b>Czy wiesz, że?</b>\n<i>{fact}</i>",
         "uk": f"⏳ Читаю рецепт з фото/аркуша та рахую КБЖВ...\n\n💡 <b>Чи знали ви?</b>\n<i>{fact}</i>",
     }, lang)
-    wait_sent = bot.send_message(chat_id, wait_msg, reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+    wait_sent = bot.send_message(chat_id, wait_msg)
 
     try:
         recipe = analyze_image_recipe_structured(
@@ -5156,7 +5256,7 @@ def _process_image_bytes_for_recipe(
             pass
         if not quota_info.get("is_premium"):
             update_user_fields(user["telegram_id"], weekly_recipes_used=max(0, int(quota_info["used"]) - 1))
-        bot.send_message(chat_id, format_generation_error(exc, lang), reply_markup=main_menu_keyboard(lang, user["telegram_id"]))
+        bot.send_message(chat_id, format_generation_error(exc, lang))
         return
 
 
@@ -5329,7 +5429,6 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
     wait_sent = bot.send_message(
         message.chat.id,
         stage_texts["init"] + fact_block,
-        reply_markup=main_menu_keyboard(lang, user["telegram_id"]),
     )
     print(f"[TG_WAIT_SENT] uid={user['telegram_id']} msg_id={wait_sent.message_id}")
 
@@ -5423,7 +5522,6 @@ def handle_pending_input_or_recipe(message: types.Message) -> None:
                 bot.send_message(
                     message.chat.id,
                     format_generation_error(exc, lang),
-                    reply_markup=main_menu_keyboard(lang, user["telegram_id"]),
                 )
             except Exception:
                 pass

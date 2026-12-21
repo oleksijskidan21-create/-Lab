@@ -3407,7 +3407,7 @@ def decorate_ingredient_with_emoji(name: str, ai_emoji: str = "") -> str:
         return clean
     if re.match(r"^[\U0001F300-\U0001FAFF\u2600-\u27BF]", clean):
         return clean
-    low = clean.lower()
+    low = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", clean.lower()).strip() or clean.lower()
     rules = [
         # Eggs first (before "яйця курячі" hits chicken)
         (r"яйц|яєц|яїц|жовт|желт|яєчн.*біл|яичн.*бел|egg", "🥚"),
@@ -3424,7 +3424,7 @@ def decorate_ingredient_with_emoji(name: str, ai_emoji: str = "") -> str:
         (r"лосос|сьомг|семг|риб|рыб|тунец|тунц|форел|скумбр|оселед|сельд|хек|тріск|треск|дорадо|сібас|сибас|судак|філе риб|fish|salmon|tuna|cod|trout", "🐟"),
         # Eggs & Dairy
         (r"масло вершк|вершков.*масл|сливочн.*масл|топлене масл|гхі|butter|ghee", "🧈"),
-        (r"сир|сыр|пармезан|моцарел|чеддер|фета|бринз|сулугуні|сулугуни|рікот|рикот|маскарпоне|крем-сир|філадельф|творог|cheese|parmesan|mozzarella|feta|ricotta|cottage", "🧀"),
+        (r"\bсир(?!оп)|\bсыр(?!оп)|пармезан|моцарел|чеддер|фета|бринз|сулугуні|сулугуни|рікот|рикот|маскарпоне|крем-сир|філадельф|творог|cheese|parmesan|mozzarella|feta|ricotta|cottage", "🧀"),
         (r"морозив|морожен|ice cream", "🍨"),
         (r"молок|вершк|сливк|сметан|йогурт|кефір|кефир|ряжанк|простокваш|milk|cream|yogurt|kefir", "🥛"),
         # Oils & Fats
@@ -3480,7 +3480,7 @@ def decorate_ingredient_with_emoji(name: str, ai_emoji: str = "") -> str:
         (r"мед|мёд|сироп|кленов|honey|syrup", "🍯"),
         (r"цукор|сахар|пудр|ваніл|ванил|маршмел|sugar|vanilla", "🍬"),
         (r"шоколад|какао|нутел|chocolate|cocoa", "🍫"),
-        (r"горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|кеш'ю|кешью|фісташ|пекан|кунжут|насін|семеч|льон|чіа|чиа|nut|almond|walnut|peanut|cashew|sesame|chia", "🥜"),
+        (r"горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|кеш'ю|кешью|фісташ|пекан|кунжут|насін|семеч|льон|чіа|чиа|\bмак\b|\bмаку\b|nut|almond|walnut|peanut|cashew|sesame|chia|poppy", "🥜"),
         # Sauces, Condiments & Spices
         (r"соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|томатн.*паст|песто|соєв|соев|ворчестер|аджик|хрін|хрен|sauce|ketchup|mayo|mustard|vinegar|pesto|soy", "🥫"),
         (r"сіль|соль|перець|перец|спец|приправ|паприк|карі|карри|куркум|коріандр|зіра|кумин|мускат|кориц|гвоздик|лавровий|орігано|орегано|прованськ|хмелі|salt|pepper|spice|paprika|curry|turmeric|cinnamon|oregano", "🧂"),
@@ -9138,48 +9138,87 @@ def _emoji_to_hex_key(emo: str) -> str:
     return "-".join(f"{ord(ch):x}" for ch in clean)
 
 
-def get_nutrition_emoji_pack_map(pack_name: str = "NutritionFood") -> Dict[str, str]:
+DEFAULT_FOOD_EMOJI_PACKS = (
+    "NutritionFood",
+    "DeliciousFoodEmoji",
+    "FoodPremStik_by_TgEmodziBot",
+    "BakingSodaHanami07",
+    "Nutritionist_by_EmojicBot",
+)
+
+
+def _configured_emoji_packs() -> List[str]:
+    raw = (os.getenv("EMOJI_PACK_NAMES") or "").strip()
+    if not raw:
+        return list(DEFAULT_FOOD_EMOJI_PACKS)
+    parsed = [p.strip() for p in raw.split(",") if p.strip()]
+    return parsed or list(DEFAULT_FOOD_EMOJI_PACKS)
+
+
+def get_nutrition_emoji_pack_map(pack_names: Optional[Any] = None) -> Dict[str, str]:
     now = time.time()
     with _CUSTOM_EMOJI_LOCK:
         cached_map = _CUSTOM_EMOJI_PACK_CACHE.get("map") or {}
         if cached_map and (now - float(_CUSTOM_EMOJI_PACK_CACHE.get("ts") or 0.0)) < 86400:
             return cached_map
-    try:
-        ss = bot.get_sticker_set(pack_name)
-        new_map: Dict[str, str] = {}
-        for st in (getattr(ss, "stickers", None) or []):
-            emo = (getattr(st, "emoji", None) or "").strip()
-            if not emo:
-                continue
-            hk = _emoji_to_hex_key(emo)
-            if not hk or hk in new_map:
-                continue
-            is_anim = bool(getattr(st, "is_animated", False))
-            is_vid = bool(getattr(st, "is_video", False))
-            fid = None
-            if not is_anim and not is_vid:
-                fid = getattr(st, "file_id", None)
-            else:
-                thumb = getattr(st, "thumbnail", None) or getattr(st, "thumb", None)
-                if thumb:
-                    fid = getattr(thumb, "file_id", None)
-            if fid:
-                new_map[hk] = str(fid)
+    if isinstance(pack_names, str):
+        names = [p.strip() for p in pack_names.split(",") if p.strip()]
+    elif pack_names:
+        names = [str(p).strip() for p in pack_names if str(p).strip()]
+    else:
+        names = _configured_emoji_packs()
+
+    new_map: Dict[str, str] = {}
+    loaded_packs: List[str] = []
+    for pname in names:
+        try:
+            ss = bot.get_sticker_set(pname)
+            added = 0
+            for st in (getattr(ss, "stickers", None) or []):
+                emo = (getattr(st, "emoji", None) or "").strip()
+                if not emo:
+                    continue
+                hk = _emoji_to_hex_key(emo)
+                if not hk or hk in new_map:
+                    continue
+                is_anim = bool(getattr(st, "is_animated", False))
+                is_vid = bool(getattr(st, "is_video", False))
+                fid = None
+                if not is_anim and not is_vid:
+                    fid = getattr(st, "file_id", None)
+                else:
+                    thumb = getattr(st, "thumbnail", None) or getattr(st, "thumb", None)
+                    if thumb:
+                        fid = getattr(thumb, "file_id", None)
+                if fid:
+                    new_map[hk] = str(fid)
+                    added += 1
+            if added or getattr(ss, "stickers", None):
+                loaded_packs.append(pname)
+                print(f"[EMOJI_PACK] loaded={pname} added={added} total={len(new_map)}")
+        except Exception as exc:
+            logger.warning("Failed to load sticker set %s: %s", pname, exc)
+            print(f"[EMOJI_PACK_WARN] pack={pname} err={exc}")
+
+    if new_map:
         with _CUSTOM_EMOJI_LOCK:
             _CUSTOM_EMOJI_PACK_CACHE["ts"] = time.time()
             _CUSTOM_EMOJI_PACK_CACHE["map"] = new_map
+            _CUSTOM_EMOJI_PACK_CACHE["packs"] = loaded_packs
         return new_map
-    except Exception as exc:
-        logger.warning("Failed to load sticker set %s: %s", pack_name, exc)
-        return _CUSTOM_EMOJI_PACK_CACHE.get("map") or {}
+    return _CUSTOM_EMOJI_PACK_CACHE.get("map") or {}
 
 
 @app.route("/api/emoji_pack", methods=["GET"])
 def api_emoji_pack():
-    pack_map = get_nutrition_emoji_pack_map("NutritionFood")
+    pack_map = get_nutrition_emoji_pack_map()
+    with _CUSTOM_EMOJI_LOCK:
+        loaded_packs = list(_CUSTOM_EMOJI_PACK_CACHE.get("packs") or [])
     resp = jsonify({
         "ok": True,
-        "pack": "NutritionFood",
+        "pack": loaded_packs[0] if loaded_packs else "NutritionFood",
+        "packs": loaded_packs,
+        "count": len(pack_map),
         "map": {hk: f"/api/emoji_icon/{hk}" for hk in pack_map},
     })
     resp.headers["Cache-Control"] = "public, max-age=3600"
@@ -9192,7 +9231,7 @@ def api_emoji_icon(hex_key: str):
         return Response(status=404)
     cached = _CUSTOM_EMOJI_BYTES_CACHE.get(hex_key)
     if not cached:
-        pack_map = get_nutrition_emoji_pack_map("NutritionFood")
+        pack_map = get_nutrition_emoji_pack_map()
         fid = pack_map.get(hex_key)
         if not fid:
             return Response(status=404)
@@ -9931,7 +9970,7 @@ def run_bot_polling() -> None:
         except Exception as setup_exc:
             print(f"[POLL_SETUP_WARN] {setup_exc}")
         try:
-            get_nutrition_emoji_pack_map("NutritionFood")
+            get_nutrition_emoji_pack_map()
         except Exception:
             pass
 

@@ -49,6 +49,8 @@ GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
 GROQ_MODEL = (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip()
 OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
 OPENAI_MODEL = (os.getenv("OPENAI_MODEL") or "gpt-4o-mini").strip()
+OPENROUTER_API_KEY = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+OPENROUTER_VISION_MODEL = (os.getenv("OPENROUTER_VISION_MODEL") or "").strip()
 PROXY_URL = (os.getenv("PROXY_URL") or os.getenv("RESIDENTIAL_PROXY_URL") or "").strip()
 APIFY_TOKEN = (os.getenv("APIFY_TOKEN") or "").strip()
 SUPADATA_API_KEY = (os.getenv("SUPADATA_API_KEY") or "").strip()
@@ -2848,7 +2850,7 @@ def analyze_image_recipe_structured(
     lang: str = "uk",
     active_af: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    if not GEMINI_API_KEY and not OPENAI_API_KEY:
+    if not GEMINI_API_KEY and not OPENROUTER_API_KEY and not OPENAI_API_KEY:
         raise RuntimeError("MISSING_GEMINI_API_KEY")
     if not image_bytes:
         raise RuntimeError("EMPTY_IMAGE")
@@ -2926,8 +2928,9 @@ def analyze_image_recipe_structured(
                     resp = _get_http_session().post(endpoint, json=payload, timeout=(4.0, 22.0))
                     if not resp.ok:
                         last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
+                        print(f"[VISION_GEMINI_ERR] model={model_name} attempt={attempt+1} status={resp.status_code} body={resp.text[:160]}")
                         if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
-                            time.sleep(0.9)
+                            time.sleep(0.4)
                             continue
                         break
                     cands = resp.json().get("candidates") or []
@@ -2948,7 +2951,63 @@ def analyze_image_recipe_structured(
                         continue
                     break
 
-    # Резервне розпізнавання фото через OpenAI Vision, якщо Gemini перевантажений (503/429) або недоступний
+    # Безкоштовне резервне розпізнавання фото через OpenRouter (:free Vision)
+    if OPENROUTER_API_KEY:
+        data_url = f"data:{safe_mime};base64,{b64_img}"
+        or_models = [OPENROUTER_VISION_MODEL] if OPENROUTER_VISION_MODEL else []
+        for fallback_or in (
+            "google/gemma-4-31b-it:free",
+            "google/gemma-4-26b-a4b-it:free",
+            "nvidia/nemotron-3.5-super-vl:free",
+            "openrouter/free",
+        ):
+            if fallback_or not in or_models:
+                or_models.append(fallback_or)
+        or_headers = {
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": WEBAPP_URL or "https://t.me/XARCHI_BOT",
+            "X-Title": "YizhLab Bot",
+        }
+        for or_model in or_models:
+            try:
+                ror = _get_http_session().post(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    headers=or_headers,
+                    json={
+                        "model": or_model,
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": extra_note},
+                                    {"type": "image_url", "image_url": {"url": data_url}},
+                                ],
+                            },
+                        ],
+                        "temperature": 0.3,
+                        "max_tokens": 2200,
+                    },
+                    timeout=(4.0, 28.0),
+                )
+                if not ror.ok:
+                    print(f"[VISION_OPENROUTER_ERR] model={or_model} status={ror.status_code} body={ror.text[:200]}")
+                    last_error = f"{last_error} | OpenRouter ({or_model}) HTTP {ror.status_code}"
+                    continue
+                raw_or = ror.json()["choices"][0]["message"]["content"]
+                if isinstance(raw_or, list):
+                    raw_or = "\n".join(str(p.get("text", "")) for p in raw_or if isinstance(p, dict))
+                norm_or = _normalize_recipe_dict(_parse_ai_json(str(raw_or)), source_url="")
+                if norm_or:
+                    print(f"[VISION_OPENROUTER_OK] model={or_model}")
+                    return norm_or
+                last_error = f"{last_error} | OpenRouter ({or_model}) incomplete JSON"
+            except Exception as or_exc:
+                print(f"[VISION_OPENROUTER_EXC] model={or_model} err={or_exc}")
+                last_error = f"{last_error} | OpenRouter ({or_model}): {or_exc}"
+
+    # Резервне розпізнавання фото через OpenAI Vision, якщо Gemini і OpenRouter недоступні
     if OPENAI_API_KEY:
         try:
             data_url = f"data:{safe_mime};base64,{b64_img}"
@@ -2979,10 +3038,13 @@ def analyze_image_recipe_structured(
                     return norm_oai
                 last_error = f"{last_error} | OpenAI Vision incomplete JSON"
             else:
+                print(f"[VISION_OPENAI_ERR] model={OPENAI_MODEL} status={roai.status_code} body={roai.text[:220]}")
                 last_error = f"{last_error} | OpenAI Vision HTTP {roai.status_code}: {roai.text[:160]}"
         except Exception as oai_exc:
+            print(f"[VISION_OPENAI_EXC] {oai_exc}")
             last_error = f"{last_error} | OpenAI Vision: {oai_exc}"
 
+    print(f"[VISION_ALL_FAILED] {last_error[:400]}")
     raise RuntimeError(f"VISION_ERROR: {last_error}")
 
 
@@ -3593,7 +3655,13 @@ def format_generation_error(err: Exception, lang: str) -> str:
             "pl": "⚠️ Nie ustawiono klucza <b>GEMINI_API_KEY</b> ani <b>GROQ_API_KEY</b> w zmiennych Railway. Dodaj co najmniej jeden klucz w Railway → Variables.",
             "uk": "⚠️ Не задано ключ <b>GEMINI_API_KEY</b> або <b>GROQ_API_KEY</b> у змінних Railway. Додайте хоча б один ключ у Railway → Variables.",
         }, lang)
-    if any(tok in msg.lower() for tok in ("http 503", "high demand", "overloaded", "unavailable", "http 429", "rate limit")):
+    if "insufficient_quota" in msg.lower() or "billing" in msg.lower():
+        return _pick_lang({
+            "en": "⚠️ <b>OpenAI backup quota exceeded</b> (and Gemini is currently overloaded). Check your OpenAI API balance or try again shortly.",
+            "pl": "⚠️ <b>Brak środków na koncie OpenAI</b> (a Gemini jest chwilowo przeciążone). Sprawdź saldo OpenAI lub spróbuj ponownie za chwilę.",
+            "uk": "⚠️ <b>На резервному OpenAI закінчився баланс/квота</b> (а Gemini зараз перевантажений). Перевірте баланс OpenAI або спробуйте трохи пізніше.",
+        }, lang)
+    if any(tok in msg.lower() for tok in ("http 503", "high demand", "overloaded", "unavailable", "http 429", "rate limit")) and "openai vision http 401" not in msg.lower():
         return _pick_lang({
             "en": "⏳ <b>AI servers are temporarily overloaded.</b> Please try sending the photo or link again in a few seconds.",
             "pl": "⏳ <b>Serwery AI są chwilowo przeciążone.</b> Spróbuj wysłać zdjęcie lub link ponownie za kilka sekund.",

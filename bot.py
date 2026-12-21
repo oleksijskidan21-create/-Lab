@@ -3443,7 +3443,8 @@ def decorate_ingredient_with_emoji(name: str, ai_emoji: str = "") -> str:
         (r"баклажан|eggplant|aubergine", "🍆"),
         (r"брокол|броккол|цвітн.*капуст|цветн.*капуст|broccoli|cauliflower", "🥦"),
         (r"капуст|шпинат|рукол|айсберг|листя салат|листья салат|пекінськ|салатн|латук|щавель|cabbage|spinach|lettuce|arugula|kale", "🥬"),
-        (r"зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|м'ят|мят|розмарин|тим'ян|чебрец|herb|parsley|dill|basil|cilantro|mint", "🌿"),
+        (r"базилік|базилик|лавровий|лавров|bay leaf|basil", "🍃"),
+        (r"зелен|петрушк|кріп|укроп|кінз|кинз|м'ят|мят|розмарин|тим'ян|чебрец|тархун|естрагон|herb|parsley|dill|cilantro|mint|thyme|rosemary", "🌿"),
         (r"гриб|шампіньйон|шампиньон|печериц|глив|вешенк|білі гриб|лисичк|mushroom", "🍄"),
         (r"кукурудз|кукуруз|corn", "🌽"),
         (r"авокадо|avocado", "🥑"),
@@ -3486,6 +3487,8 @@ def decorate_ingredient_with_emoji(name: str, ai_emoji: str = "") -> str:
         (r"сіль|соль|перець|перец|спец|приправ|паприк|карі|карри|куркум|коріандр|зіра|кумин|мускат|кориц|гвоздик|лавровий|орігано|орегано|прованськ|хмелі|salt|pepper|spice|paprika|curry|turmeric|cinnamon|oregano", "🧂"),
         # Liquids & Drinks
         (r"бульйон|бульон|broth|stock", "🥣"),
+        (r"газован.*вод|содова|sparkling water|soda water|club soda", "🫧"),
+        (r"лід|лед|льоду|\bice\b", "🧊"),
         (r"вод|water", "💧"),
         (r"шампанськ|ігрист|игрист|просекко|champagne|prosecco|sparkling", "🥂"),
         (r"горілк|водк|віскі|виски|текіл|текил|джин|бренді|бренди|вермут|апероль|лікер|ликер|самогон|бурбон|vodka|whiskey|whisky|tequila|gin|vermouth|bourbon|liqueur", "🥃"),
@@ -7586,17 +7589,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
     }
 
     function renderIngHtmlJs(rawName, aiEmoji = "") {
-      const decorated = decorateIngJs(rawName, aiEmoji);
-      const sp = decorated.indexOf(" ");
-      if (sp <= 0) return esc(decorated);
-      const emo = decorated.slice(0, sp).trim();
-      const rest = decorated.slice(sp + 1);
-      const hexKey = emojiToHexKeyJs(emo);
-      const iconUrl = hexKey ? CUSTOM_EMOJI_MAP[hexKey] : "";
-      if (iconUrl) {
-        return `<img class="ing-emo-img" src="${esc(iconUrl)}" alt="${esc(emo)}" loading="lazy" onerror="this.replaceWith(document.createTextNode(this.alt + ' '))" />${esc(rest)}`;
-      }
-      return esc(decorated);
+      return esc(decorateIngJs(rawName, aiEmoji));
     }
 
     async function loadCustomEmojiPack() {
@@ -7767,7 +7760,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
       const clean = String(rawName || "").trim();
       if (!clean) return "";
       if (/^[\\u{1F300}-\\u{1FAFF}\\u2600-\\u27BF]/u.test(clean)) return clean;
-      const low = clean.toLowerCase();
+      const low = clean.toLowerCase().replace(/\\([^)]*\\)|\\[[^\\]]*\\]/g, " ").trim() || clean.toLowerCase();
       const rules = [
         [/яйц|яєц|яїц|жовт|желт|яєчн.*біл|яичн.*бел|egg/, "🥚"],
         [/куриц|курк|куряч|курин|грудк|стегн|бедр|крил|крыл|гомілк|голен|перепіл|перепел|голуб|фазан|цесарк|гуск|гусь|птиц|chicken|turkey|quail|pheasant|goose|індич|индейк|качк|утк|duck/, "🍗"],
@@ -7780,7 +7773,7 @@ MINI_APP_HTML = """<!DOCTYPE html>
         [/краб|crab/, "🦀"],
         [/лосос|сьомг|семг|риб|рыб|тунец|тунц|форел|скумбр|оселед|сельд|хек|тріск|треск|дорадо|сібас|сибас|судак|філе риб|fish|salmon|tuna|cod|trout/, "🐟"],
         [/масло вершк|вершков.*масл|сливочн.*масл|топлене масл|гхі|butter|ghee/, "🧈"],
-        [/сир|сыр|пармезан|моцарел|чеддер|фета|бринз|сулугуні|сулугуни|рікот|рикот|маскарпоне|крем-сир|філадельф|творог|cheese|parmesan|mozzarella|feta|ricotta|cottage/, "🧀"],
+        [/(?:^|[^\\p{L}])сир(?!оп)|(?:^|[^\\p{L}])сыр(?!оп)|пармезан|моцарел|чеддер|фета|бринз|сулугуні|сулугуни|рікот|рикот|маскарпоне|крем-сир|філадельф|творог|cheese|parmesan|mozzarella|feta|ricotta|cottage/u, "🧀"],
         [/морозив|морожен|ice cream/, "🍨"],
         [/молок|вершк|сливк|сметан|йогурт|кефір|кефир|ряжанк|простокваш|milk|cream|yogurt|kefir/, "🥛"],
         [/олив|маслин|olive/, "🫒"],
@@ -7797,7 +7790,8 @@ MINI_APP_HTML = """<!DOCTYPE html>
         [/баклажан|eggplant|aubergine/, "🍆"],
         [/брокол|броккол|цвітн.*капуст|цветн.*капуст|broccoli|cauliflower/, "🥦"],
         [/капуст|шпинат|рукол|айсберг|листя салат|листья салат|пекінськ|салатн|латук|щавель|cabbage|spinach|lettuce|arugula|kale/, "🥬"],
-        [/зелен|петрушк|кріп|укроп|базилік|базилик|кінз|кинз|м'ят|мят|розмарин|тим'ян|чебрец|herb|parsley|dill|basil|cilantro|mint/, "🌿"],
+        [/базилік|базилик|лавровий|лавров|bay leaf|basil/, "🍃"],
+        [/зелен|петрушк|кріп|укроп|кінз|кинз|м'ят|мят|розмарин|тим'ян|чебрец|тархун|естрагон|herb|parsley|dill|cilantro|mint|thyme|rosemary/, "🌿"],
         [/гриб|шампіньйон|шампиньон|печериц|глив|вешенк|білі гриб|лисичк|mushroom/, "🍄"],
         [/кукурудз|кукуруз|corn/, "🌽"],
         [/авокадо|avocado/, "🥑"],
@@ -7831,10 +7825,12 @@ MINI_APP_HTML = """<!DOCTYPE html>
         [/мед|мёд|сироп|кленов|honey|syrup/, "🍯"],
         [/цукор|сахар|пудр|ваніл|ванил|маршмел|sugar|vanilla/, "🍬"],
         [/шоколад|какао|нутел|chocolate|cocoa/, "🍫"],
-        [/горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|кеш'ю|кешью|фісташ|пекан|кунжут|насін|семеч|льон|чіа|чиа|nut|almond|walnut|peanut|cashew|sesame|chia/, "🥜"],
+        [/горіх|орех|мигдал|миндал|волоськ|грецк|арахіс|арахис|фундук|кеш'ю|кешью|фісташ|пекан|кунжут|насін|семеч|льон|чіа|чиа|(?:^|[^\\p{L}])мак(?:$|[^\\p{L}])|маку|nut|almond|walnut|peanut|cashew|sesame|chia|poppy/u, "🥜"],
         [/соус|кетчуп|майонез|гірчиц|горчиц|оцет|уксус|томатн.*паст|песто|соєв|соев|ворчестер|аджик|хрін|хрен|sauce|ketchup|mayo|mustard|vinegar|pesto|soy/, "🥫"],
         [/сіль|соль|перець|перец|спец|приправ|паприк|карі|карри|куркум|коріандр|зіра|кумин|мускат|кориц|гвоздик|лавровий|орігано|орегано|прованськ|хмелі|salt|pepper|spice|paprika|curry|turmeric|cinnamon|oregano/, "🧂"],
         [/бульйон|бульон|broth|stock/, "🥣"],
+        [/газован.*вод|содова|sparkling water|soda water|club soda/, "🫧"],
+        [/лід|лед|льоду|\\bice\\b/, "🧊"],
         [/вод|water/, "💧"],
         [/шампанськ|ігрист|игрист|просекко|champagne|prosecco|sparkling/, "🥂"],
         [/горілк|водк|віскі|виски|текіл|текил|джин|бренді|бренди|вермут|апероль|лікер|ликер|самогон|бурбон|vodka|whiskey|whisky|tequila|gin|vermouth|bourbon|liqueur/, "🥃"],

@@ -2848,7 +2848,7 @@ def analyze_image_recipe_structured(
     lang: str = "uk",
     active_af: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    if not GEMINI_API_KEY:
+    if not GEMINI_API_KEY and not OPENAI_API_KEY:
         raise RuntimeError("MISSING_GEMINI_API_KEY")
     if not image_bytes:
         raise RuntimeError("EMPTY_IMAGE")
@@ -2902,44 +2902,88 @@ def analyze_image_recipe_structured(
             models_to_try.append(fallback_m)
 
     last_error = "Gemini vision request failed"
-    for model_name in models_to_try:
-        try:
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-            payload = {
-                "contents": [
-                    {
-                        "parts": [
-                            {"text": f"{sys_prompt}\n\n{extra_note}"},
-                            {"inline_data": {"mime_type": safe_mime, "data": b64_img}},
-                        ]
+    if GEMINI_API_KEY:
+        for model_name in models_to_try:
+            for attempt in range(2):
+                try:
+                    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+                    payload = {
+                        "contents": [
+                            {
+                                "parts": [
+                                    {"text": f"{sys_prompt}\n\n{extra_note}"},
+                                    {"inline_data": {"mime_type": safe_mime, "data": b64_img}},
+                                ]
+                            }
+                        ],
+                        "generationConfig": {
+                            "responseMimeType": "application/json",
+                            "temperature": 0.3,
+                            "maxOutputTokens": 2400,
+                            **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
+                        },
                     }
-                ],
-                "generationConfig": {
-                    "responseMimeType": "application/json",
-                    "temperature": 0.3,
-                    "maxOutputTokens": 2400,
-                    **({"thinkingConfig": {"thinkingBudget": 0}} if "2.5" in model_name else {}),
-                },
-            }
-            resp = _get_http_session().post(endpoint, json=payload, timeout=20)
-            if not resp.ok:
-                last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
-                continue
-            cands = resp.json().get("candidates") or []
-            if not cands:
-                last_error = "Empty candidates from Gemini vision"
-                continue
-            raw_text = cands[0]["content"]["parts"][0]["text"]
-            parsed = _parse_ai_json(raw_text)
-            norm = _normalize_recipe_dict(parsed, source_url="")
-            if not norm:
-                last_error = "Incomplete recipe JSON from vision"
-                continue
-            return norm
-        except Exception as exc:
-            last_error = str(exc)
+                    resp = _get_http_session().post(endpoint, json=payload, timeout=(4.0, 22.0))
+                    if not resp.ok:
+                        last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
+                        if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                            time.sleep(0.9)
+                            continue
+                        break
+                    cands = resp.json().get("candidates") or []
+                    if not cands:
+                        last_error = "Empty candidates from Gemini vision"
+                        break
+                    raw_text = cands[0]["content"]["parts"][0]["text"]
+                    parsed = _parse_ai_json(raw_text)
+                    norm = _normalize_recipe_dict(parsed, source_url="")
+                    if not norm:
+                        last_error = "Incomplete recipe JSON from vision"
+                        break
+                    return norm
+                except Exception as exc:
+                    last_error = str(exc)
+                    if attempt == 0:
+                        time.sleep(0.6)
+                        continue
+                    break
 
-    raise RuntimeError(f"GEMINI_VISION_ERROR: {last_error}")
+    # Резервне розпізнавання фото через OpenAI Vision, якщо Gemini перевантажений (503/429) або недоступний
+    if OPENAI_API_KEY:
+        try:
+            data_url = f"data:{safe_mime};base64,{b64_img}"
+            roai = _get_http_session().post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"},
+                json={
+                    "model": OPENAI_MODEL,
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": extra_note},
+                                {"type": "image_url", "image_url": {"url": data_url, "detail": "high"}},
+                            ],
+                        },
+                    ],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.3,
+                },
+                timeout=(4.0, 28.0),
+            )
+            if roai.ok:
+                raw_oai = roai.json()["choices"][0]["message"]["content"]
+                norm_oai = _normalize_recipe_dict(_parse_ai_json(raw_oai), source_url="")
+                if norm_oai:
+                    return norm_oai
+                last_error = f"{last_error} | OpenAI Vision incomplete JSON"
+            else:
+                last_error = f"{last_error} | OpenAI Vision HTTP {roai.status_code}: {roai.text[:160]}"
+        except Exception as oai_exc:
+            last_error = f"{last_error} | OpenAI Vision: {oai_exc}"
+
+    raise RuntimeError(f"VISION_ERROR: {last_error}")
 
 
 CULINARY_FACTS = {
@@ -3548,6 +3592,12 @@ def format_generation_error(err: Exception, lang: str) -> str:
             "en": "⚠️ Neither <b>GEMINI_API_KEY</b> nor <b>GROQ_API_KEY</b> is set in Railway Variables. Add at least one key in Railway → Variables and redeploy.",
             "pl": "⚠️ Nie ustawiono klucza <b>GEMINI_API_KEY</b> ani <b>GROQ_API_KEY</b> w zmiennych Railway. Dodaj co najmniej jeden klucz w Railway → Variables.",
             "uk": "⚠️ Не задано ключ <b>GEMINI_API_KEY</b> або <b>GROQ_API_KEY</b> у змінних Railway. Додайте хоча б один ключ у Railway → Variables.",
+        }, lang)
+    if any(tok in msg.lower() for tok in ("http 503", "high demand", "overloaded", "unavailable", "http 429", "rate limit")):
+        return _pick_lang({
+            "en": "⏳ <b>AI servers are temporarily overloaded.</b> Please try sending the photo or link again in a few seconds.",
+            "pl": "⏳ <b>Serwery AI są chwilowo przeciążone.</b> Spróbuj wysłać zdjęcie lub link ponownie za kilka sekund.",
+            "uk": "⏳ <b>Сервери ШІ тимчасово перевантажені.</b> Спробуйте надіслати фото або посилання ще раз за кілька секунд.",
         }, lang)
     return _pick_lang({
         "en": f"⚠️ Could not generate the recipe right now ({msg[:140]}). Please try again.",

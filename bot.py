@@ -6229,11 +6229,11 @@ MINI_APP_HTML = """<!DOCTYPE html>
       color: #a8431f;
     }
     .ing-emo-img {
-      width: 20px;
-      height: 20px;
+      width: 24px;
+      height: 24px;
       object-fit: contain;
-      vertical-align: -4px;
-      margin-right: 5px;
+      vertical-align: -6px;
+      margin-right: 7px;
       display: inline-block;
     }
     .shop-head-bar {
@@ -7588,8 +7588,101 @@ MINI_APP_HTML = """<!DOCTYPE html>
       return Array.from(clean).map(ch => ch.codePointAt(0).toString(16)).join("-");
     }
 
+    const FLUENT_3D_BASE = "https://cdn.jsdelivr.net/gh/microsoft/fluentui-emoji@main/assets/";
+    const FLUENT_3D_MAP = {
+      "🥚": "Egg/3D/egg_3d.png",
+      "🍗": "Poultry%20leg/3D/poultry_leg_3d.png",
+      "🥓": "Bacon/3D/bacon_3d.png",
+      "🍖": "Meat%20on%20bone/3D/meat_on_bone_3d.png",
+      "🥩": "Cut%20of%20meat/3D/cut_of_meat_3d.png",
+      "🍤": "Fried%20shrimp/3D/fried_shrimp_3d.png",
+      "🦑": "Squid/3D/squid_3d.png",
+      "🦪": "Oyster/3D/oyster_3d.png",
+      "🦀": "Crab/3D/crab_3d.png",
+      "🐟": "Fish/3D/fish_3d.png",
+      "🧈": "Butter/3D/butter_3d.png",
+      "🧀": "Cheese%20wedge/3D/cheese_wedge_3d.png",
+      "🍨": "Ice%20cream/3D/ice_cream_3d.png",
+      "🥛": "Glass%20of%20milk/3D/glass_of_milk_3d.png",
+      "🫒": "Olive/3D/olive_3d.png",
+      "🌻": "Sunflower/3D/sunflower_3d.png",
+      "🧄": "Garlic/3D/garlic_3d.png",
+      "🧅": "Onion/3D/onion_3d.png",
+      "🍅": "Tomato/3D/tomato_3d.png",
+      "🥔": "Potato/3D/potato_3d.png",
+      "🍠": "Roasted%20sweet%20potato/3D/roasted_sweet_potato_3d.png",
+      "🥕": "Carrot/3D/carrot_3d.png",
+      "🫑": "Bell%20pepper/3D/bell_pepper_3d.png",
+      "🌶": "Hot%20pepper/3D/hot_pepper_3d.png",
+      "🥒": "Cucumber/3D/cucumber_3d.png",
+      "🍆": "Eggplant/3D/eggplant_3d.png",
+      "🥦": "Broccoli/3D/broccoli_3d.png",
+      "🥬": "Leafy%20green/3D/leafy_green_3d.png",
+      "🍃": "Leaf%20fluttering%20in%20wind/3D/leaf_fluttering_in_wind_3d.png",
+      "🌿": "Herb/3D/herb_3d.png",
+      "🍄": "Mushroom/3D/mushroom_3d.png",
+      "🌽": "Ear%20of%20corn/3D/ear_of_corn_3d.png",
+      "🥑": "Avocado/3D/avocado_3d.png",
+      "🫘": "Beans/3D/beans_3d.png",
+      "🫛": "Pea%20pod/3D/pea_pod_3d.png",
+      "🫚": "Ginger%20root/3D/ginger_root_3d.png",
+      "🥗": "Green%20salad/3D/green_salad_3d.png",
+      "🍋": "Lemon/3D/lemon_3d.png",
+      "🍊": "Tangerine/3D/tangerine_3d.png",
+      "🍎": "Red%20apple/3D/red_apple_3d.png",
+      "🍐": "Pear/3D/pear_3d.png",
+      "🍑": "Peach/3D/peach_3d.png",
+      "🍒": "Cherries/3D/cherries_3d.png",
+      "🍓": "Strawberry/3D/strawberry_3d.png",
+      "🫐": "Blueberries/3D/blueberries_3d.png",
+      "🍇": "Grapes/3D/grapes_3d.png",
+      "🍌": "Banana/3D/banana_3d.png",
+      "🍍": "Pineapple/3D/pineapple_3d.png",
+      "🥭": "Mango/3D/mango_3d.png",
+      "🥥": "Coconut/3D/coconut_3d.png",
+      "🥝": "Kiwi%20fruit/3D/kiwi_fruit_3d.png",
+      "🍉": "Watermelon/3D/watermelon_3d.png",
+      "🍈": "Melon/3D/melon_3d.png",
+      "🍚": "Cooked%20rice/3D/cooked_rice_3d.png",
+      "🍝": "Spaghetti/3D/spaghetti_3d.png",
+      "🫓": "Flatbread/3D/flatbread_3d.png",
+      "🥐": "Croissant/3D/croissant_3d.png",
+      "🥞": "Pancakes/3D/pancakes_3d.png",
+      "🍞": "Bread/3D/bread_3d.png",
+      "🌾": "Sheaf%20of%20rice/3D/sheaf_of_rice_3d.png",
+      "🍯": "Honey%20pot/3D/honey_pot_3d.png",
+      "🍬": "Candy/3D/candy_3d.png",
+      "🍫": "Chocolate%20bar/3D/chocolate_bar_3d.png",
+      "🥜": "Peanuts/3D/peanuts_3d.png",
+      "🥫": "Canned%20food/3D/canned_food_3d.png",
+      "🧂": "Salt/3D/salt_3d.png",
+      "🥣": "Bowl%20with%20spoon/3D/bowl_with_spoon_3d.png",
+      "🫧": "Bubbles/3D/bubbles_3d.png",
+      "🧊": "Ice/3D/ice_3d.png",
+      "💧": "Droplet/3D/droplet_3d.png",
+      "🥂": "Clinking%20glasses/3D/clinking_glasses_3d.png",
+      "🥃": "Tumbler%20glass/3D/tumbler_glass_3d.png",
+      "🍷": "Wine%20glass/3D/wine_glass_3d.png",
+      "🍺": "Beer%20mug/3D/beer_mug_3d.png",
+      "☕": "Hot%20beverage/3D/hot_beverage_3d.png",
+      "🍵": "Teacup%20without%20handle/3D/teacup_without_handle_3d.png",
+      "🧃": "Beverage%20box/3D/beverage_box_3d.png",
+      "🍽": "Fork%20and%20knife%20with%20plate/3D/fork_and_knife_with_plate_3d.png"
+    };
+
     function renderIngHtmlJs(rawName, aiEmoji = "") {
-      return esc(decorateIngJs(rawName, aiEmoji));
+      const decorated = decorateIngJs(rawName, aiEmoji);
+      const sp = decorated.indexOf(" ");
+      if (sp <= 0) return esc(decorated);
+      const emo = decorated.slice(0, sp).trim();
+      const rest = decorated.slice(sp + 1);
+      const emoKey = emo.replace(/\uFE0F/g, "");
+      const relPath = FLUENT_3D_MAP[emoKey];
+      if (relPath) {
+        const iconUrl = FLUENT_3D_BASE + relPath;
+        return `<img class="ing-emo-img" src="${esc(iconUrl)}" alt="${esc(emo)}" loading="lazy" decoding="async" onerror="this.replaceWith(document.createTextNode(this.alt + ' '))" />${esc(rest)}`;
+      }
+      return esc(decorated);
     }
 
     async function loadCustomEmojiPack() {
